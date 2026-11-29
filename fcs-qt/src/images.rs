@@ -6,7 +6,7 @@ use image::{RgbImage, RgbaImage};
 use std::{
     collections::HashMap,
     ffi::c_void,
-    sync::{LazyLock, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
 pub enum Pixels {
@@ -15,16 +15,17 @@ pub enum Pixels {
 }
 
 // A process-wide store: there is one QML engine, and Qt calls the provider from its own
-// loader threads, outside anything Studio owns.
-static STORE: LazyLock<Mutex<HashMap<String, Pixels>>> = LazyLock::new(Default::default);
+// loader threads, outside anything Studio owns. `Arc` so a request copies its image out
+// without holding the lock, and loader threads don't queue behind each other's copies.
+static STORE: LazyLock<Mutex<HashMap<String, Arc<Pixels>>>> = LazyLock::new(Default::default);
 
-fn store() -> MutexGuard<'static, HashMap<String, Pixels>> {
+fn store() -> MutexGuard<'static, HashMap<String, Arc<Pixels>>> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Hold `pixels` under `key`, replacing what was there, and return the URL QML loads it by.
 pub fn put(key: &str, pixels: Pixels) -> String {
-    store().insert(key.to_string(), pixels);
+    store().insert(key.to_string(), Arc::new(pixels));
     url(key)
 }
 
@@ -68,11 +69,10 @@ pub unsafe extern "C" fn fcs_image_request(
     let Ok(key) = std::str::from_utf8(key) else {
         return false;
     };
-    let store = store();
-    let Some(pixels) = store.get(key) else {
+    let Some(pixels) = store().get(key).cloned() else {
         return false;
     };
-    let (width, height, channels, raw) = match pixels {
+    let (width, height, channels, raw) = match &*pixels {
         Pixels::Rgb(i) => (i.width(), i.height(), 3usize, i.as_raw()),
         Pixels::Rgba(i) => (i.width(), i.height(), 4, i.as_raw()),
     };

@@ -129,33 +129,35 @@ pub struct DetectArgs {
     #[arg(long)]
     pub output_height: Option<u32>,
 
-    /// Face height percentage in the output image (default: 70).
-    #[arg(long, default_value_t = 70.0)]
-    pub face_height_pct: f32,
+    // The crop flags below are `Option`s, not clap defaults: a default would always be
+    // "given" and overwrite the same field from `--config`.
+    /// Face height percentage in the output image (default: 70, or the config's).
+    #[arg(long)]
+    pub face_height_pct: Option<f32>,
 
-    /// Positioning mode for crop: center, rule_of_thirds, custom
-    #[arg(long, default_value = "center")]
-    pub positioning_mode: String,
+    /// Positioning mode for crop: center, rule_of_thirds, custom (default: center, or the config's).
+    #[arg(long)]
+    pub positioning_mode: Option<String>,
 
-    /// Horizontal offset for custom positioning (fraction -1.0..1.0).
-    #[arg(long, default_value_t = 0.0)]
-    pub horizontal_offset: f32,
+    /// Horizontal offset for custom positioning (fraction -1.0..1.0; default: 0, or the config's).
+    #[arg(long, allow_negative_numbers = true)]
+    pub horizontal_offset: Option<f32>,
 
-    /// Vertical offset for custom positioning (fraction -1.0..1.0).
-    #[arg(long, default_value_t = 0.0)]
-    pub vertical_offset: f32,
+    /// Vertical offset for custom positioning (fraction -1.0..1.0; default: 0, or the config's).
+    #[arg(long, allow_negative_numbers = true)]
+    pub vertical_offset: Option<f32>,
 
     /// Fill color for areas outside the source image and outside the crop shape (accepts #RRGGBB, #RRGGBBAA, rgb(), hsv()). Zero alpha keeps shaped corners transparent.
     #[arg(long, value_name = "COLOR")]
     pub crop_fill_color: Option<String>,
 
-    /// Output image format for saved crops: png, jpeg, webp
-    #[arg(long, default_value = "png")]
-    pub output_format: String,
+    /// Output image format for saved crops: png, jpeg, webp (default: png, or the config's).
+    #[arg(long)]
+    pub output_format: Option<String>,
 
-    /// JPEG quality when saving as JPEG (1-100).
-    #[arg(long, default_value_t = 90u8)]
-    pub jpeg_quality: u8,
+    /// JPEG quality when saving as JPEG (1-100; default: 90, or the config's).
+    #[arg(long)]
+    pub jpeg_quality: Option<u8>,
 
     /// PNG compression strategy: fast, default, best, or numeric level 0-9.
     #[arg(long)]
@@ -206,7 +208,8 @@ pub struct DetectArgs {
     pub metadata_tags: Vec<String>,
 
     /// Apply image enhancement pipeline (unsharp mask, contrast, exposure)
-    /// to each crop before quality estimation and saving.
+    /// to each crop before quality estimation and saving. On by default when the config's
+    /// `enhance` section is not the default one.
     #[arg(long)]
     pub enhance: Option<bool>,
 

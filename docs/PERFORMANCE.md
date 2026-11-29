@@ -254,7 +254,8 @@ mostly decode, crop and encode on the CPU.
   the renderer's, and sharing that with detection is the device-wide-wait case in (16), so it
   needs measuring separately.
 - **The iGPU slowdown is not the app's GPU work.** The load-time probe picks the CPU graph there
-  (wgsl-gpu 32.3 ms, cpu-graph 4.4 ms), the default rectangle shape returns before the GPU mask
+  (wgsl-gpu 32.3 ms, cpu-graph 4.4 ms; since 2026-11-29 a CLI job of `PROBE_PASSES` = 6 images or
+  fewer skips the probe and keeps the GPU, as the probe would cost more than a wrong pick), the default rectangle shape returns before the GPU mask
   touches the device, and keeping the enhancement device closed changed nothing (medians 11.8 and
   12.1 s). User CPU time is the same as `--no-gpu` (187-192 s) while wall time is 22% longer, so the
   cores are waiting, not slower. `WGPU_POWER_PREF=low` with `--no-gpu` matches the CPU graph, so

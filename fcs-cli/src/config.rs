@@ -103,24 +103,36 @@ pub fn apply_cli_overrides(settings: &mut AppSettings, args: &DetectArgs) {
         settings.crop.preset = "custom".to_string();
     }
 
-    settings.crop.face_height_pct = args.face_height_pct;
-    settings.crop.horizontal_offset = args.horizontal_offset;
-    settings.crop.vertical_offset = args.vertical_offset;
-    settings.crop.positioning_mode = parse_positioning_mode(&args.positioning_mode);
+    if let Some(pct) = args.face_height_pct {
+        settings.crop.face_height_pct = pct;
+    }
+    if let Some(offset) = args.horizontal_offset {
+        settings.crop.horizontal_offset = offset;
+    }
+    if let Some(offset) = args.vertical_offset {
+        settings.crop.vertical_offset = offset;
+    }
+    if let Some(ref mode) = args.positioning_mode {
+        settings.crop.positioning_mode = parse_positioning_mode(mode);
+    }
     if let Some(ref fill) = args.crop_fill_color {
         match parse_fill_color_spec(fill) {
             Ok(color) => settings.crop.fill_color = color,
             Err(err) => warn!("failed to parse --crop-fill-color '{}': {}", fill, err),
         }
     }
-    match args.output_format.parse::<ImageFormatHint>() {
-        Ok(fmt) => settings.crop.output_format = fmt,
-        Err(_) => warn!(
-            "unknown --output-format '{}', keeping {:?}",
-            args.output_format, settings.crop.output_format
-        ),
+    if let Some(ref format) = args.output_format {
+        match format.parse::<ImageFormatHint>() {
+            Ok(fmt) => settings.crop.output_format = fmt,
+            Err(_) => warn!(
+                "unknown --output-format '{}', keeping {:?}",
+                format, settings.crop.output_format
+            ),
+        }
     }
-    settings.crop.jpeg_quality = args.jpeg_quality;
+    if let Some(quality) = args.jpeg_quality {
+        settings.crop.jpeg_quality = quality;
+    }
     if let Some(ref compression) = args.png_compression {
         settings.crop.png_compression = PngCompression::parse(compression);
     }
@@ -587,6 +599,64 @@ mod tests {
             settings.telemetry.level,
             AppSettings::default().telemetry.level
         );
+    }
+
+    /// Flags left off the command line keep what `--config` loaded. These six used to have
+    /// clap defaults, so every run reset them to 70 / center / 0 / 0 / png / 90.
+    #[test]
+    fn omitted_crop_flags_keep_the_config_values() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mut saved = AppSettings::default();
+        saved.crop.face_height_pct = 55.0;
+        saved.crop.positioning_mode = PositioningMode::RuleOfThirds;
+        saved.crop.horizontal_offset = 0.25;
+        saved.crop.vertical_offset = -0.125;
+        saved.crop.output_format = ImageFormatHint::Jpeg;
+        saved.crop.jpeg_quality = 70;
+        saved.save_to_path(&path).expect("save settings");
+
+        let mut settings = load_settings(Some(&path)).expect("load settings");
+        apply_cli_overrides(&mut settings, &parse_args(&["--input", "x.jpg"]));
+
+        assert_eq!(settings.crop.face_height_pct, 55.0);
+        assert_eq!(
+            settings.crop.positioning_mode,
+            PositioningMode::RuleOfThirds
+        );
+        assert_eq!(settings.crop.horizontal_offset, 0.25);
+        assert_eq!(settings.crop.vertical_offset, -0.125);
+        assert_eq!(settings.crop.output_format, ImageFormatHint::Jpeg);
+        assert_eq!(settings.crop.jpeg_quality, 70);
+    }
+
+    #[test]
+    fn given_crop_flags_replace_the_config_values() {
+        let mut settings = AppSettings::default();
+        settings.crop.face_height_pct = 55.0;
+        settings.crop.jpeg_quality = 70;
+        let args = parse_args(&[
+            "--input",
+            "x.jpg",
+            "--face-height-pct",
+            "80",
+            "--positioning-mode",
+            "custom",
+            "--horizontal-offset",
+            "0.5",
+            "--vertical-offset",
+            "-0.5",
+            "--jpeg-quality",
+            "95",
+        ]);
+
+        apply_cli_overrides(&mut settings, &args);
+
+        assert_eq!(settings.crop.face_height_pct, 80.0);
+        assert_eq!(settings.crop.positioning_mode, PositioningMode::Custom);
+        assert_eq!(settings.crop.horizontal_offset, 0.5);
+        assert_eq!(settings.crop.vertical_offset, -0.5);
+        assert_eq!(settings.crop.jpeg_quality, 95);
     }
 
     #[test]

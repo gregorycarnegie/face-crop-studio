@@ -197,6 +197,14 @@ mod path_tests {
     use std::fs;
     use tempfile::tempdir;
 
+    /// `set_current_dir` is process-wide and `cargo test` runs tests on parallel threads, so
+    /// every test in the crate that changes it holds this. Poison is ignored, so one failed
+    /// test does not fail the others.
+    pub(crate) fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn resolve_data_path_returns_existing_absolute_path_unchanged() {
         let dir = tempdir().unwrap();
@@ -210,6 +218,7 @@ mod path_tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("present.onnx");
         fs::write(&file, b"").unwrap();
+        let _cwd = cwd_lock();
         let prev = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir).unwrap();
         let resolved = resolve_data_path(Path::new("present.onnx"));

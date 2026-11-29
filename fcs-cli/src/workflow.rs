@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::SystemTime,
@@ -134,9 +135,13 @@ fn process_crops(
     } = ctx;
     let output_options = OutputOptions::from_crop_settings(&settings.crop);
     let core_settings: fcs_core::CropSettings = (&settings.crop).into();
+    let Some(faces) = faces_to_crop(args, detections.len(), image_path) else {
+        return;
+    };
     let processed = generate_processed_crops(
         img,
         detections,
+        faces,
         settings,
         &core_settings,
         enhancement_settings.as_ref(),
@@ -164,7 +169,7 @@ fn process_crops(
         return;
     }
 
-    let exports = filter_faces_for_export(processed, args, quality_filter, image_path);
+    let exports = filter_faces_for_export(processed, quality_filter, image_path);
 
     let multi_face = exports.len() > 1;
     for crop in exports.into_iter() {
@@ -362,18 +367,46 @@ fn build_processed_crop(
     }
 }
 
+/// The detections to crop: all of them, or the one `--face-index` names (1-based). `None` when
+/// it names none, which is logged. Chosen before cropping so the other faces are never cropped
+/// or enhanced.
+fn faces_to_crop(args: &DetectArgs, detections: usize, image_path: &Path) -> Option<Range<usize>> {
+    let Some(fidx) = args.face_index.filter(|_| detections > 0) else {
+        return Some(0..detections);
+    };
+    if fidx == 0 {
+        warn!(
+            "--face-index is 1-based; ignoring 0 for {}",
+            image_path.display()
+        );
+        return None;
+    }
+    if fidx > detections {
+        warn!(
+            "Requested face index {} not found for {} ({} detections)",
+            fidx,
+            image_path.display(),
+            detections
+        );
+        return None;
+    }
+    Some(fidx - 1..fidx)
+}
+
 fn generate_processed_crops(
     img: &DynamicImage,
     detections: &[Detection],
+    faces: Range<usize>,
     settings: &AppSettings,
     core_settings: &fcs_core::CropSettings,
     enhancement_settings: Option<&Arc<fcs_utils::EnhancementSettings>>,
     runtime: &gpu::CliGpuRuntime,
 ) -> Vec<ProcessedCrop> {
-    let mut processed = Vec::with_capacity(detections.len());
+    let mut processed = Vec::with_capacity(faces.len());
 
     let (img_w, img_h) = (img.width(), img.height());
-    for (idx, det) in detections.iter().enumerate() {
+    for idx in faces {
+        let det = &detections[idx];
         let crop_img = crop_face_from_image(img, det, core_settings);
         let eyes = fcs_core::eye_positions(det, img_w, img_h, core_settings);
         processed.push(build_processed_crop(
@@ -397,36 +430,13 @@ fn retain_requested_face(processed: Vec<ProcessedCrop>, face_index: usize) -> Ve
         .collect()
 }
 
-/// Decide which faces survive into the export step based on `--face-index` and
-/// quality-driven auto-selection. Logs the rationale at the corresponding level.
+/// Decide which faces survive into the export step based on quality-driven auto-selection
+/// (`--face-index` was applied before cropping, by [`faces_to_crop`]).
 fn filter_faces_for_export(
     mut exports: Vec<ProcessedCrop>,
-    args: &DetectArgs,
     quality_filter: &fcs_utils::QualityFilter,
     image_path: &Path,
 ) -> Vec<ProcessedCrop> {
-    if let Some(fidx) = args.face_index {
-        if fidx == 0 {
-            warn!(
-                "--face-index is 1-based; ignoring 0 for {}",
-                image_path.display()
-            );
-            return Vec::new();
-        }
-        let target = fidx - 1;
-        let available = exports.len();
-        let filtered = retain_requested_face(exports, target);
-        if filtered.is_empty() {
-            warn!(
-                "Requested face index {} not found for {} ({} detections)",
-                fidx,
-                image_path.display(),
-                available
-            );
-        }
-        return filtered;
-    }
-
     // No length guard: the best of one face is that face.
     if quality_filter.auto_select
         && let Some(best_rel) = select_best_quality_index(&exports, quality_filter)
@@ -553,6 +563,7 @@ pub(crate) mod tests {
             &fcs_utils::config::DetectionSettings::default(),
             None,
             &fcs_utils::config::GpuSettings::default(),
+            None,
         )
         .expect("the bundled model builds a detector");
         Some(Arc::new(detector))
@@ -935,6 +946,7 @@ pub(crate) mod tests {
         let crops = generate_processed_crops(
             &sample_image(24, 24),
             &detections,
+            0..detections.len(),
             settings.as_ref(),
             &core_settings,
             None,
@@ -1260,17 +1272,15 @@ pub(crate) mod tests {
     fn face_index_selects_the_one_based_face() {
         // `--face-index 2` is the second face, index 1 internally. Off by one
         // in either direction picks the wrong crop, or none at all.
-        let filter = QualityFilter::new(None);
-        let args = parse_args(&["--input", "x.jpg", "--face-index", "2"]);
-        let exports = vec![
-            sample_processed_crop(0, Quality::High, 90.0),
-            sample_processed_crop(1, Quality::High, 80.0),
-            sample_processed_crop(2, Quality::High, 70.0),
-        ];
-
-        let filtered = filter_faces_for_export(exports, &args, &filter, Path::new("input.png"));
-        assert_eq!(filtered.len(), 1, "exactly one face is requested");
-        assert_eq!(filtered[0].index, 1, "the second face is index 1");
+        let path = Path::new("input.png");
+        let second = parse_args(&["--input", "x.jpg", "--face-index", "2"]);
+        assert_eq!(faces_to_crop(&second, 3, path), Some(1..2));
+        assert_eq!(faces_to_crop(&second, 2, path), Some(1..2), "the last face");
+        assert_eq!(faces_to_crop(&second, 1, path), None, "past the end");
+        let zero = parse_args(&["--input", "x.jpg", "--face-index", "0"]);
+        assert_eq!(faces_to_crop(&zero, 3, path), None);
+        let all = parse_args(&["--input", "x.jpg"]);
+        assert_eq!(faces_to_crop(&all, 3, path), Some(0..3));
     }
 
     /// The eye positions reach red-eye removal. Given, it recolours the eye; empty, it has

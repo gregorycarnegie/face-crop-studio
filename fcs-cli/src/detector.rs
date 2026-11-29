@@ -16,18 +16,25 @@ use std::sync::Arc;
 ///
 /// `gpu` is the CLI runtime's own context, so `--no-gpu` (no context) keeps detection on the
 /// CPU graph as well. It used to open a second device on the same adapter (experiment 104).
+///
+/// `images` is the job's size when known up front; a small job skips the load-time timing of
+/// GPU against CPU (see `ScrfdDetector::load_for_job`). Watch and webcam modes pass `None`.
 pub fn build_cli_detector(
     model_path: &std::path::Path,
     settings: &DetectionSettings,
     gpu: Option<Arc<GpuContext>>,
     gpu_settings: &fcs_utils::config::GpuSettings,
+    images: Option<usize>,
 ) -> Result<FaceDetector> {
     let detector = if gpu_settings.experimental_cuda {
         FaceDetector::load_from_cuda(model_path, gpu_settings)
             .with_context(|| format!("loading the CUDA detector at {}", model_path.display()))
     } else {
-        FaceDetector::load_from_with_context(model_path, gpu)
-            .with_context(|| format!("no usable detector model at {}", model_path.display()))
+        match images {
+            Some(images) => FaceDetector::load_for_job(model_path, gpu, images),
+            None => FaceDetector::load_from_with_context(model_path, gpu),
+        }
+        .with_context(|| format!("no usable detector model at {}", model_path.display()))
     }?
     .with_settings(settings);
     // Reported once, after selection: the hardware alone does not say which engine won.

@@ -99,6 +99,16 @@ impl FaceDetector {
         ScrfdDetector::load_from_with_context(path, context).map(Self::new)
     }
 
+    /// [`Self::load_from_with_context`] for a job of known size; see
+    /// [`ScrfdDetector::load_for_job`].
+    pub fn load_for_job<P: AsRef<Path>>(
+        path: P,
+        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        images: usize,
+    ) -> Option<Self> {
+        ScrfdDetector::load_for_job(path, context, images).map(Self::new)
+    }
+
     /// Wrap an already-loaded detector at the default operating point.
     pub fn new(scrfd: ScrfdDetector) -> Self {
         Self {

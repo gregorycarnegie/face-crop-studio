@@ -112,15 +112,17 @@ impl ScrfdDetector {
         gpu: &fcs_utils::GpuContextOptions,
     ) -> Option<Self> {
         // Vulkan where no Intel driver could load, as in the CLI (experiment 107).
-        Self::load_with_context(path.as_ref(), || {
-            match fcs_utils::GpuContext::init_preferring_vulkan(gpu) {
+        Self::load_with_context(
+            path.as_ref(),
+            || match fcs_utils::GpuContext::init_preferring_vulkan(gpu) {
                 fcs_utils::GpuAvailability::Available(context) => Some(context),
                 other => {
                     debug!("no GPU for SCRFD ({other:?}); using the CPU graph");
                     None
                 }
-            }
-        })
+            },
+            true,
+        )
     }
 
     /// [`Self::load_from_with_gpu`] on a context the caller already holds. A front-end that opens
@@ -130,7 +132,19 @@ impl ScrfdDetector {
         path: P,
         context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
     ) -> Option<Self> {
-        Self::load_with_context(path.as_ref(), || context)
+        Self::load_with_context(path.as_ref(), || context, true)
+    }
+
+    /// [`Self::load_from_with_context`] for a job of `images` detections. A job no larger than
+    /// [`PROBE_PASSES`] keeps the GPU without timing the two engines: a wrong pick then costs
+    /// at most `images × |gpu − cpu|`, less than the probe's `PROBE_PASSES × (gpu + cpu)`.
+    /// One untimed run still checks the GPU can run the network.
+    pub fn load_for_job<P: AsRef<Path>>(
+        path: P,
+        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        images: usize,
+    ) -> Option<Self> {
+        Self::load_with_context(path.as_ref(), || context, images > PROBE_PASSES)
     }
 
     /// The context is asked for only once the model has loaded, so a missing model never opens a
@@ -138,6 +152,7 @@ impl ScrfdDetector {
     fn load_with_context(
         path: &Path,
         context: impl FnOnce() -> Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        probe: bool,
     ) -> Option<Self> {
         if !path.exists() {
             debug!("SCRFD not loaded: no model at {}", path.display());
@@ -170,13 +185,28 @@ impl ScrfdDetector {
         };
 
         let input = vec![0.0f32; 3 * (INPUT_SIZE as usize).pow(2)];
-        let probe = |detector: &Self| {
+        if !probe {
+            let chosen = match gpu.infer(input) {
+                Ok(_) => gpu,
+                Err(err) => {
+                    warn!("SCRFD on the GPU failed its first run ({err}); using the CPU graph");
+                    cpu
+                }
+            };
+            info!(
+                "SCRFD on {} from {} (small job, not timed)",
+                chosen.engine(),
+                path.display()
+            );
+            return Some(chosen);
+        }
+        let time = |detector: &Self| {
             median_ms(
                 || detector.infer(input.clone()).map(drop),
                 std::time::Instant::now,
             )
         };
-        let chosen = match (probe(&gpu), probe(&cpu)) {
+        let chosen = match (time(&gpu), time(&cpu)) {
             (Ok(gpu_ms), Ok(cpu_ms)) => {
                 let use_gpu = prefer_gpu(gpu_ms, cpu_ms);
                 info!(
@@ -279,6 +309,11 @@ fn suppress(mut detections: Vec<Detection>, nms_threshold: f32) -> Vec<Detection
     detections
 }
 
+const WARMUP: usize = 3;
+const RUNS: usize = 3;
+/// Forward passes the load-time probe spends on each engine.
+pub const PROBE_PASSES: usize = WARMUP + RUNS;
+
 /// Median time of `run` in milliseconds, after untimed runs that absorb first-use costs (buffer
 /// allocation, the GPU's lazy pipeline state). One warm-up was not enough: an RTX 4090 still
 /// read 4.1 ms against its steady 2.
@@ -286,8 +321,6 @@ fn median_ms(
     mut run: impl FnMut() -> Result<()>,
     mut now: impl FnMut() -> std::time::Instant,
 ) -> Result<f64> {
-    const WARMUP: usize = 3;
-    const RUNS: usize = 3;
     for _ in 0..WARMUP {
         run()?;
     }
@@ -817,6 +850,29 @@ mod tests {
             ScrfdDetector::load_from_with_gpu(&model, &fcs_utils::GpuContextOptions::disabled())
                 .expect("the shipped model loads");
         assert_eq!(detector.engine(), "cpu-graph");
+    }
+
+    /// A job too small for the probe to pay off keeps the GPU untimed; a large one still times.
+    #[test]
+    fn a_small_job_keeps_the_gpu_without_probing() {
+        let model = default_model_for_test();
+        if !model.exists() {
+            assert!(!strict_tests(), "FCS_STRICT_TESTS: no model at {model:?}");
+            eprintln!("skipped: no model present");
+            return;
+        }
+        let fcs_utils::GpuAvailability::Available(context) =
+            fcs_utils::GpuContext::init_preferring_vulkan(&Default::default())
+        else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let small = ScrfdDetector::load_for_job(&model, Some(context.clone()), PROBE_PASSES)
+            .expect("the shipped model loads");
+        assert_eq!(small.engine(), "wgsl-gpu");
+        let large = ScrfdDetector::load_for_job(&model, Some(context), PROBE_PASSES + 1)
+            .expect("the shipped model loads");
+        assert!(["wgsl-gpu", "cpu-graph"].contains(&large.engine()));
     }
 
     /// Loading the shipped model must succeed.

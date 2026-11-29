@@ -74,7 +74,7 @@ fn main() -> Result<()> {
     // Build a centralized quality filter using resolved automation settings so the same
     // policy is used for cropping, batch export, and future GUI wiring.
     let quality_filter = build_quality_filter(&settings.crop.quality_rules);
-    let enhancement_settings = build_enhancement_settings(&args).map(Arc::new);
+    let enhancement_settings = build_enhancement_settings(&settings.enhance, &args).map(Arc::new);
     let gpu_runtime = Arc::new(init_cli_gpu_runtime(
         &settings,
         enhancement_settings.as_deref(),
@@ -87,6 +87,7 @@ fn main() -> Result<()> {
             &settings.detection,
             gpu_runtime.context(),
             &settings.gpu,
+            None,
         )?;
         let detector = Arc::new(detector);
         let settings = Arc::new(settings);
@@ -124,6 +125,7 @@ fn main() -> Result<()> {
         &settings.detection,
         gpu_runtime.context(),
         &settings.gpu,
+        args.watch.is_none().then_some(processing_items.len()),
     )?;
 
     if args.mapping_waits_for_crop() {

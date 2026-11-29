@@ -1,19 +1,28 @@
 //! Enhancement settings construction from CLI arguments.
 
-use fcs_utils::EnhancementSettings;
+use fcs_utils::{EnhancementSettings, config::EnhanceSettings};
 use log::warn;
 
 use crate::args::DetectArgs;
 
-/// Build EnhancementSettings from CLI args. Returns None when enhancements aren't enabled.
-pub fn build_enhancement_settings(args: &DetectArgs) -> Option<EnhancementSettings> {
-    // Only construct enhancement settings when `--enhance` is explicitly set to true
-    if !args.enhance.unwrap_or(false) {
+/// Build EnhancementSettings from the loaded settings and CLI args. Returns None when
+/// enhancements aren't enabled.
+///
+/// A config whose `enhance` section differs from the defaults turns enhancement on and is the
+/// base the flags adjust; `--enhance=false` still turns it off. With no such config, only
+/// `--enhance=true` turns it on, from the CLI's own defaults, as before.
+pub fn build_enhancement_settings(
+    config: &EnhanceSettings,
+    args: &DetectArgs,
+) -> Option<EnhancementSettings> {
+    let from_config = *config != EnhanceSettings::default();
+    if !args.enhance.unwrap_or(from_config) {
         return None;
     }
 
-    // Base: defaults or named preset.
+    // Base: named preset, the config's values, or defaults.
     let mut base = match args.enhancement_preset.as_deref() {
+        None if from_config => config.to_enhancement_settings(),
         None => EnhancementSettings::default(),
         Some(name) => EnhancementSettings::preset_by_name(name).unwrap_or_else(|| {
             warn!("unknown enhancement preset '{}', using defaults", name);
@@ -71,10 +80,36 @@ mod tests {
         DetectArgs::try_parse_from(full).expect("parse test CLI args")
     }
 
+    fn build(args: &DetectArgs) -> Option<EnhancementSettings> {
+        build_enhancement_settings(&EnhanceSettings::default(), args)
+    }
+
     #[test]
     fn build_enhancement_settings_returns_none_when_disabled() {
         let args = parse_args(&["--input", "input.jpg"]);
-        assert!(build_enhancement_settings(&args).is_none());
+        assert!(build(&args).is_none());
+    }
+
+    /// The CLI used to ignore the config's enhance section entirely.
+    #[test]
+    fn a_non_default_config_enables_enhancement_with_its_values() {
+        let config = EnhanceSettings {
+            contrast: 1.4,
+            red_eye_removal: true,
+            ..EnhanceSettings::default()
+        };
+        let args = parse_args(&["--input", "input.jpg", "--enhance-saturation", "0.5"]);
+
+        let settings = build_enhancement_settings(&config, &args).expect("enabled by config");
+        assert_eq!(settings.contrast, 1.4);
+        assert!(settings.red_eye_removal);
+        assert_eq!(
+            settings.saturation, 0.5,
+            "flags still adjust the config's values"
+        );
+
+        let off = parse_args(&["--input", "input.jpg", "--enhance", "false"]);
+        assert!(build_enhancement_settings(&config, &off).is_none());
     }
 
     #[test]
@@ -88,7 +123,7 @@ mod tests {
             "unknown",
         ]);
 
-        let settings = build_enhancement_settings(&args).expect("build enhancement settings");
+        let settings = build(&args).expect("build enhancement settings");
         assert_eq!(settings.contrast, EnhancementSettings::default().contrast);
         assert_eq!(
             settings.unsharp_amount,
@@ -113,8 +148,7 @@ mod tests {
             "--enhance-background-blur=true",
         ]);
 
-        let settings =
-            build_enhancement_settings(&args).expect("build enhancement settings with overrides");
+        let settings = build(&args).expect("build enhancement settings with overrides");
         assert!((settings.unsharp_amount - 1.1).abs() < f32::EPSILON);
         assert!((settings.unsharp_radius - 2.5).abs() < f32::EPSILON);
         assert!((settings.skin_smooth_amount - 0.75).abs() < f32::EPSILON);
