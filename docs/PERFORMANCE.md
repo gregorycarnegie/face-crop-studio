@@ -31,7 +31,7 @@ Every experiment has a stable ID, and code comments cite those IDs: the
 
 ### Where warm detection actually spends its time (2026-09-05, later round)
 
-Phase timings from `cargo run --release -p fcs-core --example phase_timings`,
+Phase timings from `cargo run --release -p fcs-core --example phase_timings` (since removed),
 RTX 4090 / D3D12, warm, single request. Indentation is containment; children
 must not be summed with their parent, and `readback_wait` **contains** the
 forward pass rather than idling beside it.
@@ -837,7 +837,7 @@ belong to an earlier revision and are retained for CPU/decode context. The GPU
 latest shader timings to calculate stage shares or gains.
 
 Measured per stage on `fixtures/images/006.jpg` (2384x4240 -> 640x640) with
-`cargo run --release -p fcs-core --example stage_breakdown`, mimalloc enabled as
+`cargo run --release -p fcs-core --example stage_breakdown` (since removed), mimalloc enabled as
 in the shipped binaries.
 
 | Stage              | tract    | ONNX Runtime | GPU (WGSL) |
@@ -985,70 +985,23 @@ validation.
 
 ## Benchmark Infrastructure
 
+Many measurements in this file were taken with examples that went with YuNet in `e90abc5`
+(2026-09-21): `phase_timings`, `stage_breakdown`, `gpu_pass_breakdown`, `memory_growth`,
+`concurrent_latency`, `cold_start` and the rest. `git show e90abc5^:fcs-core/examples/NAME.rs`
+recovers one. `preview_texture_cost` went with fcs-gui in `62a7f70`, and the CLI's
+`--benchmark-preprocess` with the GPU preprocessor in `f6c7d09`. The targets that remain:
+
 ```bash
-# CPU vs GPU preprocessing (Criterion)
-cargo bench -p fcs-core --bench preprocessing
-
-# Lightweight CLI benchmark over an image set
-cargo run -p fcs-cli -- --input fixtures/images --benchmark-preprocess
-
-# Full pipeline example
-cargo run --release --example profile_pipeline -p fcs-core
-
-# Full-graph GPU timestamp families (profiling path)
-cargo run --release -p fcs-core --example gpu_pass_breakdown
+# What a detection costs, per engine (docs/ENGINE_SPEED.md)
+cargo run --release -p fcs-core --example engine_speed -- <image>
 
 # Actual shader A/B, current four-channel pointwise grid on both sides
 cargo run --release -p fcs-core --example conv2d_experiment -- fcs-core/src/wgsl/conv2d.wesl fcs-core/src/wgsl/conv2d.wesl 32 8 4 32 8 4
 
-# Paired separate/merged pass encoding costs
-cargo run --release -p fcs-core --example gpu_encode_comparison
-
-# Wall-clock phase breakdown of one detection, and in-process A/B of a flag
-cargo run --release -p fcs-core --example phase_timings [image]
-cargo run --release -p fcs-core --example phase_timings [image] --ab SOME_ENV_FLAG
-
-# Bit-exact fingerprint of the decoded output, for readback and decode changes
-cargo run --release -p fcs-core --example readback_parity
-
-# Where the decode spends its time: transcendentals against gathers and writes
-cargo run --release -p fcs-core --example decode_cost
-
 # What a head download costs per byte, with no inference hiding the copies
 cargo run --release -p fcs-core --example readback_bytes
-
-# Sustained operation: the same corpus N times in one process (drift, growth, drift in
-# what it finds)
-cargo run --release -p fcs-core --example memory_growth -- <dir> 400 --passes 50
-
-# Detection latency and throughput with N in flight, no logging in the way
-cargo run --release -p fcs-core --example concurrent_latency -- <dir> --threads 8
-cargo run --release -p fcs-core --example concurrent_latency -- <dir> --ab SOME_ENV_FLAG
-
 # Whether the decode should read the mapped range or a copy of it
 cargo run --release -p fcs-core --example readback_bytes -- --reads
-
-# Both preprocessing routes at one source size, in one process
-cargo run --release -p fcs-core --example phase_timings -- --mp 1.8 --ab FCS_MAX_GPU_PREPROCESS_PIXELS=99000000
-
-# What a cheaper resize costs in detections (super2 | super3 | interp | nearest)
-cargo run --release -p fcs-core --example resize_quality -- nearest [image-count]
-
-# Cold start, stage by stage: adapter, shader compile, model parse, first detection
-cargo run --release -p fcs-core --example cold_start
-
-# GPU pool and host RSS as a session goes on, largest source first
-cargo run --release -p fcs-core --example memory_growth -- <dir> [limit]
-
-# Where a webcam frame's time goes (opens the camera)
-cargo run --release -p fcs-cli --example webcam_cost -- [frames] [w] [h] [fps]
-
-# One captured frame detected at several sizes and letterboxed, to separate
-# aspect ratio from resolution
-cargo run --release -p fcs-cli --example webcam_resolution -- x [frames] [outdir]
-
-# Whether squashing to square costs detections on files too, bucketed by aspect
-cargo run --release -p fcs-core --example aspect_recall -- <dir> [limit]
 
 # Adapter selection cost per backend set (one process per configuration)
 cargo run --release -p fcs-core --example adapter_cost -- dx12
@@ -1066,17 +1019,6 @@ cargo run --release -p fcs-core --example pass_overhead
 # Whether threading the source resize pays, at several megapixel counts
 cargo run --release -p fcs-core --example resize_threading
 
-# Whole detection; keep gpu, gpu_on_device and gpu_quality results separate
-cargo bench -p fcs-core --bench inference_pipeline
-
-# Quality against production for a changed detector path: faces lost and gained,
-# landmark shift, IoU. INT8 model (77); 320 first pass, cascade, screen, crop refinement (75, 79)
-cargo run --release -p fcs-core --example int8_quality -- <int8.onnx> <dir> [limit]
-cargo run --release -p fcs-core --example coarse_to_fine -- <dir> [limit] [roi scale]
-
-# CPU inference backends, cpu-graph against ONNX Runtime (69)
-cargo run --release -p fcs-core --example cpu_backends -- <image> [reps]
-
 # JPEG decoders over the largest fixtures (67); compare two folders of exported crops
 cargo run --release -p fcs-utils --example decode_bench [image-count]
 cargo run --release -p fcs-core --example cropdiff -- <dir-a> <dir-b>
@@ -1085,21 +1027,21 @@ cargo run --release -p fcs-core --example cropdiff -- <dir-a> <dir-b>
 cargo run --release -p fcs-core --example decode_formats -- <image> [reps]
 cargo run --release -p fcs-core --example scaled_decode -- <dir-of-jpegs> [limit]
 
-# Per-image decode and detect, bucketed by resolution, orientation, format and faces (6)
-cargo run --release -p fcs-core --example workload_matrix -- <dir> [more dirs...]
-
 # Warm file reads at batch concurrency (68); PNG encoder settings over exported crops (72)
 cargo run --release -p fcs-core --example io_cost -- <dir> [passes]
 cargo run --release -p fcs-core --example png_bench -- <dir-of-pngs> [limit] [--rgb]
 
-# A threshold edit: detector rebuild against a postprocessing swap (66)
-cargo run --release -p fcs-core --example threshold_edit_cost -- [image] [reps]
+# GPU blur passes, and CUDA against WESL enhancement
+cargo run --release -p fcs-utils --example blur_cost
+cargo run --release -p fcs-utils --example cuda_comparison -- photo.jpg
 
-# Preview texture build and the oversize clamp's resize (91)
-cargo run --release -p fcs-gui --example preview_texture_cost -- <image> [reps]
+# Criterion: one convolution layer, the GPU image shaders, crop + enhancement
+cargo bench -p fcs-core --bench conv2d_benchmark
+cargo bench -p fcs-utils --bench gpu_shaders
+cargo bench -p fcs-utils --bench crop_enhance
 
-# GPU/CPU parity validation (set FCS_STRICT_TESTS=1 to reject missing prerequisites)
-cargo test -p fcs-core gpu_inference_matches_cpu_baseline -- --nocapture
+# Engine parity against ONNX Runtime (set FCS_STRICT_TESTS=1 to reject missing prerequisites)
+ORT_DYLIB_PATH=.../onnxruntime.dll cargo test -p fcs-core --test scrfd_parity
 ```
 
 Criterion results are written to `target/criterion/`. Do not commit benchmark output text files.
