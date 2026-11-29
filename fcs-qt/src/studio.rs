@@ -9,10 +9,14 @@ use crate::{
     images::{self, Pixels},
     pipeline::{self, Detected, Engine, Face, PhotoExport, Source, Turn},
 };
+use fcs_base::settings::{DetectionSettings, GpuSettings};
 use fcs_core::BoundingBox;
 use fcs_mapping::{ColumnSelector, MappingFormat, MappingReadOptions};
-use fcs_base::settings::{DetectionSettings, GpuSettings};
-use fcs_utils::{CropShape, OutputClaims, OverwritePolicy, is_supported_image_path, outline_points_for_rect, config::{AppSettings, default_settings_path}};
+use fcs_utils::{
+    CropShape, OutputClaims, OverwritePolicy,
+    config::{AppSettings, default_settings_path},
+    is_supported_image_path, outline_points_for_rect,
+};
 use image::{DynamicImage, RgbImage, RgbaImage};
 use log::warn;
 use qtbridge::{QmlObject, qobject};

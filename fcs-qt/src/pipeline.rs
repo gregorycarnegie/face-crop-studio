@@ -2,9 +2,15 @@
 //! Mirrors what fcs-gui's core does, minus its egui types.
 
 use anyhow::{Context, Result};
+use fcs_base::{
+    GpuAvailability, GpuContext, GpuContextOptions, resolve_data_path, settings::DetectionSettings,
+};
 use fcs_core::{BoundingBox, Detection, EyeRefiner, FaceDetector};
-use fcs_base::{GpuAvailability, GpuContext, GpuContextOptions, resolve_data_path, settings::DetectionSettings};
-use fcs_utils::{EnhancementRuntime, FinishedCrop, MetadataContext, OutputClaims, OutputOptions, Quality, QualityFilter, append_suffix_to_filename, estimate_sharpness, load_image, load_image_raw, save_dynamic_image, config::AppSettings};
+use fcs_utils::{
+    EnhancementRuntime, FinishedCrop, MetadataContext, OutputClaims, OutputOptions, Quality,
+    QualityFilter, append_suffix_to_filename, config::AppSettings, estimate_sharpness, load_image,
+    load_image_raw, save_dynamic_image,
+};
 use image::{DynamicImage, RgbImage, RgbaImage};
 use std::{
     path::{Path, PathBuf},
@@ -546,6 +552,10 @@ mod tests {
     /// from vcpkg's dynamic-CRT triplet. Both files are sample_01 at 512 px.
     #[test]
     fn decodes_heic_and_avif() {
+        // What `main` does first, so the test process does not load `C:\*.dll`.
+        // SAFETY: it writes the environment only on Windows, where `_wputenv_s` and the OS
+        // each lock their copy, so tests reading the environment concurrently are unaffected.
+        unsafe { fcs_utils::process_env::confine_libheif_plugins() };
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
         for name in ["sample_01.heic", "sample_01.avif"] {
             let image = load_image(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e:#}"));

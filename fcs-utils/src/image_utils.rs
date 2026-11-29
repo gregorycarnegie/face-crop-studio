@@ -509,9 +509,19 @@ mod tests {
         assert!(!is_heic_extension("png"));
     }
 
+    /// What every `main` does before it decodes HEIC, so the test process does not load
+    /// `C:\*.dll` (see `process_env::confine_libheif_plugins`).
+    #[cfg(feature = "heic")]
+    fn confine_libheif() {
+        // SAFETY: it writes the environment only on Windows, where `_wputenv_s` and the OS
+        // each lock their copy, so tests reading the environment concurrently are unaffected.
+        unsafe { crate::process_env::confine_libheif_plugins() };
+    }
+
     #[cfg(feature = "heic")]
     #[test]
     fn load_image_rejects_malformed_heic_without_panicking() {
+        confine_libheif();
         let dir = tempfile::tempdir().unwrap();
         let bogus = dir.path().join("not_really.heic");
         std::fs::write(&bogus, b"this is not a heic file").unwrap();
@@ -528,6 +538,7 @@ mod tests {
             eprintln!("skipping: FCS_HEIC_SAMPLE not set");
             return;
         };
+        confine_libheif();
         let img = super::load_image(&sample).expect("real HEIC sample should decode");
         assert!(img.width() > 0 && img.height() > 0);
     }
