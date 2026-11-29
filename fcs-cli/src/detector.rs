@@ -17,8 +17,8 @@ use std::sync::Arc;
 /// `gpu` is the CLI runtime's own context, so `--no-gpu` (no context) keeps detection on the
 /// CPU graph as well. It used to open a second device on the same adapter (experiment 104).
 ///
-/// `images` is the job's size when known up front; a small job skips the load-time timing of
-/// GPU against CPU (see `ScrfdDetector::load_for_job`). Watch and webcam modes pass `None`.
+/// `images` is the job's size when known up front; a small job runs on the CPU graph without
+/// building the GPU engine (see `ScrfdDetector::load_for_job`). Watch and webcam modes pass `None`.
 pub fn build_cli_detector(
     model_path: &std::path::Path,
     settings: &DetectionSettings,

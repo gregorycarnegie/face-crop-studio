@@ -120,7 +120,6 @@ impl ScrfdDetector {
                     None
                 }
             },
-            true,
         )
     }
 
@@ -131,19 +130,20 @@ impl ScrfdDetector {
         path: P,
         context: Option<std::sync::Arc<fcs_base::GpuContext>>,
     ) -> Option<Self> {
-        Self::load_with_context(path.as_ref(), || context, true)
+        Self::load_with_context(path.as_ref(), || context)
     }
 
     /// [`Self::load_from_with_context`] for a job of `images` detections. A job no larger than
-    /// [`PROBE_PASSES`] keeps the GPU without timing the two engines: a wrong pick then costs
-    /// at most `images × |gpu − cpu|`, less than the probe's `PROBE_PASSES × (gpu + cpu)`.
-    /// One untimed run still checks the GPU can run the network.
+    /// [`PROBE_PASSES`] runs on the CPU graph, which loads in ~3 ms and is never far behind:
+    /// six detections in a fresh process, load included, took 59 ms on it, 59 ms on the WGSL
+    /// engine on an RTX 4090, and 250 ms on an integrated GPU.
     pub fn load_for_job<P: AsRef<Path>>(
         path: P,
         context: Option<std::sync::Arc<fcs_base::GpuContext>>,
         images: usize,
     ) -> Option<Self> {
-        Self::load_with_context(path.as_ref(), || context, images > PROBE_PASSES)
+        let context = context.filter(|_| images > PROBE_PASSES);
+        Self::load_with_context(path.as_ref(), || context)
     }
 
     /// The context is asked for only once the model has loaded, so a missing model never opens a
@@ -151,7 +151,6 @@ impl ScrfdDetector {
     fn load_with_context(
         path: &Path,
         context: impl FnOnce() -> Option<std::sync::Arc<fcs_base::GpuContext>>,
-        probe: bool,
     ) -> Option<Self> {
         if !path.exists() {
             debug!("SCRFD not loaded: no model at {}", path.display());
@@ -184,21 +183,6 @@ impl ScrfdDetector {
         };
 
         let input = vec![0.0f32; 3 * (INPUT_SIZE as usize).pow(2)];
-        if !probe {
-            let chosen = match gpu.infer(input) {
-                Ok(_) => gpu,
-                Err(err) => {
-                    warn!("SCRFD on the GPU failed its first run ({err}); using the CPU graph");
-                    cpu
-                }
-            };
-            info!(
-                "SCRFD on {} from {} (small job, not timed)",
-                chosen.engine(),
-                path.display()
-            );
-            return Some(chosen);
-        }
         let time = |detector: &Self| {
             median_ms(
                 || detector.infer(input.clone()).map(drop),
@@ -851,9 +835,9 @@ mod tests {
         assert_eq!(detector.engine(), "cpu-graph");
     }
 
-    /// A job too small for the probe to pay off keeps the GPU untimed; a large one still times.
+    /// A job too small for the GPU to pay off runs on the CPU graph; a large one still times.
     #[test]
-    fn a_small_job_keeps_the_gpu_without_probing() {
+    fn a_small_job_runs_on_the_cpu_graph() {
         let model = default_model_for_test();
         if !model.exists() {
             assert!(!strict_tests(), "FCS_STRICT_TESTS: no model at {model:?}");
@@ -868,7 +852,7 @@ mod tests {
         };
         let small = ScrfdDetector::load_for_job(&model, Some(context.clone()), PROBE_PASSES)
             .expect("the shipped model loads");
-        assert_eq!(small.engine(), "wgsl-gpu");
+        assert_eq!(small.engine(), "cpu-graph");
         let large = ScrfdDetector::load_for_job(&model, Some(context), PROBE_PASSES + 1)
             .expect("the shipped model loads");
         assert!(["wgsl-gpu", "cpu-graph"].contains(&large.engine()));
