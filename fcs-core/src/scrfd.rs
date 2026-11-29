@@ -5,7 +5,7 @@
 //! YuNet missed while missing 13 it found (`tools/dataset/SCRFD_80K.md`). It cost about 10%
 //! more per image: 6.4 ms against 5.8 at 640x640 on ONNX Runtime.
 //!
-//! **It is the only detector.** It runs on the WGSL kernels (`gpu`) or the built-in CPU
+//! **It is the only detector.** It runs on the WGSL kernels (`gpu_plan`) or the built-in CPU
 //! graph (`plan`). Both agree with the test-only ONNX Runtime oracle to about 1e-05 and produce
 //! identical detections, so there is nothing a machine can be missing that leaves it without a
 //! detector. That is what let YuNet go: its weights come from WIDER FACE, "non-commercial
@@ -18,7 +18,7 @@
 
 /// Running the network on the WGSL engine.
 mod decode;
-pub mod gpu;
+pub mod gpu_plan;
 mod heads;
 /// Running the network without ONNX Runtime, on the built-in CPU graph.
 pub mod plan;
@@ -60,7 +60,7 @@ pub struct ScrfdDetector {
 enum Backend {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     Cuda(Box<crate::cuda::CudaDetector>),
-    Gpu(Box<(crate::wgsl::GpuInferenceOps, gpu::ScrfdGpuWeights)>),
+    Gpu(Box<(crate::wgsl::GpuInferenceOps, gpu_plan::ScrfdGpuWeights)>),
     Cpu(Box<plan::ScrfdWeights>),
 }
 
@@ -173,7 +173,7 @@ impl ScrfdDetector {
             return Some(cpu);
         };
         let gpu = match crate::wgsl::GpuInferenceOps::new(context, None)
-            .and_then(|ops| Ok((gpu::ScrfdGpuWeights::load(&ops, path)?, ops)))
+            .and_then(|ops| Ok((gpu_plan::ScrfdGpuWeights::load(&ops, path)?, ops)))
         {
             Ok((weights, ops)) => Self {
                 backend: Backend::Gpu(Box::new((ops, weights))),
@@ -239,7 +239,7 @@ impl ScrfdDetector {
                 let (ops, weights) = boxed.as_ref();
                 let uploaded =
                     ops.upload_tensor(vec![1, 3, side, side], &input, Some("scrfd input"))?;
-                gpu::run(ops, &uploaded, weights)?
+                gpu_plan::run(ops, &uploaded, weights)?
                     .iter()
                     .map(|tensor| {
                         let dims = tensor.shape().dims();

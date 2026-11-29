@@ -85,7 +85,7 @@
         <mxCell id="cudarun" value="&lt;b&gt;cuda::CudaDetector&lt;/b&gt; (experimental)&lt;br&gt;normalise on the device · replay one captured CUDA graph&lt;br&gt;merged class / box / keypoint head&lt;br&gt;shortlist anchors that may pass the threshold" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;dashed=1;fillColor=#fff8ee;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="det">
           <mxGeometry x="60" y="560" width="420" height="120" as="geometry" />
         </mxCell>
-        <mxCell id="gpurun" value="&lt;b&gt;scrfd::gpu::run&lt;/b&gt;&lt;br&gt;WESL kernels (compiled to WGSL)&lt;br&gt;66 steps in one submission&lt;br&gt;read back the 9 raw head maps" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="det">
+        <mxCell id="gpurun" value="&lt;b&gt;scrfd::gpu_plan::run&lt;/b&gt;&lt;br&gt;WESL kernels (compiled to WGSL)&lt;br&gt;66 steps in one submission&lt;br&gt;read back the 9 raw head maps" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="det">
           <mxGeometry x="540" y="560" width="440" height="120" as="geometry" />
         </mxCell>
         <mxCell id="cpurun" value="&lt;b&gt;scrfd::plan::run&lt;/b&gt;&lt;br&gt;built-in CPU graph (cpu::conv2d) · the floor&lt;br&gt;same 66 steps, the 9 raw head maps" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="det">

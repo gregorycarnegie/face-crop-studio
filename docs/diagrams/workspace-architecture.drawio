@@ -32,7 +32,7 @@
         <mxCell id="eng_cpu" value="&lt;b&gt;built-in CPU graph&lt;/b&gt;&lt;br&gt;cpu/ → scrfd/plan.rs" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=10;" vertex="1" parent="engines">
           <mxGeometry x="10" y="34" width="170" height="52" as="geometry" />
         </mxCell>
-        <mxCell id="eng_gpu" value="&lt;b&gt;WESL GPU graph&lt;/b&gt;&lt;br&gt;gpu/ → scrfd/gpu.rs" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=10;" vertex="1" parent="engines">
+        <mxCell id="eng_gpu" value="&lt;b&gt;WESL GPU graph&lt;/b&gt;&lt;br&gt;wgsl/ → scrfd/gpu_plan.rs" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=10;" vertex="1" parent="engines">
           <mxGeometry x="10" y="94" width="170" height="52" as="geometry" />
         </mxCell>
         <mxCell id="eng_cuda" value="&lt;b&gt;CUDA Rust&lt;/b&gt;&lt;br&gt;cuda/ · Windows · Linux" style="rounded=1;whiteSpace=wrap;html=1;convertToSvg=1;dashed=1;fillColor=#fff8ee;strokeColor=#d79b00;fontSize=10;" vertex="1" parent="engines">

@@ -30,7 +30,7 @@
 //!
 //! [`ScrfdDetector`] is the detector itself, without the settings plumbing; it letterboxes,
 //! runs, and decodes in one call. [`scrfd::preprocess`] is that letterbox on its own, and
-//! [`scrfd::plan`] and [`scrfd::gpu`] run the network on the built-in CPU graph and the WGSL
+//! [`scrfd::plan`] and [`scrfd::gpu_plan`] run the network on the built-in CPU graph and the WGSL
 //! kernels respectively, given weights read by name from the export.
 //!
 //! [`CropSettings`] controls crop geometry. The serializable `fcs_utils::config::CropSettings`

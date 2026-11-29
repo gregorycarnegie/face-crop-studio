@@ -25,7 +25,7 @@ use fcs_core::{
     cpu::tensor::Tensor,
     scrfd::{
         self,
-        gpu::{self as scrfd_gpu, ScrfdGpuWeights},
+        gpu_plan::{self as scrfd_gpu, ScrfdGpuWeights},
         plan::{self, ScrfdWeights},
     },
     wgsl::{GpuInferenceOps, GpuTensor},
