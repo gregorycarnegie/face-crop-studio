@@ -216,26 +216,23 @@ pub struct QualityAutomationSettings {
     pub quality_suffix: bool,
 }
 
-impl EnhanceSettings {
-    /// Map to the processing struct used by `apply_enhancements`.
-    pub fn to_enhancement_settings(&self) -> crate::enhance::EnhancementSettings {
-        crate::enhance::EnhancementSettings {
-            auto_color: self.auto_color,
-            exposure_stops: self.exposure_stops,
-            brightness: self.brightness,
-            contrast: self.contrast,
-            saturation: self.saturation,
+/// The saved settings as the parameters `apply_enhancements` takes. What the settings file does
+/// not hold keeps the pipeline's default, except the unsharp mask: the file has no control for
+/// it, so `sharpness` is its only sharpening.
+impl From<&EnhanceSettings> for crate::enhance::EnhancementSettings {
+    fn from(settings: &EnhanceSettings) -> Self {
+        Self {
+            auto_color: settings.auto_color,
+            exposure_stops: settings.exposure_stops,
+            brightness: settings.brightness,
+            contrast: settings.contrast,
+            saturation: settings.saturation,
             unsharp_amount: 0.0,
-            unsharp_radius: 1.0,
-            sharpness: self.sharpness,
-            skin_smooth_amount: self.skin_smooth,
-            skin_smooth_sigma_space: 3.0,
-            skin_smooth_sigma_color: 25.0,
-            red_eye_removal: self.red_eye_removal,
-            red_eye_threshold: 1.5,
-            background_blur: self.background_blur,
-            background_blur_radius: 15.0,
-            background_blur_mask_size: 0.6,
+            sharpness: settings.sharpness,
+            skin_smooth_amount: settings.skin_smooth,
+            red_eye_removal: settings.red_eye_removal,
+            background_blur: settings.background_blur,
+            ..Self::default()
         }
     }
 }
@@ -762,21 +759,54 @@ mod tests {
         assert_eq!(options.respect_env, respect_env);
     }
 
+    /// Every saved field reaches the pipeline under its own name, and the rest keep the
+    /// pipeline's defaults, bar the unsharp mask the settings file cannot turn on.
     #[test]
-    fn to_enhancement_settings_carries_the_values_across() {
+    fn enhancement_settings_from_the_saved_settings() {
+        use crate::enhance::EnhancementSettings;
         let enhance = EnhanceSettings {
             auto_color: true,
             exposure_stops: 1.25,
             brightness: 17,
             contrast: 1.4,
-            ..Default::default()
+            saturation: 0.7,
+            sharpness: 0.9,
+            skin_smooth: 0.3,
+            red_eye_removal: true,
+            background_blur: true,
         };
-        let mapped = enhance.to_enhancement_settings();
+        let mapped = EnhancementSettings::from(&enhance);
 
         assert!(mapped.auto_color);
         assert_eq!(mapped.exposure_stops, 1.25);
         assert_eq!(mapped.brightness, 17);
         assert_eq!(mapped.contrast, 1.4);
+        assert_eq!(mapped.saturation, 0.7);
+        assert_eq!(mapped.sharpness, 0.9);
+        assert_eq!(mapped.skin_smooth_amount, 0.3);
+        assert!(mapped.red_eye_removal);
+        assert!(mapped.background_blur);
+        assert_eq!(mapped.unsharp_amount, 0.0);
+
+        let defaults = EnhancementSettings::default();
+        assert_eq!(mapped.unsharp_radius, defaults.unsharp_radius);
+        assert_eq!(
+            mapped.skin_smooth_sigma_space,
+            defaults.skin_smooth_sigma_space
+        );
+        assert_eq!(
+            mapped.skin_smooth_sigma_color,
+            defaults.skin_smooth_sigma_color
+        );
+        assert_eq!(mapped.red_eye_threshold, defaults.red_eye_threshold);
+        assert_eq!(
+            mapped.background_blur_radius,
+            defaults.background_blur_radius
+        );
+        assert_eq!(
+            mapped.background_blur_mask_size,
+            defaults.background_blur_mask_size
+        );
     }
 
     #[test]

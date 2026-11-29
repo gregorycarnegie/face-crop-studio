@@ -85,7 +85,7 @@ fn render(settings: &AppSettings) -> Vec<u8> {
         settings.crop.vignette_intensity,
         settings.crop.vignette_color,
     );
-    apply_enhancements(&shaped, &settings.enhance.to_enhancement_settings(), None)
+    apply_enhancements(&shaped, &(&settings.enhance).into(), None)
         .to_rgba8()
         .into_raw()
 }

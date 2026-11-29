@@ -249,7 +249,7 @@ pub fn finish(
     engine.enhancement.finish_crop(
         raw,
         &settings.crop,
-        Some(&settings.enhance.to_enhancement_settings()),
+        Some(&(&settings.enhance).into()),
         (!eyes.is_empty()).then_some(&eyes[..]),
     )
 }
