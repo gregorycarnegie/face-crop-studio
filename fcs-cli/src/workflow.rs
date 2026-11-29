@@ -537,7 +537,8 @@ pub(crate) mod tests {
         let mut settings = AppSettings::default();
         settings.gpu.enabled = false;
         Arc::new(
-            init_cli_gpu_runtime(&settings, None).expect("disabled GPU runtime should initialize"),
+            init_cli_gpu_runtime(&settings, None, None)
+                .expect("disabled GPU runtime should initialize"),
         )
     }
 

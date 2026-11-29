@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The CLI detects jobs of six images or fewer on the CPU graph, without building the GPU
   engine or timing the two. Measured cold, six detections took the same 59 ms either way on
-  an RTX 4090, and 57 ms against 250-467 ms on an integrated GPU.
+  an RTX 4090, and 57 ms against 250-467 ms on an integrated GPU. Unless `--enhance` or a
+  non-rectangular shape needs it, such a job now opens no GPU device either: a whole six-image
+  run went from 411 to 147 ms on the RTX 4090 (median of six, alternated).
 - For library users: a new crate, `fcs-base`, now holds what the detector and the app share
   (the `wgpu` device, buffer pool and profiler, the CUDA runtime, telemetry, colours, points,
   CPU resizing, data-file paths, and the detection and GPU settings). `fcs-core` depends on it
