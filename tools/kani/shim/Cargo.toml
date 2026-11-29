@@ -1,7 +1,7 @@
 [package]
 name = "fcs-kani-shim"
-version = "0.0.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 
 # Stands in for fcs-utils so the production detection types resolve `fcs_utils::point`.

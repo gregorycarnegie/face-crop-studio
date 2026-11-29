@@ -7,6 +7,9 @@ publish = false
 # Interpret the real CPU kernels without compiling GPU or native codec dependencies.
 [workspace]
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+
 [dependencies]
 # Not workspace-inherited (see above); keep in step with the root [workspace.dependencies].
 anyhow = "1.0.105"
@@ -15,8 +18,8 @@ rayon = "1.12.0"
 vstd = "=0.0.0-2026-11-22-0344"
 wide = "1.7.1"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+[lints]
+workspace = true
 
 [dev-dependencies]
 googletest = "0.14.4"

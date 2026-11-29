@@ -1,12 +1,16 @@
 [package]
 name = "fcs-kani"
-version = "0.0.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 
 # Check production floating-point code with Kani, without GPU or image codec dependencies.
 [workspace]
 members = ["shim"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
 
 [lib]
 path = "lib.rs"

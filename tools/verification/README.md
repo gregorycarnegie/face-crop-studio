@@ -139,6 +139,35 @@ Charon), Lean `4.36.0`, and Rust `nightly-2026-09-17`. The verification Rust com
 is isolated from the app's normal Rust toolchain. The Aeneas release supplies
 precompiled Aeneas libraries; `lake update` fetches their pinned mathlib dependencies.
 
+## Editing proofs
+
+After setup and `check.sh` have generated `CropRegion.lean`, Lake can resolve that
+module and the sibling proof imports from this directory. Use Lean 4.36.0 and
+run `lake -d tools/verification build` from the repository root to check all proofs.
+
+Open the checkout in VS Code with the Lean 4 extension. With a native Windows
+editor, copy `aeneas/backends/lean` (including its `.lake` dependencies) and
+`project/CropRegion.lean` from a prepared WSL cache into `target/lean-verification`,
+keeping their relative paths. With a regular `tools/verification/.lake` directory,
+run `lake -d tools/verification build` using Windows Lean. Set
+`MATHLIB_NO_CACHE_ON_UPDATE=1` and `CI=true` for the first Windows build to reuse
+the copied Mathlib cache and skip Aeneas native precompilation. After regenerating
+the model in WSL, refresh the Windows copy of `project/CropRegion.lean` and rebuild.
+
+In a WSL editor, set `FCS_LEAN_CACHE` to the same path used by the verification
+scripts if you use a custom cache. After switching caches, run
+`lake -R -d tools/verification update` in the editor environment.
+
+For a WSL-only editor on a Windows-mounted checkout, if Lake reports a write
+error under `.lake`, move the existing directory aside and run the commands below
+from the repository root in WSL. A WSL-created link at `.lake` is usable only by
+WSL; use a regular directory when running Windows Lake.
+
+```bash
+artifacts="$(mktemp -d "${FCS_LEAN_CACHE:-$HOME/.cache/fcs-lean-pilot}/editor.XXXXXXXX")"
+ln -s "$artifacts" tools/verification/.lake
+```
+
 The Lean workflow checks changes to geometry, tensor sizing/layouts, CPU kernels,
 image row packing, verification files, and the workflow.
 Normal application builds do not require Lean or any new runtime dependencies.
