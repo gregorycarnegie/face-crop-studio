@@ -182,7 +182,7 @@ The shipped models and the application's behaviour are unchanged.
 
 - Updated notify, Parquet/Arrow, rusqlite, googletest, and zip dependencies.
 - The maintenance scripts that needed only the Python standard library are now Zig 0.17 programs:
-  `tools/cuda/build.zig`, `tools/verify_package.zig`, `tools/find_god_files.zig` and the
+  `tools/cuda/build_kernels.zig`, `tools/verify_package.zig`, `tools/find_god_files.zig` and the
   dataset tools that read and write labels (`to_labelv2`, `subsample_labels`, `oi_to_labelv2`,
   `to_coco_keypoints`, `review_flagged`, `sample_unmatched`, `eval_yunet`, `baseline_yunet_angle`,
   `oi_faces`, `coco_faces`, `oi_train_fetch`, `label_eyes`), sharing `tools/dataset/util.zig`. Each was

@@ -71,7 +71,7 @@ jobs:
         with:
           version: 0.17.0
       - name: Check embedded CUDA Rust artifacts
-        run: zig run tools/cuda/build.zig -- --check
+        run: zig run tools/cuda/build_kernels.zig -- --check
       - name: Test native dataset model tools
         run: |
           zig test tools/dataset/onnx.zig
