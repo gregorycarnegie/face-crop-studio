@@ -2,6 +2,58 @@
 
 use super::*;
 
+/// Edits of the current photo, as undo and redo steps. Both go when another photo becomes
+/// current or this one's faces are found again: the steps describe boxes that no longer exist.
+#[derive(Default)]
+pub(super) struct History {
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+}
+
+impl History {
+    /// An edit was made: `before` becomes an undo step, and the redo steps no longer apply.
+    pub(super) fn record(&mut self, before: Snapshot) {
+        self.undo.push(before);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Undo (`back`) or redo: swap the photo's faces and selection for the step's, keeping
+    /// the swapped-out ones to step back to. False, changing nothing, with no step that way.
+    pub(super) fn step(
+        &mut self,
+        back: bool,
+        faces: &mut Vec<Face>,
+        selected: &mut Vec<bool>,
+    ) -> bool {
+        let (from, to) = if back {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let Some((f, s)) = from.pop() else {
+            return false;
+        };
+        to.push((std::mem::replace(faces, f), std::mem::replace(selected, s)));
+        true
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    pub(super) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub(super) fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
 impl Studio {
     /// Queue an image that has no file (a snapshot or a paste) and show it.
     pub(super) fn add_memory(&mut self, name: PathBuf, image: Arc<DynamicImage>) {
@@ -126,7 +178,8 @@ impl Studio {
                 entry.faces = detected.faces;
                 entry.status = Status::Done;
                 images::put(&thumb_key(uid, entry.rev), Pixels::Rgb(detected.thumb));
-                self.cache_canvas(uid, detected.canvas);
+                let keep = self.current_uid();
+                self.canvases.put(uid, detected.canvas, keep);
                 self.note(
                     if found == 0 { "warn" } else { "ok" },
                     format!(
@@ -140,8 +193,7 @@ impl Studio {
                 );
                 if is_current {
                     // New boxes: the old edits no longer apply to anything.
-                    self.undo_stack.clear();
-                    self.redo_stack.clear();
+                    self.history.clear();
                     self.image = Some((uid, detected.image));
                     self.publish_image();
                     self.request_previews();
@@ -165,8 +217,7 @@ impl Studio {
             self.pending -= 1;
         }
         images::remove(&thumb_key(entry.uid, entry.rev));
-        images::remove(&canvas_key(entry.uid));
-        self.canvases.retain(|&held| held != entry.uid);
+        self.canvases.forget(entry.uid);
         if self
             .image
             .as_ref()
@@ -178,8 +229,7 @@ impl Studio {
 
     /// Another photo became current (or none did): start it fitted and fresh.
     pub(super) fn current_changed(&mut self) {
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        self.history.clear();
         self.previews.clear();
         self.previews_changed();
         self.publish_image();
@@ -199,34 +249,23 @@ impl Studio {
         if edit(entry).is_none() {
             return;
         }
-        self.undo_stack.push(before);
-        if self.undo_stack.len() > UNDO_LIMIT {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
+        self.history.record(before);
         self.selection_edited();
     }
 
     pub(super) fn step_history(&mut self, back: bool) {
-        let (from, to) = if back {
-            (&mut self.undo_stack, &mut self.redo_stack)
-        } else {
-            (&mut self.redo_stack, &mut self.undo_stack)
-        };
-        let Some((faces, selected)) = from.pop() else {
-            return;
-        };
         let Some(entry) = usize::try_from(self.current)
             .ok()
             .and_then(|i| self.entries.get_mut(i))
         else {
             return;
         };
-        to.push((
-            std::mem::replace(&mut entry.faces, faces),
-            std::mem::replace(&mut entry.selected, selected),
-        ));
-        self.selection_edited();
+        if self
+            .history
+            .step(back, &mut entry.faces, &mut entry.selected)
+        {
+            self.selection_edited();
+        }
     }
 
     /// Change how the current photo is turned and send it back through detection: the old
@@ -267,14 +306,12 @@ impl Studio {
         entry.selected.clear();
         images::remove(&thumb_key(uid, entry.rev));
         entry.rev += 1;
-        images::remove(&canvas_key(uid));
-        self.canvases.retain(|&held| held != uid);
+        self.canvases.forget(uid);
         self.pending += 1;
         self.send_detection(&self.entries[position]);
         if self.current == position as i32 {
             self.image = None;
-            self.undo_stack.clear();
-            self.redo_stack.clear();
+            self.history.clear();
             self.previews.clear();
             self.previews_changed();
             self.publish_image();
@@ -325,6 +362,50 @@ pub(super) fn clamped_box(size: (u32, u32), x: f64, y: f64, w: f64, h: f64) -> B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Snapshots told apart by their selection alone.
+    fn snap(tag: usize) -> Snapshot {
+        (Vec::new(), vec![true; tag])
+    }
+
+    #[test]
+    fn history_keeps_the_newest_steps_and_an_edit_drops_redo() {
+        let mut history = History::default();
+        for tag in 0..UNDO_LIMIT + 3 {
+            history.record(snap(tag));
+        }
+        assert_eq!(history.undo.len(), UNDO_LIMIT);
+        assert_eq!(history.undo[0].1, snap(3).1, "the oldest steps go first");
+
+        let (mut faces, mut selected) = snap(100);
+        assert!(history.step(true, &mut faces, &mut selected));
+        assert!(history.can_redo());
+        history.record(snap(7));
+        assert!(
+            !history.can_redo(),
+            "a new edit makes the redo steps meaningless"
+        );
+    }
+
+    #[test]
+    fn undo_then_redo_restores_the_edit_and_an_empty_side_changes_nothing() {
+        let mut history = History::default();
+        history.record(snap(1));
+        let (mut faces, mut selected) = snap(2);
+
+        assert!(!history.step(false, &mut faces, &mut selected));
+        assert_eq!(selected, snap(2).1, "nothing to redo yet");
+
+        assert!(history.step(true, &mut faces, &mut selected));
+        assert_eq!(selected, snap(1).1);
+        assert!(!history.can_undo());
+        assert!(history.step(false, &mut faces, &mut selected));
+        assert_eq!(selected, snap(2).1);
+        assert!(history.can_undo() && !history.can_redo());
+
+        history.clear();
+        assert!(!history.can_undo() && !history.can_redo());
+    }
 
     #[test]
     fn edited_boxes_stay_inside_the_photo_and_above_the_minimum() {

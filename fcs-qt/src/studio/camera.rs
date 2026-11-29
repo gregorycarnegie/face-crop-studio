@@ -8,7 +8,6 @@ impl Studio {
             camera.stop.store(true, Ordering::Relaxed);
             self.note("info", "Camera off".into());
         }
-        self.camera_frame = None;
         self.camera_live = false;
         self.camera_url.clear();
         self.camera_faces.clear();
@@ -40,16 +39,16 @@ impl Studio {
         faces: Vec<Value>,
     ) {
         // Closed while this frame was on its way.
-        let Some(camera) = &self.camera else {
+        let Some(camera) = &mut self.camera else {
             return;
         };
         camera.busy.store(false, Ordering::Release);
+        camera.frame = Some(frame);
         self.camera_frames += 1;
         // Alternating keys: a new URL each frame, without keeping more than two frames.
         let key = format!("camera/{}", self.camera_frames % 2);
         self.camera_url = images::put(&key, Pixels::Rgb(rgb));
         self.camera_faces = faces;
-        self.camera_frame = Some(frame);
         self.camera_frame_changed();
     }
 }

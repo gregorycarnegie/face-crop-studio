@@ -37,6 +37,11 @@ pub fn remove(key: &str) {
     store().remove(key);
 }
 
+#[cfg(test)]
+pub fn holds(key: &str) -> bool {
+    store().contains_key(key)
+}
+
 /// Called by the provider with a `QImage*` as `ctx`: sizes the image through `alloc`, which
 /// returns its pixel buffer and row stride, and copies the pixels in.
 pub type Alloc = unsafe extern "C" fn(

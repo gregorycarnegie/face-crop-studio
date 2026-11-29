@@ -2,19 +2,93 @@
 
 use super::*;
 
+/// Photos whose canvas copy is in the image store, oldest first. The list and the store change
+/// together, so a photo is listed exactly while its copy can be shown.
+#[derive(Default)]
+pub(super) struct Canvases(VecDeque<u64>);
+
+impl Canvases {
+    pub(super) fn contains(&self, uid: u64) -> bool {
+        self.0.contains(&uid)
+    }
+
+    /// Hold `canvas` as photo `uid`'s copy, evicting the oldest others past [`CANVAS_CACHE`];
+    /// never `keep`'s (the current photo's: it is on screen).
+    pub(super) fn put(&mut self, uid: u64, canvas: RgbImage, keep: Option<u64>) {
+        images::put(&canvas_key(uid), Pixels::Rgb(canvas));
+        self.0.retain(|&held| held != uid);
+        self.0.push_back(uid);
+        while self.0.len() > CANVAS_CACHE {
+            let Some(oldest) = self.0.iter().position(|&held| Some(held) != keep) else {
+                break;
+            };
+            if let Some(evicted) = self.0.remove(oldest) {
+                images::remove(&canvas_key(evicted));
+            }
+        }
+    }
+
+    /// Drop photo `uid`'s copy, if one is held.
+    pub(super) fn forget(&mut self, uid: u64) {
+        images::remove(&canvas_key(uid));
+        self.0.retain(|&held| held != uid);
+    }
+}
+
+/// The preview render: one at a time, with any requests that land meanwhile (a dragged slider)
+/// folded into one more.
+#[derive(Default)]
+pub(super) struct Renders {
+    running: bool,
+    again: bool,
+    /// Names each render's image keys, so QML never shows a cached older one.
+    seq: u64,
+    /// Image-store keys of the previews on screen.
+    keys: Vec<String>,
+}
+
+impl Renders {
+    /// Whether a render may start now. While one runs, false, and one more is owed.
+    fn may_start(&mut self) -> bool {
+        self.again |= self.running;
+        !self.running
+    }
+
+    /// A render begins: its sequence number.
+    fn start(&mut self) -> u64 {
+        self.running = true;
+        self.seq += 1;
+        self.seq
+    }
+
+    /// The render finished: free the previews it replaces. True when one more is owed.
+    fn finish(&mut self) -> bool {
+        self.running = false;
+        for key in self.keys.drain(..) {
+            images::remove(&key);
+        }
+        std::mem::take(&mut self.again)
+    }
+
+    /// The finished render's previews went on screen under `keys`.
+    fn hold(&mut self, keys: Vec<String>) {
+        self.keys = keys;
+    }
+}
+
 impl Studio {
     pub(super) fn publish_image(&mut self) {
         // The current photo may have changed.
         self.publish_summary();
-        self.can_undo = !self.undo_stack.is_empty();
-        self.can_redo = !self.redo_stack.is_empty();
+        self.can_undo = self.history.can_undo();
+        self.can_redo = self.history.can_redo();
         let turn = self.current_entry().map(|e| e.turn).unwrap_or_default();
         self.quarter_turns = i32::from(turn.quarters);
         self.tilt = f64::from(turn.tilt_deg);
         // Shown once its canvas copy is in the store; until then the canvas says it is opening.
         let Some(entry) = self
             .current_entry()
-            .filter(|e| matches!(e.status, Status::Done) && self.canvases.contains(&e.uid))
+            .filter(|e| matches!(e.status, Status::Done) && self.canvases.contains(e.uid))
         else {
             self.image_url.clear();
             self.faces.clear();
@@ -101,8 +175,9 @@ impl Studio {
                     return;
                 }
                 self.image = Some((uid, Arc::new(image)));
-                if !self.canvases.contains(&uid) {
-                    self.cache_canvas(uid, canvas);
+                if !self.canvases.contains(uid) {
+                    let keep = self.current_uid();
+                    self.canvases.put(uid, canvas, keep);
                     self.publish_image();
                 }
                 self.request_previews();
@@ -121,28 +196,10 @@ impl Studio {
         }
     }
 
-    /// Hold `canvas` as photo `uid`'s copy, evicting the oldest other one past
-    /// [`CANVAS_CACHE`]. Never the current photo's: it is on screen.
-    pub(super) fn cache_canvas(&mut self, uid: u64, canvas: RgbImage) {
-        images::put(&canvas_key(uid), Pixels::Rgb(canvas));
-        self.canvases.retain(|&held| held != uid);
-        self.canvases.push_back(uid);
-        let current = self.current_uid();
-        while self.canvases.len() > CANVAS_CACHE {
-            let Some(oldest) = self.canvases.iter().position(|&held| Some(held) != current) else {
-                break;
-            };
-            if let Some(evicted) = self.canvases.remove(oldest) {
-                images::remove(&canvas_key(evicted));
-            }
-        }
-    }
-
     /// Render the selected faces of the current photo with the current settings. One render
     /// at a time: edits that land meanwhile (a dragged slider) coalesce into one more.
     pub(super) fn request_previews(&mut self) {
-        if self.preview_running {
-            self.preview_dirty = true;
+        if !self.renders.may_start() {
             return;
         }
         let (Some(engine), Some((uid, image))) = (self.engine.clone(), self.image.clone()) else {
@@ -159,9 +216,7 @@ impl Studio {
             .filter(|(_, (_, on))| **on)
             .map(|(i, (face, _))| (i, face.clone()))
             .collect();
-        self.preview_running = true;
-        self.preview_seq += 1;
-        let seq = self.preview_seq;
+        let seq = self.renders.start();
         let settings = self.settings.clone();
         let handle = self.get_thread_handle();
         thread::spawn(move || {
@@ -177,12 +232,7 @@ impl Studio {
     }
 
     pub(super) fn previews_ready(&mut self, uid: u64, seq: u64, previews: Vec<(usize, RgbaImage)>) {
-        self.preview_running = false;
-        // Fresh keys each render, so QML never shows a cached older one; the last set is
-        // already on screen and can leave the store.
-        for key in self.preview_keys.drain(..) {
-            images::remove(&key);
-        }
+        let again = self.renders.finish();
         if self.current_uid() == Some(uid) {
             let mut keys = Vec::with_capacity(previews.len());
             self.previews = previews
@@ -194,16 +244,16 @@ impl Studio {
                     json!({ "index": i, "url": url })
                 })
                 .collect();
-            self.preview_keys = keys;
+            self.renders.hold(keys);
             self.previews_changed();
         }
-        if std::mem::take(&mut self.preview_dirty) {
+        if again {
             self.request_previews();
         }
     }
 }
 
-pub(super) fn canvas_key(uid: u64) -> String {
+fn canvas_key(uid: u64) -> String {
     format!("canvas/{uid}")
 }
 
@@ -222,6 +272,57 @@ pub(super) fn outline(shape: &CropShape, width: f32, height: f32) -> Vec<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvases_evict_the_oldest_past_the_limit_but_never_the_kept_one() {
+        // uids far from any other test's, as the image store is shared.
+        let base = 9_000_000;
+        let mut canvases = Canvases::default();
+        let pixel = || RgbImage::new(1, 1);
+        for uid in base..base + CANVAS_CACHE as u64 {
+            canvases.put(uid, pixel(), Some(base));
+        }
+        canvases.put(base + 100, pixel(), Some(base));
+        assert!(canvases.contains(base), "the current photo's copy stays");
+        assert!(!canvases.contains(base + 1), "the oldest other one goes");
+        assert!(
+            !images::holds(&canvas_key(base + 1)),
+            "and leaves the store with it"
+        );
+        assert!(images::holds(&canvas_key(base + 100)));
+        assert_eq!(canvases.0.len(), CANVAS_CACHE);
+
+        canvases.forget(base + 100);
+        assert!(!canvases.contains(base + 100) && !images::holds(&canvas_key(base + 100)));
+        for uid in canvases.0.clone() {
+            canvases.forget(uid);
+        }
+    }
+
+    #[test]
+    fn renders_run_one_at_a_time_and_fold_requests_into_one_more() {
+        let mut renders = Renders::default();
+        assert!(renders.may_start());
+        let first = renders.start();
+        assert!(!renders.may_start());
+        assert!(
+            !renders.may_start(),
+            "two requests while running still owe just one"
+        );
+        assert!(renders.finish(), "one more is owed");
+        assert!(renders.may_start());
+        assert!(renders.start() > first, "each render gets fresh keys");
+        assert!(!renders.finish(), "nothing came in meanwhile");
+
+        images::put("preview/test-only/0", Pixels::Rgb(RgbImage::new(1, 1)));
+        renders.hold(vec!["preview/test-only/0".into()]);
+        renders.start();
+        renders.finish();
+        assert!(
+            !images::holds("preview/test-only/0"),
+            "a finished render frees the old previews"
+        );
+    }
 
     #[test]
     fn every_catalogue_shape_has_an_outline_inside_its_box() {
