@@ -24,7 +24,7 @@ or sensitive information; prefer synthetic or cleared data.
 - `fixtures/oracle/` — **committed**, and the only images in the repository. Eight
   Open Images photographs, all CC BY 2.0 and attributed in
   `fixtures/oracle/ATTRIBUTION.md`, plus `torch_epoch100.json`: what the Python
-  implementation produces for them. `fcs-core/tests/python_parity.rs` compares
+  implementation produces for them. `fcs-utils/tests/python_parity.rs` compares
   this project against that, which is the only check here that does not compare
   the project against itself. Real faces, but licensed for redistribution —
   unlike everything else above, which is why these are the exception.

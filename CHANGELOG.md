@@ -12,21 +12,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - For library users: a new crate, `fcs-base`, now holds what the detector and the app share
   (the `wgpu` device, buffer pool and profiler, the CUDA runtime, telemetry, colours, points,
   CPU resizing, data-file paths, and the detection and GPU settings). `fcs-core` depends on it
-  alone and no longer pulls in the app's image codecs, enhancement or export code. `fcs-utils`
-  re-exports everything that moved, under the same paths, so `fcs_utils::gpu::GpuContext`,
-  `fcs_utils::telemetry` and the rest still resolve.
+  alone and no longer pulls in the app's image codecs, enhancement or export code.
+- Breaking, for library users: every public item now has one path, and nothing is re-exported
+  from the crate it moved out of. Import what moved from `fcs_base`:
+  - `fcs_utils::gpu::{GpuContext, GpuContextOptions, GpuAvailability, GpuInitError, platform_safe_backends}`,
+    the buffer pool and profiler are `fcs_base::gpu` (the context types also at the crate root).
+    The enhancement passes that were beside them are `fcs_utils::gpu_filters`.
+  - `fcs_utils::config::{DetectionSettings, GpuSettings, DEFAULT_CONFIDENCE, DEFAULT_NMS_THRESHOLD, DEFAULT_TOP_K}`
+    are `fcs_base::settings`. `PositioningMode` is `fcs_base::PositioningMode` only.
+  - The colour functions and `RgbaColor`, `fcs_utils::telemetry` and its root re-exports,
+    `resize_image`, `resize_rgba_fast`, `point`, the GPU pipeline macros and the fixture helpers
+    are in `fcs_base`. `fcs_utils::cuda` is `fcs_base::cuda`, and its `runtime::Runtime` is
+    `fcs_base::cuda::Kernels`.
+  - `fcs_core::FillColor` and `fcs_core::cropper::FillColor` are gone: use `fcs_base::RgbaColor`.
+- `fcs_core::CropSettings` is now `fcs_core::CropFraming`, so the name no longer clashes with the
+  app's `fcs_utils::config::CropSettings`; `fcs_core::cropper` is `fcs_core::framing`.
 - `fcs_core::apply_preset` is now `fcs_utils::apply_preset`, since it edits the app's
   `config::CropSettings`. The `From<&fcs_utils::config::CropSettings>` conversion to
   `fcs_core::CropFraming` now lives in `fcs-utils`; calls to it are unchanged.
-- `fcs_core::gpu`, the detector's WGSL engine, is now `fcs_core::wgsl`, beside `cpu` and `cuda`;
-  the shared device it runs on is `fcs_base::gpu` (also `fcs_utils::gpu`). `fcs_core::scrfd::gpu`,
-  SCRFD's network on that engine, is now `fcs_core::scrfd::gpu_plan`, the GPU counterpart of
-  `scrfd::plan`.
+- `fcs_core::gpu`, the detector's WGSL engine, is now `fcs_core::wgsl`, beside `cpu`; the shared
+  device it runs on is `fcs_base::gpu`. `fcs_core::scrfd::gpu`, SCRFD's network on that engine,
+  is now `fcs_core::scrfd::gpu_plan`, the GPU counterpart of `scrfd::plan`.
+- The submodules of `fcs_core::wgsl` and `fcs_core::cpu` are private; their public types are
+  re-exported where the modules were, for example `fcs_core::wgsl::Conv2dOptions` and
+  `fcs_core::cpu::Tensor`. `fcs_core::cuda` is private too: CUDA availability and its warning
+  are `fcs_base::cuda::{availability, WARNING}`.
+- `fcs_utils::RedEye` (an eye position for red-eye removal) is now `fcs_core::RedEye`, beside
+  `eye_positions` that produces it.
 
 ### Removed
 
 - `FaceDetector::detect_path`, which nothing called. Load the image with
   `fcs_utils::load_image`, which applies EXIF orientation, and pass it to `detect_image`.
+- `fcs_core::tensor::Tensor` and the CHW conversion helpers in `fcs_utils`
+  (`rgb_to_bgr_chw`, `rgb_to_bgr_chw_letterboxed`, `dynamic_to_bgr_chw`, `fit_input`,
+  `InputFit`, `LETTERBOX_PAD`), which nothing called; the detector letterboxes with
+  `fcs_core::scrfd::preprocess`.
+- The `fixtures` feature of `fcs-utils`. The fixture helpers are `fcs_base::fixtures`, behind
+  `fcs-base`'s own `fixtures` feature.
 
 ## [3.0.0] - 2026-11-28
 

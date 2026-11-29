@@ -20,7 +20,7 @@
 //! why these eight and how to regenerate the reference.
 //!
 //! ```text
-//! cargo test -p fcs-core --test python_parity
+//! cargo test -p fcs-utils --test python_parity
 //! ```
 //!
 //! `FCS_PARITY_REFERENCE=<path/to/detections.json>` points it at a bigger corpus instead — the
@@ -95,7 +95,7 @@ fn iou(a: &Detection, b: &[f32; 4]) -> f32 {
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("fcs-core sits in the workspace root")
+        .expect("fcs-utils sits in the workspace root")
         .to_path_buf()
 }
 

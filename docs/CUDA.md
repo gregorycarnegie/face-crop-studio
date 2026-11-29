@@ -87,7 +87,7 @@ Run the hardware test explicitly on a compatible NVIDIA machine:
 cargo test -p fcs-core --lib cuda_matches_cpu -- --ignored --nocapture
 cargo test -p fcs-core --test cuda_detection -- --ignored --nocapture
 cargo test -p fcs-utils --lib cuda_image_passes -- --ignored --nocapture
-cargo run --release -p fcs-core --example cuda_comparison -- photo.jpg
+cargo run --release -p fcs-utils --example cuda_comparison -- photo.jpg
 zig run tools/cuda/build_kernels.zig -- --check
 ```
 

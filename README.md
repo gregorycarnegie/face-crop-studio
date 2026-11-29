@@ -72,7 +72,7 @@ eye refiner, SCRFD-80k still had the lowest eye-line error, at 2.03° median.
 - **`fcs-base`** – The foundation the detector and the app share: the `wgpu` device, buffer pool and profiler, the experimental CUDA runtime, telemetry, colours, points, CPU resizing, data-file paths, and the detection and GPU settings. Decodes and encodes no image files.
 - **`fcs-core`** – Loads the detector, decodes its outputs, and implements the crop calculation logic. Holds the WGSL and pure-Rust CPU inference engines (see `ARCHITECTURE.md` for details). Depends on `fcs-base` alone.
 - **`fcs-ort`** – Development-only ONNX Runtime oracle for parity tests and benchmarks; excluded from application dependencies and release packages.
-- **`fcs-utils`** – The app layer over `fcs-core` and `fcs-base`: image loading, configuration structs, Laplacian-variance quality scoring, enhancement pipeline (CPU and GPU paths with 7 WGSL compute shaders), and output encoders with metadata support. Re-exports what moved to `fcs-base` under its old paths.
+- **`fcs-utils`** – The app layer over `fcs-core` and `fcs-base`: image loading, configuration structs, Laplacian-variance quality scoring, enhancement pipeline (CPU and GPU paths with 6 WGSL compute shaders), and output encoders with metadata support.
 - **`fcs-mapping`** – Tabular ingestion for the batch mapping workflow: reads CSV, Excel, Parquet, and SQLite tables into source-image/output-name pairs. Standalone — it depends on no other workspace crate.
 - **`fcs-cli`** – Command-line frontend aimed at batch processing and automation with optional GPU acceleration (auto-detected, with fallback to CPU). Shares one GPU context across enhancement and shape-mask work in a batch. Example invocations are documented in `docs/cli_recipes.md`.
 - **`fcs-qt`** – Qt Quick desktop app (through Qt Bridge for Rust) with live preview, crop adjustments, enhancements, undo, and batch export. Not a workspace member, since it needs Qt 6.10+: building, testing and packaging are in `fcs-qt/README.md`. Replaced the egui app (`fcs-gui`) in 3.0.
@@ -110,7 +110,7 @@ High-level views of how the workspace fits together. Each image links to its edi
 
 The project includes comprehensive GPU acceleration via wgpu and WGSL compute shaders:
 
-- **Enhancement shaders** – 7 WGSL compute pipelines: pixel adjustments (exposure/brightness/contrast/saturation), histogram equalization, Gaussian blur, bilateral filter (skin smoothing), red-eye removal, background blur, and shape masking. Both front-ends call the same runtime (`fcs_utils::EnhancementRuntime`), which falls back to the identical CPU pipeline when no GPU is available.
+- **Enhancement shaders** – 6 WGSL compute pipelines: pixel adjustments (exposure/brightness/contrast/saturation), histogram equalization, Gaussian blur, bilateral filter (skin smoothing), background blur, and shape masking. Red-eye removal runs on the CPU in both paths. Both front-ends call the same runtime (`fcs_utils::EnhancementRuntime`), which falls back to the identical CPU pipeline when no GPU is available.
 - **Custom inference** – Full GPU implementation of the detector in WGSL (Conv2D, pooling, add, upsample, activations), measured within about 1e-05 of ONNX Runtime on one input; the parity tests gate at 2e-3 (CPU graph) and 5e-3 (GPU). It exists so detection works with no external runtime, **not** because it is faster: measured, the two are a tie (`docs/ENGINE_SPEED.md`).
 - **GPU contexts** – The CLI and the desktop app each open one context for enhancement. The detector opens its own, under the same settings.
 - **Auto-detection** – Both CLI and GUI automatically detect GPU availability and fall back to CPU when necessary. `--no-gpu` (or **CPU** under the app's **Output → Processing**) keeps enhancement *and* detection on the CPU.
@@ -317,7 +317,7 @@ filenames; once the GIFs are added, uncomment the block below to publish them.
 - `cargo check --workspace` – Fast type checking across all crates.
 - `cargo test --workspace --all-features` – Run the full test suite (requires `models/scrfd80k_500m_640.onnx`; set `FCS_STRICT_TESTS=1` to fail rather than skip when it is missing).
 - `cargo test -p fcs-core --test detection_accuracy -- --nocapture` – Score the shipped detector against human-drawn boxes on 60 held-out Open Images photographs (`fixtures/images/`). Fails if recall drops or unmatched detections rise, which the engine-parity tests cannot see.
-- `cargo test -p fcs-core --test python_parity` – Compare the Rust detector against the Python implementation it was ported from, on committed CC BY 2.0 fixtures. The only test here that checks this project against something it did not write; see `fixtures/oracle/ATTRIBUTION.md`.
+- `cargo test -p fcs-utils --test python_parity` – Compare the Rust detector against the Python implementation it was ported from, on committed CC BY 2.0 fixtures. The only test here that checks this project against something it did not write; see `fixtures/oracle/ATTRIBUTION.md`.
 - `cargo run -p fcs-cli -- --help` – View CLI options.
 - `cargo run --release -p fcs-core --example engine_speed -- <image>` – What a detection costs, per engine (see `docs/ENGINE_SPEED.md`).
 - `cargo run -p fcs-cli -- --input fixtures/ --gpu` – Run with explicit GPU acceleration.
@@ -325,7 +325,7 @@ filenames; once the GIFs are added, uncomment the block below to publish them.
 - `cargo run -p fcs-cli -- --watch inbox/ --crop --output-dir out/` – Watch a folder and crop each image as it lands. Files already in `inbox/` are left alone; run the same command with `--input inbox/` to process those.
 - `cargo run -p fcs-cli -- --input portraits/ --crop --eye-line-align --output-dir out/` – Crop with the eyes levelled in every output.
 - `./fcs-qt/dev.ps1 run` (Windows) or `./fcs-qt/dev.sh run` – Launch the desktop app with default settings (auto-detects GPU); needs Qt, see `fcs-qt/README.md`.
-- `cargo bench -p fcs-core crop_enhance` – Measure the crop + enhancement micro-benchmark.
+- `cargo bench -p fcs-utils crop_enhance` – Measure the crop + enhancement micro-benchmark.
 - `cargo fmt --all && cargo clippy --workspace -- -D warnings` – Formatting and linting hygiene. Note this only lints the platform you are on: code behind `#[cfg(target_os = ...)]` is invisible to the compiler everywhere else, which is why CI runs clippy on all three legs rather than just one. See [Cross-platform linting](#cross-platform-linting).
 
 ### Cross-platform linting

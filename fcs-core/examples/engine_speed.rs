@@ -77,7 +77,7 @@ fn main() -> Result<()> {
     // --- Question 2: preprocessing, on the image the caller supplied ---
     let input = match &image_path {
         Some(path) => {
-            let image = fcs_utils::load_image(path).with_context(|| format!("loading {path}"))?;
+            let image = image::open(path).with_context(|| format!("loading {path}"))?;
             let megapixels = (image.width() as f64 * image.height() as f64) / 1e6;
             let preprocess_ms = time_ms(|| {
                 let _ = scrfd::preprocess(&image, scrfd::INPUT_SIZE);
@@ -162,7 +162,7 @@ fn main() -> Result<()> {
 
     // --- End to end, through the detector that ships ---
     if let Some(path) = &image_path {
-        let image = fcs_utils::load_image(path)?;
+        let image = image::open(path)?;
         println!(
             "\nend to end through ScrfdDetector::detect (preprocess + network + decode + NMS):"
         );
@@ -204,7 +204,7 @@ eye refiner, one face ({SIZE}x{SIZE} input):"
         // Through the shipping API, so this includes the crop resample the app pays too.
         let faces = match (&image_path, scrfd::ScrfdDetector::load_from(&model)) {
             (Some(path), Some(detector)) => {
-                let image = fcs_utils::load_image(path)?;
+                let image = image::open(path)?;
                 let found = detector.detect(&image, 0.5, 0.4)?;
                 found.first().cloned().map(|face| (image, face))
             }

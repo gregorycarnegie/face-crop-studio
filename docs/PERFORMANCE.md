@@ -1078,7 +1078,7 @@ cargo run --release -p fcs-core --example coarse_to_fine -- <dir> [limit] [roi s
 cargo run --release -p fcs-core --example cpu_backends -- <image> [reps]
 
 # JPEG decoders over the largest fixtures (67); compare two folders of exported crops
-cargo run --release -p fcs-core --example decode_bench [image-count]
+cargo run --release -p fcs-utils --example decode_bench [image-count]
 cargo run --release -p fcs-core --example cropdiff -- <dir-a> <dir-b>
 
 # Container formats decoded from identical pixels (6); scaled DCT decode against the resize (90)

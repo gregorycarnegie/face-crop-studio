@@ -32,13 +32,7 @@ googletest.workspace = true
 # Independent inference oracle for parity tests and benchmarks only.
 fcs-ort.workspace = true
 criterion.workspace = true
-# Dev-only: lets the profiling examples switch on the runtime's `timing_guard` lines.
-env_logger.workspace = true
 mimalloc.workspace = true
-# The app crate, for tests and examples that load images or export crops the way the app does.
-# A dev-dependency cycle (fcs-utils depends on fcs-core): integration tests link the same
-# fcs-core build fcs-utils does, so keep `src/` unit tests off it.
-fcs-utils.workspace = true
 fcs-base = { workspace = true, features = ["fixtures"] }
 proptest.workspace = true
 rstest.workspace = true
@@ -48,10 +42,6 @@ mozjpeg.workspace = true
 
 [build-dependencies]
 wesl.workspace = true
-
-[[bench]]
-name = "crop_enhance"
-harness = false
 
 [[bench]]
 name = "conv2d_benchmark"

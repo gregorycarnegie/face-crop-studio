@@ -1,6 +1,6 @@
 //! Where background blur time goes: shader passes vs the upload/readback around them.
 //!
-//! Run with: cargo run --release -p fcs-core --example blur_cost
+//! Run with: cargo run --release -p fcs-utils --example blur_cost
 
 use std::time::Instant;
 

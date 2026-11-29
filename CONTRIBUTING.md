@@ -1,8 +1,9 @@
 # Contributing to Face Crop Studio
 
-Thanks for helping improve Face Crop Studio. This repository is a Rust workspace with five application crates and one development-only inference oracle:
+Thanks for helping improve Face Crop Studio. This repository is a Rust workspace with six application crates and one development-only inference oracle:
 
-- `fcs-core`: face detection, the built-in CPU and WGSL inference engines, crop math, and GPU pieces.
+- `fcs-base`: what the detector and the app share: the GPU device, the CUDA runtime, settings, telemetry, colours, and CPU resizing.
+- `fcs-core`: face detection, the built-in CPU and WGSL inference engines, and crop math.
 - `fcs-ort`: development-only ONNX Runtime bindings for parity tests and benchmarks.
 - `fcs-utils`: shared configuration, image enhancement, export helpers, and webcam support.
 - `fcs-mapping`: CSV/Excel/Parquet/SQLite ingestion for the batch mapping workflow.
@@ -38,7 +39,7 @@ AVIF support).
 
 ## Development Setup
 
-Shaders are authored in WESL under `fcs-core/src/wgsl`, `fcs-utils/src/gpu`, and
+Shaders are authored in WESL under `fcs-core/src/wgsl`, `fcs-utils/src/gpu_filters`, and
 `fcs-core/examples/shaders`. Each crate's `build.rs` compiles its embedded shaders
 to WGSL and tracks imported files for rebuilds. Edit the WESL sources; generated
 WGSL stays in Cargo's output directory. The profiling examples accept WESL paths

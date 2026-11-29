@@ -17,7 +17,8 @@
 //! // `None` when the model file is missing: there is no second detector to fall back to.
 //! let detector = FaceDetector::load_from("models/scrfd80k_500m_640.onnx")
 //!     .ok_or_else(|| anyhow::anyhow!("no detector model"))?;
-//! let image = fcs_utils::load_image("portrait.jpg")?;
+//! // The app decodes with `fcs_utils::load_image`, which also applies EXIF orientation.
+//! let image = image::open("portrait.jpg")?;
 //! for (index, face) in detector.detect_image(&image)?.detections.iter().enumerate() {
 //!     let crop = crop_face_from_image(&image, face, &CropFraming::default());
 //!     crop.save(format!("face-{index}.png"))?;

@@ -13,7 +13,7 @@
 //! Cold I/O is deliberately excluded: every file is read into memory first, so this times
 //! decoding rather than the disk.
 //!
-//! Run with: cargo run --release -p fcs-core --example decode_bench [image-count]
+//! Run with: cargo run --release -p fcs-utils --example decode_bench [image-count]
 
 use std::time::Instant;
 

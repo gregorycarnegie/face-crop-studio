@@ -1,5 +1,5 @@
 //! Compare complete CUDA/WESL detection and enhancement, including transfers and CPU stages.
-//! cargo run --release -p fcs-core --example cuda_comparison -- photo.jpg
+//! cargo run --release -p fcs-utils --example cuda_comparison -- photo.jpg
 use std::time::Instant;
 
 use anyhow::{Context, Result};

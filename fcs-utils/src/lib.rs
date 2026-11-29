@@ -1,6 +1,6 @@
 //! Image loading, enhancement, crop shapes, and export helpers.
 //!
-//! These utilities can be used independently of the face detector. Use
+//! The app layer over `fcs-core`'s detector and `fcs-base`. Use
 //! [`load_image`] for EXIF-oriented decoding, [`apply_enhancements`] for CPU
 //! image adjustments, and [`save_dynamic_image`] for format and metadata options.
 //! [`config`] contains serializable settings; [`gpu_filters`] runs the enhancements on

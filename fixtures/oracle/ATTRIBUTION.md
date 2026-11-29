@@ -6,7 +6,7 @@ redistribution (see `fixtures/README.md`). These eight are different: they come 
 Images dataset and every one is **CC BY 2.0**, the same licence as the 80,000 photographs the
 shipped detector was trained on.
 
-They exist so `fcs-core/tests/python_parity.rs` can run in CI. That test is the only check in
+They exist so `fcs-utils/tests/python_parity.rs` can run in CI. That test is the only check in
 the workspace that compares this project against something it did not write, and it needs real
 photographs — a synthetic gradient finds no faces, so there would be nothing to compare.
 

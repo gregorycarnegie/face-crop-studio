@@ -16,8 +16,8 @@ fcs-qt/          # Qt Quick desktop application (own Cargo.toml; not a member)
 
 ## How the Crates Talk
 
-Dependencies point downward: the two front-ends depend on `fcs-core` and
-`fcs-utils`, `fcs-utils` depends on `fcs-core`, and both sit on `fcs-base`, the
+Dependencies point downward: the two front-ends depend on `fcs-core`,
+`fcs-utils` and `fcs-base`, `fcs-utils` depends on `fcs-core`, and both sit on `fcs-base`, the
 foundation that decodes no image files. `fcs-core` depends on `fcs-base` alone;
 its tests and examples also use `fcs-utils`, as a dev-dependency. Nothing depends back up toward the front-ends, so
 the detection/crop/enhance logic stays UI-agnostic and is exercised by both
@@ -38,6 +38,8 @@ graph TD
     gui --> core
     gui --> mapping
     gui -->|features: webcam| utils
+    cli --> base
+    gui --> base
     utils --> core
     utils --> base
     core --> base
@@ -46,12 +48,12 @@ graph TD
 | Crate | Depends on | Role |
 |-------|------------|------|
 | `fcs-base` | — | Foundation: the `wgpu` device, buffer pool and profiler, the CUDA runtime, telemetry, colours, points, CPU resizing, data-file paths, and the detection and GPU settings. |
-| `fcs-utils` | `fcs-core`, `fcs-base` | App layer: image loading, config structs, Laplacian quality scoring, CPU+GPU enhancement, and output encoders. Re-exports what moved to `fcs-base` under its old paths. |
+| `fcs-utils` | `fcs-core`, `fcs-base` | App layer: image loading, config structs, Laplacian quality scoring, CPU+GPU enhancement, and output encoders. |
 | `fcs-mapping` | — | Tabular ingestion: reads CSV, Excel, Parquet, and SQLite tables into source/output path pairs. Depends on nothing else in the workspace. |
 | `fcs-core` | `fcs-base` | Detection and geometry: WGSL and built-in CPU inference, decoding, `calculate_crop_region`. |
 | `fcs-ort` | — | Development-only ONNX Runtime bindings for parity tests and benchmarks. |
-| `fcs-cli` | `fcs-core`, `fcs-utils`, `fcs-mapping` | Synchronous batch front-end with GPU auto-detection and a shared enhancement/shape-mask context. |
-| `fcs-qt` | `fcs-core`, `fcs-utils`, `fcs-mapping` | Desktop front-end on Qt Quick (Qt Bridge for Rust); runs detection and export on worker threads and hands results back to the Qt thread. Standalone crate. |
+| `fcs-cli` | `fcs-core`, `fcs-utils`, `fcs-base`, `fcs-mapping` | Synchronous batch front-end with GPU auto-detection and a shared enhancement/shape-mask context. |
+| `fcs-qt` | `fcs-core`, `fcs-utils`, `fcs-base`, `fcs-mapping` | Desktop front-end on Qt Quick (Qt Bridge for Rust); runs detection and export on worker threads and hands results back to the Qt thread. Standalone crate. |
 
 This document focuses on the crop calculation pipeline introduced in Phase 4 and extended through Phase 9.
 
@@ -90,7 +92,7 @@ the `Identity` aliases torch emits for tensors that happen to be equal, which ot
 biases with no initializer of their own.
 
 Both engines agree with ONNX Runtime to about 1e-05; `fcs-core/tests/scrfd_parity.rs`
-uses it as a development-only oracle. `tests/python_parity.rs` checks the shipping
+uses it as a development-only oracle. `fcs-utils/tests/python_parity.rs` checks the shipping
 built-in path against saved Python detections on real photographs.
 
 Eye refinement uses the fixed Rust CPU graph in `eye_refiner/native.rs`. The application
@@ -109,7 +111,7 @@ The desktop app keeps up to 50 undo steps per photo, each a snapshot of the phot
 
 ## Benchmarks
 
-`fcs-core/benches/crop_enhance.rs` provides a Criterion micro-benchmark for the combined crop + enhancement pipeline. It generates a synthetic high-frequency region, runs `crop_face_from_image`, and immediately applies the enhancement stack. Use `cargo bench -p fcs-core crop_enhance` to track latency when tuning algorithms.
+`fcs-utils/benches/crop_enhance.rs` provides a Criterion micro-benchmark for the combined crop + enhancement pipeline. It generates a synthetic high-frequency region, runs `crop_face_from_image`, and immediately applies the enhancement stack. Use `cargo bench -p fcs-utils crop_enhance` to track latency when tuning algorithms.
 
 ### GPU Pipeline Architecture
 
@@ -187,7 +189,7 @@ centre-duplicated boxes at a lowered confidence floor has not been measured.
 | Face extraction      | `fcs-core/src/face_cropper.rs`         | Ensures resize dimensions match configuration   |
 | Quality scoring      | `fcs-utils/src/quality.rs`             | Threshold bucketing, filters, suffix logic      |
 | Enhancement pipeline | `fcs-utils/src/enhance.rs`             | Unit + pipeline parity tests                    |
-| Full crop workflow   | `fcs-core/tests/full_crop_workflow.rs` | Integration test from detection to export       |
+| Full crop workflow   | `fcs-utils/tests/full_crop_workflow.rs` | Integration test from detection to export       |
 | CLI scenarios        | `fcs-cli/tests/*.rs`                   | Snapshot, batch, naming, enhancement workflows  |
 | Desktop app          | `fcs-qt/tests/qml`, `fcs-qt/packaging/e2e.ps1` | Screens against a mock Studio; the packaged app driven through UI Automation |
 

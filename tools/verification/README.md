@@ -2,7 +2,7 @@
 
 This verifies the production `CropRegion` implementation, rather than a separately
 written Lean version. `lib.rs` imports `fcs-core/src/framing/region.rs` directly;
-the app re-exports the same type through its existing public paths.
+`fcs-core` exports it as `fcs_core::CropRegion`.
 It also imports the production helpers in `fcs-core/src/tensor/size.rs` used by
 the CPU tensor constructors and GPU buffer sizing.
 It directly imports `tensor/layout.rs` for CPU inference planes,

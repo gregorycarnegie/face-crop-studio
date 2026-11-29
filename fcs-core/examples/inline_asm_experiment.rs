@@ -378,7 +378,7 @@ fn main() -> Result<()> {
         })),
     )];
     for path in std::env::args().skip(1) {
-        images.push((path.clone(), fcs_utils::load_image(path)?));
+        images.push((path.clone(), image::open(&path)?));
     }
     let model =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/scrfd80k_500m_640.onnx");
