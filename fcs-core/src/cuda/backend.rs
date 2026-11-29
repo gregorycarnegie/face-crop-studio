@@ -16,12 +16,12 @@ use crate::{
     },
 };
 
-use fcs_base::cuda::runtime::Runtime;
+use fcs_base::cuda::Kernels;
 
 /// Weights are shared read-only; each inference borrows an [`Executor`] of its own.
 #[derive(Debug)]
 pub(crate) struct CudaDetector {
-    runtime: Arc<Runtime>,
+    kernels: Arc<Kernels>,
     weights: Vec<Option<(CudaSlice<f32>, CudaSlice<f32>)>>,
     shapes: Vec<[usize; 4]>,
     /// How many consecutive steps each step's launch writes: sibling heads run as one wider
@@ -39,7 +39,7 @@ impl Drop for CudaDetector {
     /// that error on the shared context: every later CUDA call returned INVALID_CONTEXT. Binding
     /// first lets the fields below free normally.
     fn drop(&mut self) {
-        if let Err(err) = self.runtime.context.bind_to_thread() {
+        if let Err(err) = self.kernels.context.bind_to_thread() {
             log::warn!("CUDA detector buffers may leak: {err}");
         }
     }
@@ -108,8 +108,8 @@ impl CudaDetector {
             .filter(|name| !name.is_empty())
             .collect();
         let map = OnnxInitializerMap::load(path, &names)?;
-        let runtime = Runtime::new()?;
-        let stream = runtime.context.default_stream();
+        let kernels = Kernels::new()?;
+        let stream = kernels.context.default_stream();
         let mut host = Vec::with_capacity(STEPS.len());
         let mut shapes = vec![[1, 3, INPUT_SIZE as usize, INPUT_SIZE as usize]];
         for (index, step) in STEPS.iter().enumerate() {
@@ -203,7 +203,7 @@ impl CudaDetector {
             .collect::<Result<_>>()?;
         stream.synchronize()?;
         Ok(Self {
-            runtime,
+            kernels,
             weights,
             shapes,
             covers,
@@ -284,7 +284,7 @@ impl CudaDetector {
 
     /// Allocate an inference's buffers, then record its launches into a graph.
     fn capture(&self) -> Result<Executor> {
-        let stream = self.runtime.context.new_stream()?;
+        let stream = self.kernels.context.new_stream()?;
         let side = INPUT_SIZE as usize;
         let rgb = stream.alloc_zeros::<u8>(side * side * 3)?;
         let params = stream.alloc_zeros::<u32>(3)?;
@@ -379,7 +379,7 @@ impl CudaDetector {
             // above; the shortlist buffers hold CANDIDATES rows of one id and nine values.
             unsafe {
                 stream
-                    .launch_builder(&self.runtime.candidates)
+                    .launch_builder(&self.kernels.candidates)
                     .arg(&buffers[buffer])
                     .arg(params)
                     .arg(&mut *count)
@@ -413,7 +413,7 @@ impl CudaDetector {
         // SAFETY: `rgb` holds a full square and `input` is exactly the 3 x size x size tensor.
         unsafe {
             stream
-                .launch_builder(&self.runtime.normalize)
+                .launch_builder(&self.kernels.normalize)
                 .arg(rgb)
                 .arg(dims)
                 .arg(input)
@@ -492,7 +492,7 @@ impl CudaDetector {
                             let partial =
                                 scratch[index].as_mut().context("missing CUDA scratch")?;
                             stream
-                                .launch_builder(&self.runtime.conv_partial)
+                                .launch_builder(&self.kernels.conv_partial)
                                 .arg(&before[views[input].0])
                                 .arg(weights)
                                 .arg(&mut *partial)
@@ -512,7 +512,7 @@ impl CudaDetector {
                                     shared_mem_bytes: 0,
                                 })?;
                             stream
-                                .launch_builder(&self.runtime.conv_reduce)
+                                .launch_builder(&self.kernels.conv_reduce)
                                 .arg(&*partial)
                                 .arg(bias)
                                 .arg(&mut *output)
@@ -523,11 +523,11 @@ impl CudaDetector {
                                 .launch(config)?;
                         } else {
                             let function = if kernel == 1 && groups == 1 {
-                                &self.runtime.pointwise
+                                &self.kernels.pointwise
                             } else if in_per_group == 1 && groups == out_channels {
-                                &self.runtime.depthwise
+                                &self.kernels.depthwise
                             } else {
-                                &self.runtime.conv
+                                &self.kernels.conv
                             };
                             let mut launch = stream.launch_builder(function);
                             launch
@@ -543,7 +543,7 @@ impl CudaDetector {
                     }
                     Step::Add { a, b } => {
                         stream
-                            .launch_builder(&self.runtime.add)
+                            .launch_builder(&self.kernels.add)
                             .arg(&before[views[a].0])
                             .arg(&before[views[b].0])
                             .arg(&mut *output)
@@ -553,7 +553,7 @@ impl CudaDetector {
                     Step::Upsample2x { input } => {
                         let [_, c, h, w] = self.shapes[input];
                         stream
-                            .launch_builder(&self.runtime.upsample)
+                            .launch_builder(&self.kernels.upsample)
                             .arg(&before[views[input].0])
                             .arg(&mut *output)
                             .arg(&(c as u32))
@@ -646,7 +646,7 @@ mod tests {
                 });
                 let input = crate::scrfd::normalize(&letterbox, INPUT_SIZE);
                 let expected = crate::scrfd::plan::run(
-                    crate::cpu::tensor::Tensor::new(1, 3, side, side, input)?,
+                    crate::cpu::Tensor::new(1, 3, side, side, input)?,
                     &cpu,
                 )?;
                 Ok((letterbox, expected))
@@ -677,7 +677,7 @@ mod tests {
             include_str!("../../../fcs-base/src/cuda/windows.ptx"),
             include_str!("../../../fcs-base/src/cuda/linux.ptx"),
         ] {
-            cuda.runtime = Arc::new(Runtime::from_ptx(ptx)?);
+            cuda.kernels = Arc::new(Kernels::from_ptx(ptx)?);
             // Executors captured the previous module's kernels.
             cuda.idle.get_mut().unwrap().clear();
             check(&cuda)?;

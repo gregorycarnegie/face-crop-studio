@@ -1,4 +1,4 @@
-#[path = "../../fcs-core/src/cropper/region.rs"]
+#[path = "../../fcs-core/src/framing/region.rs"]
 pub mod region;
 
 #[path = "../../fcs-core/src/tensor/size.rs"]

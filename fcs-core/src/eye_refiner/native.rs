@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     cpu::{
+        Tensor,
         nchwc::{self, Arena, BLOCK, Blocked, DenseWeights},
-        tensor::Tensor,
     },
     onnx::OnnxInitializerMap,
 };

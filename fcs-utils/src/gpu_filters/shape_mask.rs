@@ -5,13 +5,11 @@ use bytemuck::cast_slice;
 use image::{DynamicImage, RgbaImage};
 use wgpu::util::DeviceExt;
 
-use crate::{
-    create_gpu_pipeline, gpu_readback,
-    shape::{CropShape, outline_points_for_rect},
-    storage_buffer_entry, uniform_buffer_entry,
-};
+use crate::shape::{CropShape, outline_points_for_rect};
+use fcs_base::gpu::{GpuBufferPool, GpuContext, buffer_pool, pack_rgba_pixels, unpack_rgba_pixels};
+use fcs_base::{create_gpu_pipeline, gpu_readback, storage_buffer_entry, uniform_buffer_entry};
 
-use super::{GpuBufferPool, GpuContext, SHAPE_MASK_WGSL, pack_rgba_pixels, unpack_rgba_pixels};
+use super::SHAPE_MASK_WGSL;
 
 /// The densest outline the per-pixel shader takes. Each pixel tests every edge, four samples
 /// each; above this (Koch shapes from 9 sides at 3 iterations, or a Koch rectangle at 4) the CPU
@@ -83,7 +81,7 @@ impl GpuShapeMask {
     /// alpha coverage is independent of this tint.
     ///
     /// Returns `Ok(None)` for shapes this pass does not handle -- rectangles, outlines with
-    /// fewer than three points, and outlines over [`MAX_POINTS`] -- and the caller uses the CPU
+    /// fewer than three points, and outlines over `MAX_POINTS` (512) -- and the caller uses the CPU
     /// mask. Otherwise returns RGBA8, or an error on allocation/readback failure.
     pub fn apply(
         &self,
@@ -91,7 +89,7 @@ impl GpuShapeMask {
         shape: &CropShape,
         vignette_softness: f32,
         vignette_intensity: f32,
-        vignette_color: crate::color::RgbaColor,
+        vignette_color: fcs_base::RgbaColor,
     ) -> Result<Option<DynamicImage>> {
         if matches!(shape, CropShape::Rectangle) {
             return Ok(None);
@@ -116,8 +114,8 @@ impl GpuShapeMask {
         let queue = self.context.queue();
         let buffer_size = (pixels_u32.len() * std::mem::size_of::<u32>()) as wgpu::BufferAddress;
 
-        let storage_usage = super::buffer_pool::STORAGE_RW;
-        let readback_usage = super::buffer_pool::READBACK;
+        let storage_usage = buffer_pool::STORAGE_RW;
+        let readback_usage = buffer_pool::READBACK;
 
         let storage = self
             .pool
@@ -206,10 +204,10 @@ impl GpuShapeMask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::RgbaColor;
+    use fcs_base::RgbaColor;
     use image::RgbaImage;
 
-    use crate::gpu::test_support::test_context;
+    use fcs_base::gpu::test_support::test_context;
 
     #[test]
     fn rectangle_variant_returns_none() {

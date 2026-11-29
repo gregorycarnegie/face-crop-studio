@@ -1,7 +1,7 @@
 # Lean proofs of production integer and byte operations
 
 This verifies the production `CropRegion` implementation, rather than a separately
-written Lean version. `lib.rs` imports `fcs-core/src/cropper/region.rs` directly;
+written Lean version. `lib.rs` imports `fcs-core/src/framing/region.rs` directly;
 the app re-exports the same type through its existing public paths.
 It also imports the production helpers in `fcs-core/src/tensor/size.rs` used by
 the CPU tensor constructors and GPU buffer sizing.

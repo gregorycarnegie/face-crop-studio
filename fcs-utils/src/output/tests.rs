@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    color::RgbaColor,
-    config::{CropSettings, PositioningMode},
-};
+use crate::config::CropSettings;
+use fcs_base::{PositioningMode, RgbaColor};
 use image::{DynamicImage, Rgba, RgbaImage};
 use rstest::rstest;
 use serde_json::Value;
@@ -1004,7 +1002,7 @@ fn xmp_segment_fits_exactly_at_the_u16_limit_and_not_one_block_past_it() {
 /// unrecognised.
 #[test]
 fn png_compression_default_keyword_parses_without_a_warning() {
-    use crate::telemetry::log_capture::capture;
+    use fcs_base::telemetry::log_capture::capture;
     let mut parsed = None;
     let lines = capture(|| parsed = Some(PngCompression::parse("default")));
     assert_eq!(parsed, Some(PngCompression::Default));

@@ -4,8 +4,6 @@
 //! tensor-friendly layouts while preserving compatibility with OpenCV glue code.
 
 use anyhow::{Context, Result};
-/// Resizing moved to `fcs_base`; re-exported so the old paths keep working.
-pub use fcs_base::resize::{resize_image, resize_rgba_fast};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, metadata::Orientation};
 use rayon::prelude::*;
 use std::path::Path;

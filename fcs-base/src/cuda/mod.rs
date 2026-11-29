@@ -9,9 +9,9 @@ use std::sync::{
 pub const WARNING: &str = "CUDA Rust is experimental. It may crash, run slower, or produce different results. Requires a compatible NVIDIA GPU and driver; detection, enhancement and masking use CUDA.";
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-#[doc(hidden)]
-#[allow(missing_docs)]
-pub mod runtime;
+mod runtime;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use runtime::Kernels;
 
 /// Probe asynchronously once, so opening Settings never blocks on a driver or PTX compilation.
 /// `None` means the probe is pending; `Err` explains why activation is disabled.
@@ -30,8 +30,8 @@ pub fn availability() -> Option<&'static Result<String, String>> {
 fn probe() -> Result<String, String> {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        runtime::Runtime::from_ptx(runtime::PTX)
-            .and_then(|runtime| Ok(runtime.context.name()?))
+        Kernels::from_ptx(runtime::PTX)
+            .and_then(|kernels| Ok(kernels.context.name()?))
             .map_err(|e| format!("{e:#}"))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]

@@ -16,7 +16,7 @@ use image::DynamicImage;
 use std::{path::Path, sync::Arc};
 
 use crate::{postprocess::Detection, scrfd::ScrfdDetector};
-use fcs_base::config::DetectionSettings;
+use fcs_base::settings::DetectionSettings;
 
 /// What one detection run produced.
 #[derive(Debug, Clone)]
@@ -64,7 +64,7 @@ pub const SCRFD_NMS_THRESHOLD: f32 = 0.4;
 
 impl FaceDetector {
     /// Opt into the experimental CUDA Rust engine, validating GPU policy and hardware.
-    pub fn load_from_cuda(path: &Path, gpu: &fcs_base::config::GpuSettings) -> Result<Self> {
+    pub fn load_from_cuda(path: &Path, gpu: &fcs_base::settings::GpuSettings) -> Result<Self> {
         ScrfdDetector::load_from_cuda(path, gpu).map(Self::new)
     }
 
@@ -115,7 +115,7 @@ impl FaceDetector {
             scrfd: Arc::new(scrfd),
             score_threshold: SCRFD_SCORE_THRESHOLD,
             nms_threshold: SCRFD_NMS_THRESHOLD,
-            top_k: fcs_base::config::DEFAULT_TOP_K,
+            top_k: fcs_base::settings::DEFAULT_TOP_K,
         }
     }
 
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn cuda_cannot_bypass_the_disabled_gpu_policy() {
-        let settings = fcs_base::config::GpuSettings {
+        let settings = fcs_base::settings::GpuSettings {
             enabled: false,
             ..Default::default()
         };

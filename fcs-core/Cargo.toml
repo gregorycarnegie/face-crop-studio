@@ -38,7 +38,7 @@ mimalloc.workspace = true
 # The app crate, for tests and examples that load images or export crops the way the app does.
 # A dev-dependency cycle (fcs-utils depends on fcs-core): integration tests link the same
 # fcs-core build fcs-utils does, so keep `src/` unit tests off it.
-fcs-utils = { workspace = true, features = ["fixtures"] }
+fcs-utils.workspace = true
 fcs-base = { workspace = true, features = ["fixtures"] }
 proptest.workspace = true
 rstest.workspace = true

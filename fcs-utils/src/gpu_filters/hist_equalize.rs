@@ -5,12 +5,13 @@ use bytemuck::{bytes_of, cast_slice};
 use image::{DynamicImage, RgbaImage};
 use wgpu::util::DeviceExt;
 
-use super::{
-    GpuBufferPool, GpuContext, HIST_EQUALIZE_WGSL,
+use super::HIST_EQUALIZE_WGSL;
+use fcs_base::gpu::{
+    GpuBufferPool, GpuContext,
     buffer_pool::{READBACK, STORAGE_RW},
     pack_rgba_pixels, unpack_rgba_pixels,
 };
-use crate::{gpu_readback, gpu_uniforms, storage_buffer_entry, uniform_buffer_entry};
+use fcs_base::{gpu_readback, gpu_uniforms, storage_buffer_entry, uniform_buffer_entry};
 
 gpu_uniforms!(HistogramUniforms, 3, {
     pixel_count: u32,
@@ -356,7 +357,7 @@ impl GpuHistogramEqualizer {
 mod tests {
     use super::*;
 
-    use crate::gpu::test_support::{assert_plausible_output, gradient_image, test_context};
+    use fcs_base::gpu::test_support::{assert_plausible_output, gradient_image, test_context};
 
     #[test]
     fn memory_usage_grows_after_a_pass_and_resets_when_cleared() {
@@ -433,7 +434,7 @@ mod tests {
 
     #[test]
     fn the_profiler_times_every_pass_of_a_real_op() {
-        let Some(ctx) = crate::gpu::test_support::profiling_context() else {
+        let Some(ctx) = fcs_base::gpu::test_support::profiling_context() else {
             eprintln!("Skipping profiler test: no GPU");
             return;
         };
@@ -444,9 +445,9 @@ mod tests {
 
         // A real op through the normal API: this is the path the instrumentation has to
         // work on, and it proves the label plumbed through from the pass descriptor.
-        let equalizer =
-            crate::gpu::GpuHistogramEqualizer::new(ctx.clone()).expect("histogram equalizer");
-        let image = crate::gpu::test_support::gradient_image(256, 256);
+        let equalizer = crate::gpu_filters::GpuHistogramEqualizer::new(ctx.clone())
+            .expect("histogram equalizer");
+        let image = fcs_base::gpu::test_support::gradient_image(256, 256);
         equalizer.equalize(&image).expect("equalize");
 
         let timings = ctx.take_pass_timings().expect("timings");

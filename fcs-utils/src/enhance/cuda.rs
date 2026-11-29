@@ -9,16 +9,17 @@ use super::{
     EnhancementSettings, detail::apply_unsharp_with_preblur, red_eye::apply_red_eye_removal,
 };
 use crate::{
-    color::RgbaColor,
-    cuda::runtime::Runtime,
-    gpu::{
-        GpuPixelAdjust, RedEye, gaussian_blur::build_kernel, pack_rgba_pixels, unpack_rgba_pixels,
-    },
+    gpu_filters::{GpuPixelAdjust, gaussian_blur::build_kernel},
     shape::{CropShape, outline_points_for_rect},
+};
+use fcs_base::{
+    RgbaColor,
+    cuda::Kernels,
+    gpu::{RedEye, pack_rgba_pixels, unpack_rgba_pixels},
 };
 
 pub(super) struct CudaEnhancer {
-    pub runtime: Arc<Runtime>,
+    pub kernels: Arc<Kernels>,
 }
 
 fn config(len: u32) -> LaunchConfig {
@@ -30,8 +31,8 @@ fn config(len: u32) -> LaunchConfig {
 }
 
 impl CudaEnhancer {
-    pub fn new(runtime: Arc<Runtime>) -> Self {
-        Self { runtime }
+    pub fn new(kernels: Arc<Kernels>) -> Self {
+        Self { kernels }
     }
 
     fn upload(&self, image: &DynamicImage) -> Result<(Arc<CudaStream>, CudaSlice<u32>, u32)> {
@@ -42,7 +43,7 @@ impl CudaEnhancer {
             image.width() <= i32::MAX as u32 - 12 && image.height() <= i32::MAX as u32 - 12,
             "CUDA dimensions are too large"
         );
-        let stream = self.runtime.context.new_stream()?;
+        let stream = self.kernels.context.new_stream()?;
         let data = stream.clone_htod(&pixels)?;
         Ok((stream, data, pixels.len() as u32))
     }
@@ -74,7 +75,7 @@ impl CudaEnhancer {
         // SAFETY: equal-sized disjoint images, validated dimensions, and 2*radius+1 weights.
         unsafe {
             stream
-                .launch_builder(&self.runtime.blur)
+                .launch_builder(&self.kernels.blur)
                 .arg(pixels)
                 .arg(&mut temp)
                 .arg(&weights)
@@ -84,7 +85,7 @@ impl CudaEnhancer {
                 .arg(&0u32)
                 .launch(config(width * height))?;
             stream
-                .launch_builder(&self.runtime.blur)
+                .launch_builder(&self.kernels.blur)
                 .arg(&temp)
                 .arg(&mut output)
                 .arg(&weights)
@@ -124,19 +125,19 @@ impl CudaEnhancer {
                 let mut histogram = stream.alloc_zeros::<u32>(768)?;
                 let mut lut = stream.alloc_zeros::<u32>(768)?;
                 stream
-                    .launch_builder(&self.runtime.histogram)
+                    .launch_builder(&self.kernels.histogram)
                     .arg(&pixels)
                     .arg(&mut histogram)
                     .arg(&len)
                     .launch(config(len))?;
                 stream
-                    .launch_builder(&self.runtime.lut)
+                    .launch_builder(&self.kernels.lut)
                     .arg(&histogram)
                     .arg(&mut lut)
                     .arg(&len)
                     .launch(config(3))?;
                 stream
-                    .launch_builder(&self.runtime.equalize)
+                    .launch_builder(&self.kernels.equalize)
                     .arg(&mut pixels)
                     .arg(&lut)
                     .arg(&len)
@@ -154,7 +155,7 @@ impl CudaEnhancer {
                     | (u32::from((settings.contrast - 1.0).abs() >= 1e-6) << 2)
                     | (u32::from((settings.saturation - 1.0).abs() >= 1e-6) << 3);
                 stream
-                    .launch_builder(&self.runtime.pixel)
+                    .launch_builder(&self.kernels.pixel)
                     .arg(&mut pixels)
                     .arg(&len)
                     .arg(&2f32.powf(settings.exposure_stops))
@@ -169,7 +170,7 @@ impl CudaEnhancer {
                 let radius =
                     ((settings.skin_smooth_sigma_space.max(0.1) * 2.0).ceil() as u32).clamp(1, 8);
                 stream
-                    .launch_builder(&self.runtime.bilateral)
+                    .launch_builder(&self.kernels.bilateral)
                     .arg(&pixels)
                     .arg(&mut output)
                     .arg(&width)
@@ -199,7 +200,7 @@ impl CudaEnhancer {
                 )?;
                 let mut output = stream.alloc_zeros::<u32>(len as usize)?;
                 stream
-                    .launch_builder(&self.runtime.background)
+                    .launch_builder(&self.kernels.background)
                     .arg(&pixels)
                     .arg(&blurred)
                     .arg(&mut output)
@@ -236,7 +237,7 @@ impl CudaEnhancer {
         // SAFETY: the polygon has at least three points and pixels matches the validated extent.
         unsafe {
             stream
-                .launch_builder(&self.runtime.shape)
+                .launch_builder(&self.kernels.shape)
                 .arg(&mut pixels)
                 .arg(&polygon)
                 .arg(&width)
@@ -278,7 +279,7 @@ mod tests {
     #[test]
     #[ignore = "requires a compatible NVIDIA GPU and a WESL GPU adapter"]
     fn cuda_image_passes_match_wesl_and_support_concurrent_exports() -> Result<()> {
-        let context = crate::gpu::test_support::test_context().context("WESL GPU required")?;
+        let context = fcs_base::gpu::test_support::test_context().context("WESL GPU required")?;
         let wesl = WgpuEnhancer::new(context)?;
         let neutral = EnhancementSettings {
             unsharp_amount: 0.0,
@@ -368,7 +369,7 @@ mod tests {
             include_str!("../../../fcs-base/src/cuda/windows.ptx"),
             include_str!("../../../fcs-base/src/cuda/linux.ptx"),
         ] {
-            let cuda = CudaEnhancer::new(Arc::new(Runtime::from_ptx(ptx)?));
+            let cuda = CudaEnhancer::new(Arc::new(Kernels::from_ptx(ptx)?));
             let sixteen = DynamicImage::ImageLuma16(image::ImageBuffer::from_pixel(
                 3,
                 2,

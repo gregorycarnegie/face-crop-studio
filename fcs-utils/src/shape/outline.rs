@@ -1,6 +1,6 @@
 //! Outline generation for crop shapes.
 
-use crate::point::Point;
+use fcs_base::point::Point;
 
 use super::types::{CropShape, MIN_POLYGON_SIDES, PolygonCornerStyle};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};

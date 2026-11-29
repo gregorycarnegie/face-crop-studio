@@ -18,11 +18,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use fcs_core::wgsl::{
-    GpuInferenceOps, GpuTensor,
-    conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims},
+    Conv2dChannels, Conv2dConfig, Conv2dOptions, GpuInferenceOps, GpuTensor, SpatialDims,
 };
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use wgpu::util::DeviceExt;
 
 #[global_allocator]

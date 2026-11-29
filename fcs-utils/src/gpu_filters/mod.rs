@@ -1,13 +1,5 @@
-//! GPU context management helpers built on top of `wgpu`.
-//!
-//! This module keeps GPU initialization code in one place so the CLI and GUI
-//! can share the same device/queue plumbing while still offering a CPU
-//! fallback when no compatible adapter is present.
-//!
-//! The device, buffer pool and profiler live in `fcs_base::gpu` and are re-exported here; the
-//! enhancement passes below are this crate's own.
-
-pub use fcs_base::gpu::*;
+//! The GPU enhancement passes, each a `wgpu` pipeline on the shared device in
+//! `fcs_base::gpu`. Callers keep a CPU fallback for when no adapter is present.
 
 /// Per-pixel exposure/brightness/contrast/saturation adjust shader.
 pub const PIXEL_ADJUST_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/pixel_adjust.wgsl"));

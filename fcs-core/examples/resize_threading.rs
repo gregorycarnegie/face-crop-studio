@@ -21,7 +21,7 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use fcs_utils::resize_image;
+use fcs_base::resize_image;
 use image::imageops::FilterType;
 
 #[global_allocator]

@@ -5,7 +5,7 @@ use std::{
 };
 
 use assert_cmd::cargo::cargo_bin_cmd;
-use fcs_utils::{fixture_path, normalize_path};
+use fcs_base::{fixture_path, normalize_path};
 use image::{ImageBuffer, Rgb};
 use serde::Deserialize;
 use serde_json::Value;

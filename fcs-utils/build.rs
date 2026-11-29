@@ -8,7 +8,7 @@ fn main() {
         "shape_mask",
         "hist_equalize",
     ] {
-        let source = format!("src/gpu/{shader}.wesl");
+        let source = format!("src/gpu_filters/{shader}.wesl");
         let compiled = compiler
             .compile(&source)
             .unwrap_or_else(|err| panic!("failed to compile {source}: {err}"));

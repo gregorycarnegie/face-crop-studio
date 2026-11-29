@@ -45,8 +45,6 @@ workspace = true
 optional = true
 
 [features]
-# Test fixture helpers; enabled by dev-dependencies only so they stay out of release builds.
-fixtures = ["fcs-base/fixtures"]
 webcam = ["dep:nokhwa"]
 raw = ["dep:imagepipe"]
 heic = ["dep:libheif-rs"]

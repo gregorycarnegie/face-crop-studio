@@ -25,8 +25,9 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use fcs_core::{
-    cpu::tensor::Tensor,
+    cpu::Tensor,
     scrfd::{
         self,
         gpu_plan::{self as scrfd_gpu, ScrfdGpuWeights},
@@ -34,7 +35,6 @@ use fcs_core::{
     },
     wgsl::{GpuInferenceOps, GpuTensor},
 };
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;

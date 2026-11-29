@@ -10,34 +10,55 @@ pub(crate) const PTX: &str = include_str!("windows.ptx");
 #[cfg(target_os = "linux")]
 pub(crate) const PTX: &str = include_str!("linux.ptx");
 
-/// Every kernel, resolved once; loading them all is also the module's validation.
+/// Every kernel in the embedded PTX, resolved once on the first capable device; loading them
+/// all is also the module's validation.
 #[derive(Debug)]
-pub struct Runtime {
+pub struct Kernels {
+    /// The device context the kernels were loaded on.
     pub context: Arc<CudaContext>,
+    /// Direct convolution, one thread per output element.
     pub conv: CudaFunction,
+    /// Split-K convolution partial sums, for narrow outputs over deep inputs.
     pub conv_partial: CudaFunction,
+    /// Adds `conv_partial`'s sums in chunk order, plus bias, so results are reproducible.
     pub conv_reduce: CudaFunction,
+    /// 1x1 convolution.
     pub pointwise: CudaFunction,
+    /// Depthwise convolution.
     pub depthwise: CudaFunction,
+    /// Element-wise tensor addition.
     pub add: CudaFunction,
+    /// Nearest-neighbour 2x upsampling.
     pub upsample: CudaFunction,
+    /// Letterboxes RGB bytes into the detector's normalised NCHW input.
     pub normalize: CudaFunction,
+    /// Shortlists one level's anchors whose score logit reaches the threshold.
     pub candidates: CudaFunction,
+    /// Exposure, brightness, contrast and saturation on packed RGBA.
     pub pixel: CudaFunction,
+    /// One separable Gaussian blur pass.
     pub blur: CudaFunction,
+    /// Edge-preserving bilateral smoothing.
     pub bilateral: CudaFunction,
+    /// Blends the sharp and blurred images through a central ellipse.
     pub background: CudaFunction,
+    /// Per-channel histogram counts.
     pub histogram: CudaFunction,
+    /// Equalisation lookup table from the histogram.
     pub lut: CudaFunction,
+    /// Applies the equalisation lookup table.
     pub equalize: CudaFunction,
+    /// Crop-shape mask and edge vignette.
     pub shape: CudaFunction,
 }
 
-impl Runtime {
+impl Kernels {
+    /// The process-wide kernels from the embedded PTX, loaded on first use; a failure is
+    /// remembered too.
     pub fn new() -> Result<Arc<Self>> {
-        static RUNTIME: std::sync::OnceLock<Result<Arc<Runtime>, String>> =
+        static KERNELS: std::sync::OnceLock<Result<Arc<Kernels>, String>> =
             std::sync::OnceLock::new();
-        RUNTIME
+        KERNELS
             .get_or_init(|| {
                 Self::from_ptx(PTX)
                     .map(Arc::new)
@@ -47,6 +68,7 @@ impl Runtime {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Loads `ptx` on the first device with compute capability 8.0 or newer.
     pub fn from_ptx(ptx: &str) -> Result<Self> {
         // SAFETY: only asks the CUDA wrapper to probe for its driver library.
         ensure!(

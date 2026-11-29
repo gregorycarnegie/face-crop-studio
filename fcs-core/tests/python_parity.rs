@@ -132,7 +132,7 @@ fn the_rust_path_agrees_with_the_python_reference() {
 #[test]
 fn the_cpu_graph_agrees_with_the_python_reference() {
     agrees_with_the_python_reference(|model| {
-        ScrfdDetector::load_from_with_gpu(model, &fcs_utils::GpuContextOptions::disabled())
+        ScrfdDetector::load_from_with_gpu(model, &fcs_base::GpuContextOptions::disabled())
     });
 }
 

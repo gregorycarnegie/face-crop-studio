@@ -3,12 +3,12 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use fcs_core::FaceDetector;
-use fcs_utils::{
-    EnhancementRuntime, EnhancementSettings,
-    config::{CropSettings, GpuSettings},
+use fcs_base::{
     gpu::{GpuAvailability, GpuContext, GpuContextOptions},
+    settings::GpuSettings,
 };
+use fcs_core::FaceDetector;
+use fcs_utils::{EnhancementRuntime, EnhancementSettings, config::CropSettings};
 
 // The CLI and GUI allocator. Without it every detection page-faults in a fresh 4.9 MB input
 // tensor, ~0.6 ms that the application never pays.

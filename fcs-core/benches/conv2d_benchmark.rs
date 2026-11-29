@@ -1,10 +1,8 @@
 use criterion::{Criterion, criterion_group, criterion_main};
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use fcs_core::wgsl::{
-    activation::ActivationKind,
-    conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims},
-    ops::GpuInferenceOps,
+    ActivationKind, Conv2dChannels, Conv2dConfig, Conv2dOptions, GpuInferenceOps, SpatialDims,
 };
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use std::{hint::black_box, sync::Arc};
 
 fn setup_gpu() -> Option<Arc<GpuContext>> {

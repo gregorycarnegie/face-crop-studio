@@ -22,8 +22,8 @@ use std::sync::mpsc;
 
 use anyhow::{Result, anyhow};
 use bytemuck::cast_slice;
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use fcs_core::wgsl::GpuTensor;
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;

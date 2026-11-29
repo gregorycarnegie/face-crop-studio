@@ -1,5 +1,5 @@
 use fcs_core::{
-    Detection, Landmark, crop_face_from_image, cropper::CropSettings, postprocess::BoundingBox,
+    Detection, Landmark, crop_face_from_image, framing::CropFraming, postprocess::BoundingBox,
 };
 use image::{DynamicImage, Rgba, RgbaImage};
 use tempfile::tempdir;
@@ -32,7 +32,7 @@ fn saves_crops_in_various_formats() {
 
     let dyn_img = DynamicImage::ImageRgba8(img);
 
-    let settings = CropSettings {
+    let settings = CropFraming {
         output_width: 200,
         output_height: 200,
         face_height_pct: 60.0,

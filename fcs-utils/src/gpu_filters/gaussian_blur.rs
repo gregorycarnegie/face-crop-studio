@@ -5,12 +5,13 @@ use bytemuck::{bytes_of, cast_slice};
 use image::{DynamicImage, RgbaImage};
 use wgpu::util::DeviceExt;
 
-use super::{
-    GAUSSIAN_BLUR_WGSL, GpuBufferPool, GpuContext,
+use super::GAUSSIAN_BLUR_WGSL;
+use fcs_base::gpu::{
+    GpuBufferPool, GpuContext,
     buffer_pool::{READBACK, STORAGE_RW},
     pack_rgba_pixels, unpack_rgba_pixels,
 };
-use crate::{
+use fcs_base::{
     create_gpu_pipeline, gpu_readback, gpu_uniforms, storage_buffer_entry, uniform_buffer_entry,
 };
 
@@ -271,7 +272,7 @@ mod tests {
     use image::RgbaImage;
     use rstest::rstest;
 
-    use crate::gpu::test_support::test_context;
+    use fcs_base::gpu::test_support::test_context;
 
     #[track_caller]
     fn close(actual: f32, expected: f32) {
@@ -392,7 +393,7 @@ mod tests {
         let image = DynamicImage::ImageRgba8(img);
 
         let result = blurrer.blur(&image, 2.0).expect("blur");
-        crate::gpu::test_support::assert_changed(&result, &image, "blur");
+        fcs_base::gpu::test_support::assert_changed(&result, &image, "blur");
 
         let out = result.to_rgba8();
         let centre = out.get_pixel(7, 7)[0];
@@ -432,7 +433,7 @@ mod tests {
             image::Rgba([120, 120, 120, 255]),
         ));
         let result = blurrer.blur(&image, 3.0).expect("blur");
-        crate::gpu::test_support::assert_plausible_output(&result, &image, "blur (uniform)");
+        fcs_base::gpu::test_support::assert_plausible_output(&result, &image, "blur (uniform)");
 
         for px in result.to_rgba8().pixels() {
             for ch in 0..3 {

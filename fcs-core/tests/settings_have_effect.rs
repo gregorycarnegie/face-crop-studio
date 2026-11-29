@@ -16,11 +16,12 @@
 //! wrong amount. Those need the specific tests that live beside each unit. This catches the
 //! failure that actually kept happening -- a control wired to nothing at all.
 
-use fcs_core::{CropSettings as CoreCropSettings, Detection, crop_face_from_image};
+use fcs_base::PositioningMode;
+use fcs_core::{CropFraming, Detection, crop_face_from_image};
 use fcs_utils::{
     CropShape, ImageFormatHint, MetadataContext, OutputOptions, PngCompression, QualityFilter,
     apply_enhancements, apply_shape_mask_dynamic,
-    config::{AppSettings, MetadataMode, PositioningMode},
+    config::{AppSettings, MetadataMode},
     quality::Quality,
     save_dynamic_image,
 };
@@ -47,8 +48,8 @@ fn detection() -> Detection {
         },
         // Tilted, so `eye_line_align` has an angle to correct.
         landmarks: [
-            Some(fcs_utils::point::Point::new(80.0, 85.0)),
-            Some(fcs_utils::point::Point::new(120.0, 95.0)),
+            Some(fcs_base::point::Point::new(80.0, 85.0)),
+            Some(fcs_base::point::Point::new(120.0, 95.0)),
             None,
             None,
             None,
@@ -75,7 +76,7 @@ fn baseline() -> AppSettings {
 
 /// Render a crop the way the front-ends do: geometry, then the shape mask, then enhancement.
 fn render(settings: &AppSettings) -> Vec<u8> {
-    let core: CoreCropSettings = (&settings.crop).into();
+    let core: CropFraming = (&settings.crop).into();
     let mut shaped = crop_face_from_image(&source(), &detection(), &core);
     apply_shape_mask_dynamic(
         &mut shaped,
@@ -152,7 +153,7 @@ fn assert_changes(
 // The crop has to reach past the source edge for the fill to show.
 #[case::crop_fill_color("crop.fill_color", |s: &mut AppSettings| {
     s.crop.face_height_pct = 5.0;
-    s.crop.fill_color = fcs_utils::color::RgbaColor {
+    s.crop.fill_color = fcs_base::color::RgbaColor {
         red: 255,
         green: 0,
         blue: 255,
@@ -164,7 +165,7 @@ fn assert_changes(
 #[case::crop_vignette_softness("crop.vignette_softness", |s: &mut AppSettings| s.crop.vignette_softness = 0.9)]
 #[case::crop_vignette_intensity("crop.vignette_intensity", |s: &mut AppSettings| s.crop.vignette_intensity = 1.0)]
 #[case::crop_vignette_color("crop.vignette_color", |s: &mut AppSettings| {
-    s.crop.vignette_color = fcs_utils::color::RgbaColor {
+    s.crop.vignette_color = fcs_base::color::RgbaColor {
         red: 255,
         green: 0,
         blue: 255,
@@ -245,7 +246,7 @@ fn non_image_settings_reach_their_consumers() {
     for (enabled, respect_env) in [(true, false), (false, true)] {
         settings.gpu.enabled = enabled;
         settings.gpu.respect_env = respect_env;
-        let options: fcs_utils::GpuContextOptions = (&settings.gpu).into();
+        let options: fcs_base::GpuContextOptions = (&settings.gpu).into();
         assert_eq!(options.enabled, enabled);
         assert_eq!(options.respect_env, respect_env);
     }

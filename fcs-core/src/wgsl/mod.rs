@@ -6,19 +6,19 @@
 //! [`crate::scrfd::gpu_plan`], which runs the whole detector on these ops.
 
 /// Elementwise activation functions for GPU tensors.
-pub mod activation;
+mod activation;
 /// Elementwise tensor addition shader support.
-pub mod add;
+mod add;
 /// Grouped convolution geometry and shader support.
-pub mod conv2d;
+mod conv2d;
 /// Max-pooling geometry and shader support.
-pub mod max_pool;
+mod max_pool;
 /// Reusable inference operations and tensor uploads on a shared GPU context.
-pub mod ops;
+mod ops;
 /// Nearest-neighbour spatial upsampling shader support.
-pub mod upsample2x;
+mod upsample2x;
 /// Recording compute dispatches in encoders or existing passes.
-pub mod utils;
+pub(crate) mod utils;
 
 #[cfg(test)]
 mod tests;
@@ -45,11 +45,12 @@ pub(crate) fn test_context() -> Option<std::sync::Arc<fcs_base::gpu::GpuContext>
 }
 
 pub use activation::ActivationKind;
-pub use conv2d::{Conv2dConfig, Conv2dOptions};
+pub use conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims};
+pub use max_pool::MaxPoolConfig;
 pub use ops::GpuInferenceOps;
 pub(crate) mod geometry;
 /// Device-resident float tensors and validated shapes.
-pub mod tensor;
+mod tensor;
 pub use tensor::{GpuTensor, TensorShape};
 
 const MAX_POOL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/pool.wgsl"));

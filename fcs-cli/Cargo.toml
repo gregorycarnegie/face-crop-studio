@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+fcs-base.workspace = true
 fcs-core.workspace = true
 fcs-mapping.workspace = true
 fcs-utils = { workspace = true, features = ["webcam", "raw", "heic"] }
@@ -29,7 +30,7 @@ walkdir.workspace = true
 insta.workspace = true
 googletest.workspace = true
 assert_cmd.workspace = true
-fcs-utils = { workspace = true, features = ["fixtures"] }
+fcs-base = { workspace = true, features = ["fixtures"] }
 proptest.workspace = true
 rstest.workspace = true
 tempfile.workspace = true

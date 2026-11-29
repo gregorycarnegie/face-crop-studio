@@ -85,8 +85,8 @@ impl From<&Detection> for DetectionRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fcs_base::point::Point;
     use fcs_core::BoundingBox;
-    use fcs_utils::point::Point;
     use rstest::rstest;
 
     #[rstest]

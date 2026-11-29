@@ -1,12 +1,11 @@
 //! GPU runtime and context management for fcs-cli.
 
 use anyhow::Result;
-use fcs_utils::{
-    EnhancementRuntime, EnhancementSettings, FinishedCrop, GpuAvailability, GpuContext,
-    GpuContextOptions, RedEye,
-    config::AppSettings,
+use fcs_base::{
+    GpuAvailability, GpuContext, GpuContextOptions, RedEye,
     gpu::{GpuStatusIndicator, GpuStatusMode},
 };
+use fcs_utils::{EnhancementRuntime, EnhancementSettings, FinishedCrop, config::AppSettings};
 use image::DynamicImage;
 use log::{debug, info, warn};
 use std::sync::Arc;
@@ -106,7 +105,7 @@ pub fn init_cli_gpu_runtime(
     enhancement: Option<&EnhancementSettings>,
 ) -> Result<CliGpuRuntime> {
     if settings.gpu.experimental_cuda {
-        eprintln!("Warning: {}", fcs_utils::cuda::WARNING);
+        eprintln!("Warning: {}", fcs_base::cuda::WARNING);
         anyhow::ensure!(
             settings.gpu.enabled,
             "CUDA Rust requires GPU acceleration to be enabled"
@@ -165,11 +164,8 @@ pub fn init_cli_gpu_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fcs_utils::{
-        EnhancementSettings,
-        config::AppSettings,
-        gpu::{GpuStatusIndicator, GpuStatusMode},
-    };
+    use fcs_base::gpu::{GpuStatusIndicator, GpuStatusMode};
+    use fcs_utils::{EnhancementSettings, config::AppSettings};
     use image::{DynamicImage, RgbaImage};
 
     fn no_gpu_settings() -> AppSettings {

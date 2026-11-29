@@ -20,7 +20,6 @@
 mod decode;
 pub mod gpu_plan;
 mod heads;
-/// Running the network without ONNX Runtime, on the built-in CPU graph.
 pub mod plan;
 mod slots;
 /// The generated step table; see `tools/dataset/scrfd_topology.zig`.
@@ -67,7 +66,7 @@ enum Backend {
 impl ScrfdDetector {
     /// Explicitly opt into CUDA Rust. Rejects disabled GPU policy and unsupported hardware.
     /// Errors are returned rather than silently selecting a different engine.
-    pub fn load_from_cuda(path: &Path, settings: &fcs_base::config::GpuSettings) -> Result<Self> {
+    pub fn load_from_cuda(path: &Path, settings: &fcs_base::settings::GpuSettings) -> Result<Self> {
         anyhow::ensure!(
             settings.enabled,
             "Enable GPU acceleration before enabling CUDA Rust"
@@ -248,7 +247,7 @@ impl ScrfdDetector {
                     .collect()
             }
             Backend::Cpu(weights) => {
-                let tensor = crate::cpu::tensor::Tensor::new(1, 3, side, side, input)?;
+                let tensor = crate::cpu::Tensor::new(1, 3, side, side, input)?;
                 Ok(plan::run(tensor, weights)?
                     .into_iter()
                     .map(|t| {

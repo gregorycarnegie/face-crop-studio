@@ -16,7 +16,6 @@ pub use profiler::{GpuProfiler, PassTiming, total_by_label};
 /// Platform-specific estimates of available video memory.
 pub mod memory;
 pub use memory::get_available_vram;
-/// Shared helpers for GPU tests, here and in crates built on this one (feature `test-support`).
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
 pub mod test_support;

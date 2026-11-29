@@ -3,13 +3,8 @@
 
 use anyhow::{Context, Result};
 use fcs_core::{BoundingBox, Detection, EyeRefiner, FaceDetector};
-use fcs_utils::{
-    EnhancementRuntime, FinishedCrop, GpuAvailability, GpuContext, GpuContextOptions,
-    MetadataContext, OutputClaims, OutputOptions, Quality, QualityFilter,
-    append_suffix_to_filename,
-    config::{AppSettings, DetectionSettings},
-    estimate_sharpness, load_image, load_image_raw, resolve_data_path, save_dynamic_image,
-};
+use fcs_base::{GpuAvailability, GpuContext, GpuContextOptions, resolve_data_path, settings::DetectionSettings};
+use fcs_utils::{EnhancementRuntime, FinishedCrop, MetadataContext, OutputClaims, OutputOptions, Quality, QualityFilter, append_suffix_to_filename, estimate_sharpness, load_image, load_image_raw, save_dynamic_image, config::AppSettings};
 use image::{DynamicImage, RgbImage, RgbaImage};
 use std::{
     path::{Path, PathBuf},
@@ -223,7 +218,7 @@ pub fn canvas(image: &DynamicImage) -> RgbImage {
 
 fn scaled(image: &DynamicImage, side: u32) -> RgbImage {
     let (w, h) = fit(image.width(), image.height(), side);
-    fcs_utils::resize_image(image, w, h, image::imageops::FilterType::Triangle)
+    fcs_base::resize_image(image, w, h, image::imageops::FilterType::Triangle)
 }
 
 fn fit(w: u32, h: u32, side: u32) -> (u32, u32) {
@@ -242,7 +237,7 @@ pub fn finish(
     detection: &Detection,
     settings: &AppSettings,
 ) -> fcs_utils::FinishedCrop {
-    let core: fcs_core::CropSettings = (&settings.crop).into();
+    let core: fcs_core::CropFraming = (&settings.crop).into();
     let raw = fcs_core::crop_face_from_image(image, detection, &core);
     let eyes = fcs_core::eye_positions(detection, image.width(), image.height(), &core);
     engine.enhancement.finish_crop(

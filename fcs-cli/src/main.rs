@@ -10,7 +10,8 @@ use std::{fs, sync::Arc};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use fcs_utils::{configure_telemetry, init_logging, normalize_path, resolve_data_path};
+use fcs_base::{configure_telemetry, normalize_path, resolve_data_path};
+use fcs_utils::init_logging;
 use log::info;
 use rayon::prelude::*;
 

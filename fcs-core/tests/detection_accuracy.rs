@@ -22,8 +22,8 @@
 
 use std::path::PathBuf;
 
+use fcs_base::settings::{DEFAULT_CONFIDENCE, DEFAULT_NMS_THRESHOLD};
 use fcs_core::{Detection, ScrfdDetector};
-use fcs_utils::config::{DEFAULT_CONFIDENCE, DEFAULT_NMS_THRESHOLD};
 
 /// Measured 107 of 145 (73.8%) on the development machine, less a margin of three. Five
 /// detections score within 0.02 of the 0.5 threshold, one at 0.5012; the same graph on another
@@ -79,7 +79,7 @@ fn root() -> PathBuf {
 fn detector() -> Option<ScrfdDetector> {
     let model = root().join("models/scrfd80k_500m_640.onnx");
     let detector =
-        ScrfdDetector::load_from_with_gpu(&model, &fcs_utils::GpuContextOptions::disabled());
+        ScrfdDetector::load_from_with_gpu(&model, &fcs_base::GpuContextOptions::disabled());
     if detector.is_none() {
         assert!(
             std::env::var_os("FCS_STRICT_TESTS").is_none(),

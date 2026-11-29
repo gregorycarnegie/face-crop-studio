@@ -6,21 +6,14 @@
 
 use crate::postprocess::BoundingBox;
 
-use fcs_base::color::RgbaColor;
-
-/// Alias exported alongside [`CropSettings`] so downstream crates don't need to depend on `fcs_base::color`.
-pub type FillColor = RgbaColor;
-
-// Re-export so existing `fcs_core::PositioningMode` usage keeps working; the canonical
-// definition lives in `fcs-base` so the config struct can store it directly.
-pub use fcs_base::PositioningMode;
+use fcs_base::{PositioningMode, RgbaColor};
 
 mod region;
 pub use region::CropRegion;
 
 /// Settings controlling how crops are computed and the output size.
 #[derive(Debug, Clone)]
-pub struct CropSettings {
+pub struct CropFraming {
     /// Desired output width in pixels.
     pub output_width: u32,
     /// Desired output height in pixels.
@@ -37,12 +30,12 @@ pub struct CropSettings {
     /// where negative moves the face upward and positive moves it downward.
     pub vertical_offset: f32,
     /// Background fill color for areas that fall outside the source image.
-    pub fill_color: FillColor,
+    pub fill_color: RgbaColor,
     /// Rotate the crop so the eye line is horizontal.
     pub eye_line_align: bool,
 }
 
-impl Default for CropSettings {
+impl Default for CropFraming {
     fn default() -> Self {
         Self {
             output_width: 400,
@@ -51,7 +44,7 @@ impl Default for CropSettings {
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         }
     }
@@ -75,9 +68,10 @@ impl Default for CropSettings {
 /// # Examples
 ///
 /// ```rust
-/// # use fcs_core::cropper::{calculate_crop_region, CropSettings, PositioningMode};
+/// # use fcs_core::framing::{calculate_crop_region, CropFraming};
+/// # use fcs_base::PositioningMode;
 /// # use fcs_core::postprocess::BoundingBox;
-/// let settings = CropSettings {
+/// let settings = CropFraming {
 ///     output_width: 400,
 ///     output_height: 400,
 ///     face_height_pct: 50.0,
@@ -104,7 +98,8 @@ impl Default for CropSettings {
 /// Positioning modes allow the caller to shift the face within the crop:
 ///
 /// ```rust
-/// # use fcs_core::cropper::{calculate_crop_region, CropSettings, PositioningMode};
+/// # use fcs_core::framing::{calculate_crop_region, CropFraming};
+/// # use fcs_base::PositioningMode;
 /// # use fcs_core::postprocess::BoundingBox;
 /// let bbox = BoundingBox {
 ///     x: 400.0,
@@ -116,7 +111,7 @@ impl Default for CropSettings {
 ///     1200,
 ///     800,
 ///     bbox,
-///     &CropSettings {
+///     &CropFraming {
 ///         output_width: 600,
 ///         output_height: 400,
 ///         face_height_pct: 50.0,
@@ -128,7 +123,7 @@ impl Default for CropSettings {
 ///     1200,
 ///     800,
 ///     bbox,
-///     &CropSettings {
+///     &CropFraming {
 ///         output_width: 600,
 ///         output_height: 400,
 ///         face_height_pct: 50.0,
@@ -140,7 +135,7 @@ impl Default for CropSettings {
 ///     1200,
 ///     800,
 ///     bbox,
-///     &CropSettings {
+///     &CropFraming {
 ///         output_width: 600,
 ///         output_height: 400,
 ///         face_height_pct: 50.0,
@@ -157,7 +152,7 @@ pub fn calculate_crop_region(
     img_w: u32,
     img_h: u32,
     face_bbox: BoundingBox,
-    settings: &CropSettings,
+    settings: &CropFraming,
 ) -> CropRegion {
     // Safety clamps and early guards
     let face_h = face_bbox.height.max(1.0);
@@ -219,7 +214,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn crop_case_strategy() -> impl Strategy<Value = (u32, u32, BoundingBox, CropSettings)> {
+    fn crop_case_strategy() -> impl Strategy<Value = (u32, u32, BoundingBox, CropFraming)> {
         (
             1u32..=4096,
             1u32..=4096,
@@ -266,7 +261,7 @@ mod tests {
                         width: bbox_w as f32,
                         height: bbox_h as f32,
                     };
-                    let settings = CropSettings {
+                    let settings = CropFraming {
                         output_width,
                         output_height,
                         face_height_pct,
@@ -365,14 +360,14 @@ mod tests {
             height: 200.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 400,
             output_height: 400,
             face_height_pct: 50.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -398,14 +393,14 @@ mod tests {
             height: 100.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 400,
             output_height: 600,
             face_height_pct: 30.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -426,7 +421,7 @@ mod tests {
             height: 200.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 400,
             output_height: 600,
             face_height_pct: 50.0,
@@ -437,7 +432,7 @@ mod tests {
         let crop = calculate_crop_region(img_w, img_h, face, &settings);
         // For rule of thirds the crop should be shifted so the face is above center.
         // Compare to center positioning to ensure y is smaller (moved up).
-        let center_settings = CropSettings {
+        let center_settings = CropFraming {
             positioning_mode: PositioningMode::Center,
             ..settings.clone()
         };
@@ -459,20 +454,20 @@ mod tests {
             height: 200.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 400,
             output_height: 400,
             face_height_pct: 50.0,
             positioning_mode: PositioningMode::Custom,
             horizontal_offset: 0.5,
             vertical_offset: -0.5,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
         let crop = calculate_crop_region(img_w, img_h, face, &settings);
         // Compared to center, x should be larger and y should be smaller
-        let center_settings = CropSettings {
+        let center_settings = CropFraming {
             positioning_mode: PositioningMode::Center,
             ..settings.clone()
         };
@@ -498,14 +493,14 @@ mod tests {
             height: 110.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 400,
             output_height: 400,
             face_height_pct: 80.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -528,14 +523,14 @@ mod tests {
             height: 100.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 320,
             output_height: 480,
             face_height_pct: 60.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -557,14 +552,14 @@ mod tests {
             height: 60.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 160,
             output_height: 160,
             face_height_pct: 60.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -590,14 +585,14 @@ mod tests {
             height: 100.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 200,
             output_height: 200,
             face_height_pct: 60.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -620,14 +615,14 @@ mod tests {
             height: 120.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 600,
             output_height: 300,
             face_height_pct: 50.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -651,14 +646,14 @@ mod tests {
             height: 200.0,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 400,
             output_height: 400,
             face_height_pct: 150.0,
             positioning_mode: PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 

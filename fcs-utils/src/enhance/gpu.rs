@@ -1,12 +1,13 @@
 //! GPU-backed enhancement pipeline.
 
 use crate::{
-    gpu::{
-        GpuBackgroundBlur, GpuBilateralFilter, GpuContext, GpuGaussianBlur, GpuHistogramEqualizer,
-        GpuPixelAdjust, GpuShapeMask, red_eye::RedEye,
+    gpu_filters::{
+        GpuBackgroundBlur, GpuBilateralFilter, GpuGaussianBlur, GpuHistogramEqualizer,
+        GpuPixelAdjust, GpuShapeMask,
     },
     shape::CropShape,
 };
+use fcs_base::gpu::{GpuContext, red_eye::RedEye};
 
 use super::{
     detail::{
@@ -203,7 +204,7 @@ impl WgpuEnhancer {
 
     /// Apply the GPU shape mask and optional edge vignette.
     ///
-    /// See [`crate::gpu::shape_mask::GpuShapeMask::apply`] for parameter units,
+    /// See [`crate::gpu_filters::shape_mask::GpuShapeMask::apply`] for parameter units,
     /// outline limits, and when `Ok(None)` is returned. GPU errors are propagated.
     pub fn apply_shape_mask_gpu(
         &self,
@@ -211,7 +212,7 @@ impl WgpuEnhancer {
         shape: &CropShape,
         vignette_softness: f32,
         vignette_intensity: f32,
-        vignette_color: crate::color::RgbaColor,
+        vignette_color: fcs_base::color::RgbaColor,
     ) -> Result<Option<DynamicImage>> {
         self.shape_mask.apply(
             image,
@@ -237,7 +238,7 @@ impl WgpuEnhancer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::test_support::{gradient_image, test_context};
+    use fcs_base::gpu::test_support::{gradient_image, test_context};
     use rstest::rstest;
 
     /// `apply` is a chain of `if setting is active { run stage }` guards, and it
@@ -541,7 +542,7 @@ mod tests {
                 &CropShape::Ellipse,
                 0.0,
                 0.0,
-                crate::color::RgbaColor::opaque(0, 0, 0),
+                fcs_base::color::RgbaColor::opaque(0, 0, 0),
             )
             .expect("shape mask should not error")
             .expect("a non-rectangular shape produces an image")

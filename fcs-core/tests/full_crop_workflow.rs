@@ -1,7 +1,5 @@
-use fcs_core::{
-    BoundingBox, CropSettings, Detection, FillColor, Landmark, PositioningMode,
-    crop_face_from_image,
-};
+use fcs_base::{PositioningMode, RgbaColor};
+use fcs_core::{BoundingBox, CropFraming, Detection, Landmark, crop_face_from_image};
 use fcs_utils::{
     EnhancementSettings, MetadataContext, OutputOptions, Quality, QualityFilter,
     append_suffix_to_filename, apply_enhancements, config::CropSettings as ConfigCropSettings,
@@ -44,7 +42,7 @@ fn make_detection(x: f32, y: f32, width: f32, height: f32, score: f32) -> Detect
     }
 }
 
-fn build_app_crop_settings(core: &CropSettings) -> ConfigCropSettings {
+fn build_app_crop_settings(core: &CropFraming) -> ConfigCropSettings {
     ConfigCropSettings {
         preset: "custom".to_string(),
         output_width: core.output_width,
@@ -84,14 +82,14 @@ fn full_crop_workflow_selects_best_quality_face() {
         make_detection(40.0, 320.0, 90.0, 90.0, 0.78),
     ];
 
-    let core_settings = CropSettings {
+    let core_settings = CropFraming {
         output_width: 256,
         output_height: 256,
         face_height_pct: 70.0,
         positioning_mode: PositioningMode::Center,
         horizontal_offset: 0.0,
         vertical_offset: 0.0,
-        fill_color: FillColor::default(),
+        fill_color: RgbaColor::default(),
         eye_line_align: false,
     };
 

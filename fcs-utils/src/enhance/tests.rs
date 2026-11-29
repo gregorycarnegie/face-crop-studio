@@ -426,7 +426,7 @@ fn equalization_lut_single_value_image_returns_identity() {
 
 #[test]
 fn red_eye_removal_with_eye_region_only_corrects_inside() {
-    use crate::gpu::red_eye::RedEye;
+    use fcs_base::gpu::red_eye::RedEye;
 
     let mut img = RgbaImage::new(8, 8);
     // Fill with neutral gray

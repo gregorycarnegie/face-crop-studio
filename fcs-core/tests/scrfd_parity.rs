@@ -21,8 +21,9 @@
 //!   not have one, so it always skips -- strict or not. Making it strict-failable turned the
 //!   Linux legs red for having no graphics card, which is not a defect in this code.
 
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use fcs_core::{
-    cpu::tensor::Tensor,
+    cpu::Tensor,
     scrfd::{
         self,
         gpu_plan::{self as scrfd_gpu, ScrfdGpuWeights},
@@ -30,7 +31,6 @@ use fcs_core::{
     },
     wgsl::{GpuInferenceOps, GpuTensor},
 };
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 
 /// Both paths are f32 over the same weights in the same order, so the gap should be rounding.
 const CPU_TOLERANCE: f32 = 2e-3;

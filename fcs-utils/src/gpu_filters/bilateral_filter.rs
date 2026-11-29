@@ -5,10 +5,9 @@ use bytemuck::{bytes_of, cast_slice};
 use image::{DynamicImage, RgbaImage};
 use wgpu::util::DeviceExt;
 
-use super::{
-    BILATERAL_FILTER_WGSL, GpuBufferPool, GpuContext, pack_rgba_pixels, unpack_rgba_pixels,
-};
-use crate::{
+use super::BILATERAL_FILTER_WGSL;
+use fcs_base::gpu::{GpuBufferPool, GpuContext, buffer_pool, pack_rgba_pixels, unpack_rgba_pixels};
+use fcs_base::{
     create_gpu_pipeline, gpu_readback, gpu_uniforms, storage_buffer_entry, uniform_buffer_entry,
 };
 
@@ -104,8 +103,8 @@ impl GpuBilateralFilter {
         let queue = self.context.queue();
         let buffer_size = (data_u32.len() * std::mem::size_of::<u32>()) as wgpu::BufferAddress;
 
-        let storage_usage = super::buffer_pool::STORAGE_RW;
-        let readback_usage = super::buffer_pool::READBACK;
+        let storage_usage = buffer_pool::STORAGE_RW;
+        let readback_usage = buffer_pool::READBACK;
 
         let input_buffer =
             self.pool
@@ -189,7 +188,7 @@ mod tests {
     use super::*;
     use image::RgbaImage;
 
-    use crate::gpu::test_support::test_context;
+    use fcs_base::gpu::test_support::test_context;
 
     /// Output parity cannot see a radius off by one ring: the outermost weights are small, and
     /// flat test images make the radius irrelevant. So pin the radius itself.
@@ -231,7 +230,7 @@ mod tests {
         let result = filter
             .smooth(&image, 2.0, 3.0, 50.0)
             .expect("smooth with clamped amount");
-        crate::gpu::test_support::assert_plausible_output(
+        fcs_base::gpu::test_support::assert_plausible_output(
             &result,
             &image,
             "smooth (clamped amount)",
@@ -256,7 +255,7 @@ mod tests {
         let result = filter
             .smooth(&image, 0.5, 0.0, 0.0)
             .expect("smooth with clamped sigmas");
-        crate::gpu::test_support::assert_plausible_output(
+        fcs_base::gpu::test_support::assert_plausible_output(
             &result,
             &image,
             "smooth (clamped sigmas)",
@@ -292,7 +291,7 @@ mod tests {
             return;
         };
         let filter = GpuBilateralFilter::new(ctx).expect("init");
-        let image = crate::gpu::test_support::gradient_image(8, 8);
+        let image = fcs_base::gpu::test_support::gradient_image(8, 8);
         filter.smooth(&image, 0.5, 3.0, 50.0).expect("smooth");
         assert!(filter.memory_usage() > 0, "a pass pools its buffers");
         filter.clear_cache();

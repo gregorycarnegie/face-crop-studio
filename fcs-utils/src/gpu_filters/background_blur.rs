@@ -5,12 +5,13 @@ use bytemuck::{bytes_of, cast_slice};
 use image::{DynamicImage, RgbaImage};
 use wgpu::util::DeviceExt;
 
-use super::{
-    BACKGROUND_BLUR_WGSL, GpuBufferPool, GpuContext,
+use super::BACKGROUND_BLUR_WGSL;
+use fcs_base::gpu::{
+    GpuBufferPool, GpuContext,
     buffer_pool::{READBACK, STORAGE_RW},
     pack_rgba_pixels, unpack_rgba_pixels,
 };
-use crate::{
+use fcs_base::{
     create_gpu_pipeline, gpu_readback, gpu_uniforms, storage_buffer_entry, uniform_buffer_entry,
 };
 
@@ -178,7 +179,7 @@ mod tests {
     use image::RgbaImage;
     use rstest::rstest;
 
-    use crate::gpu::test_support::test_context;
+    use fcs_base::gpu::test_support::test_context;
 
     #[test]
     fn clear_cache_and_memory_usage() {
@@ -217,7 +218,7 @@ mod tests {
     // ran, and the whole operation could return a blank image unnoticed.
     // ------------------------------------------------------------------
 
-    use crate::gpu::test_support::assert_plausible_output;
+    use fcs_base::gpu::test_support::assert_plausible_output;
 
     #[test]
     fn blend_keeps_the_centre_sharp_and_the_edges_blurred() {

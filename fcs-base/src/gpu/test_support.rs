@@ -1,4 +1,4 @@
-//! Shared helpers for the GPU operation tests.
+//! Shared helpers for GPU tests, here and in crates built on this one (feature `test-support`).
 //!
 //! Two problems these exist to fix, both found by a full `cargo mutants` run:
 //!

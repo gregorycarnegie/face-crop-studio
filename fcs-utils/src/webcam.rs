@@ -104,14 +104,15 @@ impl WebcamCapture {
     /// Returns a `DynamicImage` containing the captured frame.
     pub fn capture_frame(&mut self) -> Result<DynamicImage> {
         let frame = {
-            let _g = crate::telemetry::timing_guard("fcs_utils::webcam_grab", log::Level::Trace);
+            let _g = fcs_base::telemetry::timing_guard("fcs_utils::webcam_grab", log::Level::Trace);
             self.camera
                 .frame()
                 .context("Failed to capture webcam frame")?
         };
 
         let decoded = {
-            let _g = crate::telemetry::timing_guard("fcs_utils::webcam_decode", log::Level::Trace);
+            let _g =
+                fcs_base::telemetry::timing_guard("fcs_utils::webcam_decode", log::Level::Trace);
             frame
                 .decode_image::<RgbFormat>()
                 .context("Failed to decode webcam frame")?
@@ -120,7 +121,7 @@ impl WebcamCapture {
         let (width, height) = self.resolution;
 
         // Convert nokhwa buffer to image::RgbImage
-        let _g = crate::telemetry::timing_guard("fcs_utils::webcam_wrap", log::Level::Trace);
+        let _g = fcs_base::telemetry::timing_guard("fcs_utils::webcam_wrap", log::Level::Trace);
         let rgb_image: ImageBuffer<Rgb<u8>, Vec<u8>> =
             ImageBuffer::from_raw(width, height, decoded.to_vec())
                 .ok_or_else(|| anyhow!("Failed to create image buffer from webcam data"))?;

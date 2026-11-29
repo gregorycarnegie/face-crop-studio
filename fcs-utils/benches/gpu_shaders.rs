@@ -4,12 +4,12 @@
 //! shader time alone — enough to compare a shader change against itself, not a profiler.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use fcs_utils::{
+use fcs_base::{
     color::RgbaColor,
-    gpu::{
-        GpuAvailability, GpuBilateralFilter, GpuContext, GpuContextOptions, GpuHistogramEqualizer,
-        GpuShapeMask,
-    },
+    gpu::{GpuAvailability, GpuContext, GpuContextOptions},
+};
+use fcs_utils::{
+    gpu_filters::{GpuBilateralFilter, GpuHistogramEqualizer, GpuShapeMask},
     shape::CropShape,
 };
 use image::{DynamicImage, Rgba, RgbaImage};

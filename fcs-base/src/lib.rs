@@ -2,8 +2,7 @@
 //! CUDA runtime, telemetry, colours, points, image resizing, data-file paths, and the settings
 //! the detector reads. Nothing here decodes or encodes image files.
 //!
-//! `fcs-core` depends on this crate alone; `fcs-utils` builds the app on both and re-exports
-//! what moved here under its old paths.
+//! `fcs-core` depends on this crate alone; `fcs-utils` builds the app on both.
 //!
 //! # Cargo features
 //!
@@ -14,8 +13,6 @@
 
 /// Colours and colour-space conversions.
 pub mod color;
-/// The settings the detector and GPU runtime read.
-pub mod config;
 /// The experimental CUDA runtime and its embedded PTX.
 pub mod cuda;
 /// Repository fixtures for tests, benches and examples.
@@ -23,6 +20,8 @@ pub mod cuda;
 pub mod fixtures;
 /// The shared `wgpu` device, buffer pool and profiler.
 pub mod gpu;
+/// The settings the detector and GPU runtime read.
+pub mod settings;
 /// Macros for building `wgpu` pipelines and buffers.
 #[macro_use]
 pub mod macros;
@@ -37,7 +36,6 @@ pub use color::{
     RgbaColor, cmyk_to_rgb, hsl_to_rgb, hsv_to_rgb, parse_hex_color, rgb_to_cmyk, rgb_to_hsl,
     rgb_to_hsv,
 };
-pub use config::PositioningMode;
 #[cfg(feature = "fixtures")]
 pub use fixtures::{
     fixture_path, fixtures_dir, load_fixture_bytes, load_fixture_image, load_fixture_json,
@@ -47,6 +45,7 @@ pub use gpu::{
     GpuAvailability, GpuContext, GpuContextOptions, GpuInitError, RedEye, platform_safe_backends,
 };
 pub use resize::{resize_image, resize_rgba_fast};
+pub use settings::PositioningMode;
 pub use telemetry::{
     TimingGuard, configure as configure_telemetry, telemetry_allows, telemetry_enabled,
     telemetry_level, timing_guard, timing_guard_if,

@@ -11,7 +11,7 @@
 //! pixel space. Pass them directly to [`crop_face_from_image`] without rescaling.
 //!
 //! ```no_run
-//! use fcs_core::{CropSettings, FaceDetector, crop_face_from_image};
+//! use fcs_core::{CropFraming, FaceDetector, crop_face_from_image};
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! // `None` when the model file is missing: there is no second detector to fall back to.
@@ -19,7 +19,7 @@
 //!     .ok_or_else(|| anyhow::anyhow!("no detector model"))?;
 //! let image = fcs_utils::load_image("portrait.jpg")?;
 //! for (index, face) in detector.detect_image(&image)?.detections.iter().enumerate() {
-//!     let crop = crop_face_from_image(&image, face, &CropSettings::default());
+//!     let crop = crop_face_from_image(&image, face, &CropFraming::default());
 //!     crop.save(format!("face-{index}.png"))?;
 //! }
 //! # Ok(())
@@ -33,24 +33,24 @@
 //! [`scrfd::plan`] and [`scrfd::gpu_plan`] run the network on the built-in CPU graph and the WGSL
 //! kernels respectively, given weights read by name from the export.
 //!
-//! [`CropSettings`] controls crop geometry. The serializable `fcs_utils::config::CropSettings`
+//! [`CropFraming`] controls crop geometry. The serializable `fcs_utils::config::CropSettings`
 //! additionally includes export and UI options; `fcs-utils` converts it with
-//! `CropSettings::from(&settings)` when sharing configuration.
+//! `CropFraming::from(&settings)` when sharing configuration.
 
 #![warn(missing_docs)]
 
 /// Pure-Rust CPU inference building blocks.
 pub mod cpu;
-/// Face cropping geometry and padding.
-pub mod cropper;
-/// Experimental CUDA Rust inference and runtime availability.
-pub mod cuda;
+/// Experimental CUDA Rust inference.
+mod cuda;
 /// Optional refinement of a detector's two eye points, for eye-line alignment.
 pub mod eye_refiner;
 /// Utilities to extract and resize face crops from images.
 pub mod face_cropper;
 /// The detector the application uses, with its settings.
 pub mod face_detector;
+/// Face cropping geometry and padding.
+pub mod framing;
 /// Non-maximum suppression implementation (spatial grid + naive fallback).
 mod nms;
 /// Reading named float initializers out of an ONNX file.
@@ -67,8 +67,8 @@ pub mod tensor;
 pub mod wgsl;
 
 pub use crate::{
-    cropper::{CropRegion, CropSettings, FillColor, PositioningMode, calculate_crop_region},
     face_cropper::{crop_face_from_image, eye_positions, rotate_photo},
+    framing::{CropFraming, CropRegion, calculate_crop_region},
     presets::{CropPreset, preset_by_name, standard_presets},
 };
 

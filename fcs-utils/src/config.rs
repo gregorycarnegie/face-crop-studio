@@ -3,17 +3,13 @@
 //! These structures provide a common representation for inference, detection, cropping, and
 //! enhancement settings that can be serialized to disk and reused by CLI and GUI front-ends.
 
-pub use fcs_base::config::{
-    DEFAULT_CONFIDENCE, DEFAULT_NMS_THRESHOLD, DEFAULT_TOP_K, DetectionSettings, GpuSettings,
-    PositioningMode,
-};
-
 use crate::{
-    color::RgbaColor,
     output::{ImageFormatHint, PngCompression},
     quality::Quality,
     shape::CropShape,
 };
+use fcs_base::RgbaColor;
+use fcs_base::settings::{DetectionSettings, GpuSettings, PositioningMode};
 
 use anyhow::{Context, Result};
 use log::LevelFilter;
@@ -416,7 +412,7 @@ pub fn default_settings_path() -> PathBuf {
 // struct is just a UI hint and may disagree with `output_width`/`output_height`
 // for saved configs. The CLI's `apply_cli_overrides` pre-resolves preset → dims
 // when --preset is passed, so consumers always see authoritative dimensions here.
-impl From<&CropSettings> for fcs_core::CropSettings {
+impl From<&CropSettings> for fcs_core::CropFraming {
     fn from(cfg: &CropSettings) -> Self {
         Self {
             output_width: cfg.output_width,
@@ -459,6 +455,7 @@ pub fn apply_preset(crop: &mut CropSettings, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fcs_base::settings::{DEFAULT_CONFIDENCE, DEFAULT_NMS_THRESHOLD, DEFAULT_TOP_K};
     use proptest::prelude::*;
     use rstest::rstest;
     use tempfile::NamedTempFile;
@@ -760,7 +757,7 @@ mod tests {
             enabled,
             respect_env,
         };
-        let options: crate::gpu::GpuContextOptions = (&settings).into();
+        let options: fcs_base::gpu::GpuContextOptions = (&settings).into();
         assert_eq!(options.enabled, enabled);
         assert_eq!(options.respect_env, respect_env);
     }
@@ -897,19 +894,19 @@ mod tests {
             positioning_mode: PositioningMode::RuleOfThirds,
             horizontal_offset: -0.25,
             vertical_offset: 0.75,
-            fill_color: fcs_core::FillColor::opaque(1, 2, 3),
+            fill_color: RgbaColor::opaque(1, 2, 3),
             eye_line_align: true,
             ..Default::default()
         };
 
-        let converted = fcs_core::CropSettings::from(&shared);
+        let converted = fcs_core::CropFraming::from(&shared);
         assert_eq!(converted.output_width, 321);
         assert_eq!(converted.output_height, 654);
         assert_eq!(converted.face_height_pct, 42.5);
         assert_eq!(converted.positioning_mode, PositioningMode::RuleOfThirds);
         assert_eq!(converted.horizontal_offset, -0.25);
         assert_eq!(converted.vertical_offset, 0.75);
-        assert_eq!(converted.fill_color, fcs_core::FillColor::opaque(1, 2, 3));
+        assert_eq!(converted.fill_color, RgbaColor::opaque(1, 2, 3));
         assert!(converted.eye_line_align);
     }
 }

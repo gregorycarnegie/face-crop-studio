@@ -60,7 +60,7 @@ fn test_vignette_mask_application() {
         &CropShape::Ellipse,
         0.1,
         1.0,
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 }
 
@@ -80,7 +80,7 @@ fn test_ellipse_crop_transparent_outside_zero_intensity() {
         &CropShape::Ellipse,
         0.0, // no softness - hard edge
         0.0, // zero intensity - should still crop!
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Corner pixel (0,0) is definitely outside the ellipse - must be transparent
@@ -118,7 +118,7 @@ fn test_ellipse_crop_transparent_outside_with_softness_zero_intensity() {
         &CropShape::Ellipse,
         0.1, // small softness so corner is clearly outside
         0.0, // zero intensity - should still crop!
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Corner pixel (0,0) with small softness should be nearly transparent
@@ -161,7 +161,7 @@ fn test_vignette_intensity_affects_color_not_alpha() {
         &CropShape::Ellipse,
         0.0,
         0.0,
-        crate::color::RgbaColor::opaque(255, 0, 0), // red vignette
+        fcs_base::color::RgbaColor::opaque(255, 0, 0), // red vignette
     );
 
     // Test with intensity=1.0
@@ -171,7 +171,7 @@ fn test_vignette_intensity_affects_color_not_alpha() {
         &CropShape::Ellipse,
         0.0,
         1.0,
-        crate::color::RgbaColor::opaque(255, 0, 0), // red vignette
+        fcs_base::color::RgbaColor::opaque(255, 0, 0), // red vignette
     );
 
     // Both should have same alpha at corners (transparent)
@@ -207,7 +207,7 @@ fn test_analytical_mask_accuracy() {
         &CropShape::Rectangle,
         0.0,
         0.0,
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Inside
@@ -223,7 +223,7 @@ fn test_analytical_mask_accuracy() {
         &CropShape::Ellipse,
         0.0,
         0.0,
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center inside
@@ -255,7 +255,7 @@ fn test_optimized_raster_mask_softness() {
         &shape,
         0.2, // Some softness
         0.0,
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center should be nearly opaque (softness may reduce slightly)
@@ -294,7 +294,7 @@ fn test_star_crop_hard_edge() {
         &shape,
         0.0, // NO softness - hard edge
         0.0, // zero intensity
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center should be fully opaque (inside the star)
@@ -336,7 +336,7 @@ fn test_polygon_crop_hard_edge() {
         &shape,
         0.0, // NO softness - hard edge
         0.0, // zero intensity
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center should be fully opaque (inside the hexagon)
@@ -377,7 +377,7 @@ fn test_koch_polygon_crop_hard_edge() {
         &shape,
         0.0, // NO softness - hard edge
         0.0, // zero intensity
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center should be fully opaque (inside the shape)
@@ -414,7 +414,7 @@ fn test_koch_rectangle_crop_hard_edge() {
         &shape,
         0.0, // NO softness - hard edge
         0.0, // zero intensity
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center should be fully opaque (inside the shape)
@@ -452,7 +452,7 @@ fn test_polygon_rounded_corners_crop() {
         &shape,
         0.0, // NO softness - hard edge
         0.0, // zero intensity
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center should be fully opaque
@@ -505,7 +505,7 @@ fn test_cpu_fallback_pipeline_applies_shape() {
         &star_shape,
         0.0, // no softness
         0.0, // no vignette
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
     let masked = DynamicImage::ImageRgba8(rgba);
 
@@ -553,7 +553,7 @@ fn test_apply_shape_mask_dynamic_modifies_image() {
         &shape,
         0.0,
         0.0,
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Verify the image was modified
@@ -635,7 +635,7 @@ fn test_large_image_custom_shape_crop() {
         &shape,
         0.0,
         0.0,
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
 
     // Center should be opaque (star center is always opaque)
@@ -671,7 +671,7 @@ fn raster_mask_handles_a_zero_sized_image() {
         },
         0.5,
         0.8,
-        crate::color::RgbaColor::opaque(0, 0, 0),
+        fcs_base::color::RgbaColor::opaque(0, 0, 0),
     );
     assert_eq!(empty.dimensions(), (0, 4));
 }

@@ -11,11 +11,8 @@ use crate::{
 };
 use fcs_core::BoundingBox;
 use fcs_mapping::{ColumnSelector, MappingFormat, MappingReadOptions};
-use fcs_utils::{
-    CropShape, OutputClaims, OverwritePolicy,
-    config::{AppSettings, DetectionSettings, GpuSettings, default_settings_path},
-    is_supported_image_path, outline_points_for_rect,
-};
+use fcs_base::settings::{DetectionSettings, GpuSettings};
+use fcs_utils::{CropShape, OutputClaims, OverwritePolicy, is_supported_image_path, outline_points_for_rect, config::{AppSettings, default_settings_path}};
 use image::{DynamicImage, RgbImage, RgbaImage};
 use log::warn;
 use qtbridge::{QmlObject, qobject};
@@ -280,7 +277,7 @@ impl Default for Studio {
             switching: false,
             cuda_status: String::new(),
             cuda_available: false,
-            cuda_warning: fcs_utils::cuda::WARNING.into(),
+            cuda_warning: fcs_base::cuda::WARNING.into(),
             pending: 0,
             queue: Vec::new(),
             selected_photos: 0,
@@ -513,7 +510,7 @@ impl Studio {
             // The probe has dropped its context once it has a verdict.
             let _busy = gpu_work.read().unwrap_or_else(|e| e.into_inner());
             let verdict = loop {
-                if let Some(verdict) = fcs_utils::cuda::availability() {
+                if let Some(verdict) = fcs_base::cuda::availability() {
                     break verdict.clone();
                 }
                 thread::sleep(std::time::Duration::from_millis(100));
@@ -1763,7 +1760,7 @@ impl Studio {
 
     fn sync_settings(&mut self) {
         // Cheap atomics; covers start-up and every edit, as fcs-gui does.
-        fcs_utils::configure_telemetry(
+        fcs_base::configure_telemetry(
             self.settings.telemetry.enabled,
             self.settings.telemetry.level_filter(),
         );
@@ -1859,7 +1856,7 @@ impl Studio {
             return;
         };
         let (w, h) = (entry.size.0.max(1) as f32, entry.size.1.max(1) as f32);
-        let core: fcs_core::CropSettings = (&self.settings.crop).into();
+        let core: fcs_core::CropFraming = (&self.settings.crop).into();
         let image_url = images::url(&canvas_key(entry.uid));
         let size = entry.size;
         let faces = entry

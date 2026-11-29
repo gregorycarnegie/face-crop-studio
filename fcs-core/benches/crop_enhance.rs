@@ -1,8 +1,6 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use fcs_core::{
-    BoundingBox, CropSettings, Detection, FillColor, Landmark, PositioningMode,
-    crop_face_from_image,
-};
+use fcs_base::{PositioningMode, RgbaColor};
+use fcs_core::{BoundingBox, CropFraming, Detection, Landmark, crop_face_from_image};
 use fcs_utils::{EnhancementSettings, apply_enhancements};
 use image::{DynamicImage, RgbaImage};
 use std::hint::black_box;
@@ -42,15 +40,15 @@ fn build_detection() -> Detection {
     }
 }
 
-fn crop_settings() -> CropSettings {
-    CropSettings {
+fn crop_settings() -> CropFraming {
+    CropFraming {
         output_width: 512,
         output_height: 512,
         face_height_pct: 75.0,
         positioning_mode: PositioningMode::Center,
         horizontal_offset: 0.0,
         vertical_offset: 0.0,
-        fill_color: FillColor::default(),
+        fill_color: RgbaColor::default(),
         eye_line_align: false,
     }
 }

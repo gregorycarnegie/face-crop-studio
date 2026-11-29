@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fcs_utils::telemetry` and the rest still resolve.
 - `fcs_core::apply_preset` is now `fcs_utils::apply_preset`, since it edits the app's
   `config::CropSettings`. The `From<&fcs_utils::config::CropSettings>` conversion to
-  `fcs_core::CropSettings` now lives in `fcs-utils`; calls to it are unchanged.
+  `fcs_core::CropFraming` now lives in `fcs-utils`; calls to it are unchanged.
 - `fcs_core::gpu`, the detector's WGSL engine, is now `fcs_core::wgsl`, beside `cpu` and `cuda`;
   the shared device it runs on is `fcs_base::gpu` (also `fcs_utils::gpu`). `fcs_core::scrfd::gpu`,
   SCRFD's network on that engine, is now `fcs_core::scrfd::gpu_plan`, the GPU counterpart of

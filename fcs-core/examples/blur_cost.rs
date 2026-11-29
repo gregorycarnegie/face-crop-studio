@@ -5,9 +5,8 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use fcs_utils::gpu::{
-    GpuAvailability, GpuBackgroundBlur, GpuContext, GpuContextOptions, GpuGaussianBlur,
-};
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
+use fcs_utils::gpu_filters::{GpuBackgroundBlur, GpuGaussianBlur};
 use image::{DynamicImage, RgbaImage};
 
 #[global_allocator]

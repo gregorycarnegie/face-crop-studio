@@ -58,7 +58,7 @@ This document focuses on the crop calculation pipeline introduced in Phase 4 and
 ## Data Flow
 
 1. **Detection** – `FaceDetector` (in `fcs-core`) runs SCRFD on whichever engine is available, returning a `DetectionOutput` holding bounding boxes, landmarks, and confidence scores in the source image's own pixels.
-2. **Crop Derivation** – `calculate_crop_region` in `fcs-core/src/cropper.rs` transforms a detection into a `CropRegion` that can extend beyond the source image. The algorithm:
+2. **Crop Derivation** – `calculate_crop_region` in `fcs-core/src/framing.rs` transforms a detection into a `CropRegion` that can extend beyond the source image. The algorithm:
    - clamps the configured face-height percentage to `[1, 100]`,
    - derives a source height that will yield the requested face coverage once resized,
    - mirrors the output aspect ratio to compute the source width,
@@ -182,7 +182,7 @@ centre-duplicated boxes at a lowered confidence floor has not been measured.
 
 | Area                 | Location                               | Purpose                                         |
 |----------------------|----------------------------------------|-------------------------------------------------|
-| Crop edge cases      | `fcs-core/src/cropper.rs`              | Property + unit tests for clamping, aspect ratio, offsets |
+| Crop edge cases      | `fcs-core/src/framing.rs`              | Property + unit tests for clamping, aspect ratio, offsets |
 | Golden crop regions  | `fcs-core/tests/golden_crop_regions.rs` | Locks exact `CropRegion` output for representative scenarios |
 | Face extraction      | `fcs-core/src/face_cropper.rs`         | Ensures resize dimensions match configuration   |
 | Quality scoring      | `fcs-utils/src/quality.rs`             | Threshold bucketing, filters, suffix logic      |

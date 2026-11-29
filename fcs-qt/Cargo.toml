@@ -14,6 +14,7 @@ description = "Face Crop Studio — Qt Quick desktop app (Qt Bridge for Rust)."
 [dependencies]
 anyhow = "1.0.105"
 csv = "1.4.0"
+fcs-base = { path = "../fcs-base" }
 fcs-core = { path = "../fcs-core" }
 fcs-mapping = { path = "../fcs-mapping" }
 # "heic" needs libheif for vcpkg's x64-windows-static-md triplet on Windows (see README).

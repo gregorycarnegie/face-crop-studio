@@ -1,6 +1,6 @@
 //! Color parsing utilities for CLI color specifications.
 
-use fcs_utils::{RgbaColor, hsv_to_rgb, parse_hex_color};
+use fcs_base::{RgbaColor, hsv_to_rgb, parse_hex_color};
 
 /// Parse fill color specification from CLI argument.
 /// Accepts formats: #RRGGBB, rgb(), hsv(), or comma-separated values.

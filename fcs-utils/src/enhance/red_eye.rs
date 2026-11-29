@@ -13,7 +13,7 @@
 //! Steps 2 and 3 need neighbours and region statistics, so this runs on the CPU on both
 //! paths. It only walks the eye discs, which is cheaper than a GPU upload and readback.
 
-use crate::gpu::red_eye::RedEye;
+use fcs_base::gpu::red_eye::RedEye;
 
 use super::EPSILON;
 use image::{DynamicImage, RgbaImage};

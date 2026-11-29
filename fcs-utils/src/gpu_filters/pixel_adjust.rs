@@ -5,12 +5,13 @@ use bytemuck::{bytes_of, cast_slice};
 use image::{DynamicImage, RgbaImage};
 use wgpu::util::DeviceExt;
 
-use crate::{
-    create_gpu_pipeline, enhance::EnhancementSettings, gpu_readback, gpu_uniforms,
-    storage_buffer_entry, uniform_buffer_entry,
+use crate::enhance::EnhancementSettings;
+use fcs_base::gpu::{GpuBufferPool, GpuContext, buffer_pool, pack_rgba_pixels, unpack_rgba_pixels};
+use fcs_base::{
+    create_gpu_pipeline, gpu_readback, gpu_uniforms, storage_buffer_entry, uniform_buffer_entry,
 };
 
-use super::{GpuBufferPool, GpuContext, PIXEL_ADJUST_WGSL, pack_rgba_pixels, unpack_rgba_pixels};
+use super::PIXEL_ADJUST_WGSL;
 
 const EPSILON: f32 = 1e-6;
 const FLAG_EXPOSURE: u32 = 1 << 0;
@@ -100,8 +101,8 @@ impl GpuPixelAdjust {
 
         let buffer_size_bytes =
             (data_u32.len() * std::mem::size_of::<u32>()) as wgpu::BufferAddress;
-        let storage_usage = super::buffer_pool::STORAGE_RW;
-        let readback_usage = super::buffer_pool::READBACK;
+        let storage_usage = buffer_pool::STORAGE_RW;
+        let readback_usage = buffer_pool::READBACK;
 
         let storage_buffer = self.pool.acquire(
             buffer_size_bytes,
@@ -362,7 +363,7 @@ mod tests {
     // the suite still passed, because nothing ever executed the shader.
     // ------------------------------------------------------------------
 
-    use crate::gpu::test_support::{
+    use fcs_base::gpu::test_support::{
         assert_changed, assert_plausible_output, gradient_image, test_context,
     };
 

@@ -19,8 +19,8 @@ use anyhow::{Context, Result};
 
 use crate::{
     cpu::{
+        Tensor,
         nchwc::{self, Arena, BLOCK, Blocked, DenseWeights, DepthwiseWeights, Source},
-        tensor::Tensor,
     },
     onnx::OnnxInitializerMap,
 };

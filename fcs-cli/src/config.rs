@@ -3,11 +3,12 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result};
-use fcs_core::{PositioningMode, preset_by_name};
+use fcs_base::PositioningMode;
+use fcs_base::normalize_path;
+use fcs_core::preset_by_name;
 use fcs_utils::{
     ImageFormatHint, PngCompression, Quality,
     config::{AppSettings, MetadataMode, default_settings_path},
-    normalize_path,
 };
 use log::{info, warn};
 
@@ -673,7 +674,7 @@ mod tests {
         assert_eq!(settings.crop.output_height, 654);
     }
 
-    // --- From<&fcs_utils::config::CropSettings> for fcs_core::CropSettings ---
+    // --- From<&fcs_utils::config::CropSettings> for fcs_core::CropFraming ---
 
     #[test]
     fn core_crop_settings_from_config_center() {
@@ -683,7 +684,7 @@ mod tests {
             positioning_mode: PositioningMode::Center,
             ..Default::default()
         };
-        let core: fcs_core::CropSettings = (&cfg).into();
+        let core: fcs_core::CropFraming = (&cfg).into();
         assert_eq!(core.output_width, 200);
         assert_eq!(core.output_height, 300);
         assert!(matches!(core.positioning_mode, PositioningMode::Center));
@@ -695,7 +696,7 @@ mod tests {
             positioning_mode: PositioningMode::RuleOfThirds,
             ..Default::default()
         };
-        let core: fcs_core::CropSettings = (&cfg).into();
+        let core: fcs_core::CropFraming = (&cfg).into();
         assert!(matches!(
             core.positioning_mode,
             PositioningMode::RuleOfThirds
@@ -712,7 +713,7 @@ mod tests {
             output_height: 888,
             ..Default::default()
         };
-        let core: fcs_core::CropSettings = (&cfg).into();
+        let core: fcs_core::CropFraming = (&cfg).into();
         assert_eq!(core.output_width, 999);
         assert_eq!(core.output_height, 888);
     }

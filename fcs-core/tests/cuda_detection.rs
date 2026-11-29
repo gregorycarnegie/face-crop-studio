@@ -1,7 +1,7 @@
 //! Explicit NVIDIA hardware check against the CPU detector on the licensed image fixtures.
 use anyhow::{Context, Result, ensure};
+use fcs_base::settings::GpuSettings;
 use fcs_core::ScrfdDetector;
-use fcs_utils::config::GpuSettings;
 
 #[test]
 #[ignore = "requires a compatible NVIDIA GPU and the detector model"]

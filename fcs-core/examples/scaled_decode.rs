@@ -11,7 +11,7 @@
 //!
 //!   cargo run --release -p fcs-core --example scaled_decode -- <dir-of-jpegs> [limit]
 
-use fcs_utils::resize_image;
+use fcs_base::resize_image;
 use image::{DynamicImage, ImageReader, RgbImage, imageops::FilterType};
 use rayon::prelude::*;
 use std::time::Instant;

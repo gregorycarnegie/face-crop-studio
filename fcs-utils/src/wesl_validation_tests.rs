@@ -49,12 +49,18 @@ fn validate_all_wesl_files() {
 #[test]
 fn validate_wesl_generated_shaders() {
     for (name, source) in [
-        ("pixel_adjust.wesl", crate::gpu::PIXEL_ADJUST_WGSL),
-        ("gaussian_blur.wesl", crate::gpu::GAUSSIAN_BLUR_WGSL),
-        ("bilateral_filter.wesl", crate::gpu::BILATERAL_FILTER_WGSL),
-        ("background_blur.wesl", crate::gpu::BACKGROUND_BLUR_WGSL),
-        ("shape_mask.wesl", crate::gpu::SHAPE_MASK_WGSL),
-        ("hist_equalize.wesl", crate::gpu::HIST_EQUALIZE_WGSL),
+        ("pixel_adjust.wesl", crate::gpu_filters::PIXEL_ADJUST_WGSL),
+        ("gaussian_blur.wesl", crate::gpu_filters::GAUSSIAN_BLUR_WGSL),
+        (
+            "bilateral_filter.wesl",
+            crate::gpu_filters::BILATERAL_FILTER_WGSL,
+        ),
+        (
+            "background_blur.wesl",
+            crate::gpu_filters::BACKGROUND_BLUR_WGSL,
+        ),
+        ("shape_mask.wesl", crate::gpu_filters::SHAPE_MASK_WGSL),
+        ("hist_equalize.wesl", crate::gpu_filters::HIST_EQUALIZE_WGSL),
     ] {
         validate_wgsl_source(source, name)
             .unwrap_or_else(|err| panic!("WESL output validation failed for {name}: {err}"));

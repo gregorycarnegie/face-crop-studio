@@ -1,5 +1,5 @@
 //! The settings the detector and GPU runtime read. The rest of the app's settings, which embed
-//! these, live in `fcs-utils::config` and re-export them, so the serialized form is unchanged.
+//! these, live in `fcs_utils::config`.
 
 use crate::gpu::GpuContextOptions;
 use serde::{Deserialize, Serialize};
