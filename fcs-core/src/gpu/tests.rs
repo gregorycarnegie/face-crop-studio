@@ -8,7 +8,7 @@
 //! against ONNX Runtime -- end to end rather than per node, and on the model that ships.
 
 use super::*;
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use googletest::{
     assert_that, expect_that, gtest,
     matchers::{anything, contains_substring, err, near, ok, points_to, pointwise},

@@ -175,8 +175,8 @@ pub(crate) fn lock_state() -> std::sync::MutexGuard<'static, ()> {
 /// it changes what `log_enabled!` says nowhere else --
 /// `timing_guard_if_requires_every_condition_to_hold` relies on `log_enabled!` being false
 /// with no logger listening.
-#[cfg(test)]
-pub(crate) mod log_capture {
+#[cfg(any(test, feature = "test-support"))]
+pub mod log_capture {
     use log::{Log, Metadata, Record};
     use std::cell::{Cell, RefCell};
     use std::sync::Once;
@@ -203,7 +203,7 @@ pub(crate) mod log_capture {
     }
 
     /// Run `f` and return every line it logged on this thread.
-    pub(crate) fn capture(f: impl FnOnce()) -> Vec<String> {
+    pub fn capture(f: impl FnOnce()) -> Vec<String> {
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
             log::set_logger(&Capture).expect("no other logger in this test binary");

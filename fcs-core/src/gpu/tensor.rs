@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use bytemuck::cast_slice;
-use fcs_utils::gpu::{GpuBufferPool, GpuContext};
+use fcs_base::gpu::{GpuBufferPool, GpuContext};
 use std::{
     fmt,
     sync::{Arc, mpsc},
@@ -357,7 +357,7 @@ fn read_buffer(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
     });
-    fcs_utils::gpu::wait_for_gpu(device, label)?;
+    fcs_base::gpu::wait_for_gpu(device, label)?;
     receiver
         .recv()
         .with_context(|| format!("{label} callback dropped"))?
@@ -381,7 +381,7 @@ fn read_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fcs_utils::gpu::GpuBufferPool;
+    use fcs_base::gpu::GpuBufferPool;
     use std::sync::Arc;
 
     #[test]

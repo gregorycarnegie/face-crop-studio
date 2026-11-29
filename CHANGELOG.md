@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- For library users: a new crate, `fcs-base`, now holds what the detector and the app share
+  (the `wgpu` device, buffer pool and profiler, the CUDA runtime, telemetry, colours, points,
+  CPU resizing, data-file paths, and the detection and GPU settings). `fcs-core` depends on it
+  alone and no longer pulls in the app's image codecs, enhancement or export code. `fcs-utils`
+  re-exports everything that moved, under the same paths, so `fcs_utils::gpu::GpuContext`,
+  `fcs_utils::telemetry` and the rest still resolve.
+- `fcs_core::apply_preset` is now `fcs_utils::apply_preset`, since it edits the app's
+  `config::CropSettings`. The `From<&fcs_utils::config::CropSettings>` conversion to
+  `fcs_core::CropSettings` now lives in `fcs-utils`; calls to it are unchanged.
+
+### Removed
+
+- `FaceDetector::detect_path`, which nothing called. Load the image with
+  `fcs_utils::load_image`, which applies EXIF orientation, and pass it to `detect_image`.
+
 ## [3.0.0] - 2026-11-28
 
 ### Changed

@@ -112,7 +112,7 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
 /// so `#f80` is `#ff8800`. A color without alpha is opaque.
 ///
 /// ```
-/// use fcs_utils::{RgbaColor, parse_hex_color};
+/// use fcs_base::{RgbaColor, parse_hex_color};
 ///
 /// assert_eq!(parse_hex_color("#f80"), Some(RgbaColor::opaque(0xff, 0x88, 0x00)));
 /// assert_eq!(parse_hex_color("0xFF8800"), parse_hex_color("#f80"));

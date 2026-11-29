@@ -4,7 +4,7 @@ Lean's Aeneas pipeline cannot translate floating-point arithmetic (see
 [LIMITS.md](../verification/LIMITS.md)). Kani can: it model-checks the compiled Rust
 with bit-precise IEEE 754 `f32`, so each harness covers every input it allows, not
 a sample. `lib.rs` includes `fcs-core/src/postprocess.rs`, `fcs-core/src/nms.rs` and
-`fcs-core/src/scrfd/decode.rs` directly. A shim crate stands in for `fcs-utils`, so
+`fcs-core/src/scrfd/decode.rs` directly. A shim crate stands in for `fcs-base`, so
 there are no GPU or codec dependencies.
 
 ## Harnesses

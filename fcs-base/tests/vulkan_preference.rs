@@ -3,7 +3,7 @@
 //! a Vulkan device sometimes failed to come up -- whereupon the fallback to D3D12, which is
 //! correct, read as the two checks disagreeing.
 
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions, vulkan_renderer_available};
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions, vulkan_renderer_available};
 
 /// Two routes to one fact: `init_preferring_vulkan` requests a Vulkan adapter, and the renderer
 /// check enumerates them. A context that came up on hardware Vulkan proves the check must say
@@ -33,5 +33,5 @@ fn a_hardware_vulkan_context_means_the_renderer_check_says_yes() {
 #[test]
 #[cfg(not(target_os = "windows"))]
 fn off_windows_vulkan_is_never_called_safe() {
-    assert!(!fcs_utils::gpu::vulkan_is_safe());
+    assert!(!fcs_base::gpu::vulkan_is_safe());
 }

@@ -39,7 +39,7 @@ use std::sync::{Arc, OnceLock};
 /// experiment 94 was opened for. One device removes the pile-up, and the suite drops from
 /// ~4 s to under 2. Sharing is safe: `Device` and `Queue` are `Sync`, and the caches and
 /// pools these tests assert on belong to the operation objects, not to the context.
-pub(crate) fn test_context() -> Option<Arc<GpuContext>> {
+pub fn test_context() -> Option<Arc<GpuContext>> {
     static CONTEXT: OnceLock<Option<Arc<GpuContext>>> = OnceLock::new();
     CONTEXT
         .get_or_init(
@@ -57,7 +57,7 @@ pub(crate) fn test_context() -> Option<Arc<GpuContext>> {
 ///
 /// Separate from [`test_context`] because profiling is a device-creation option, and
 /// cached for the same reason.
-pub(crate) fn profiling_context() -> Option<Arc<GpuContext>> {
+pub fn profiling_context() -> Option<Arc<GpuContext>> {
     static CONTEXT: OnceLock<Option<Arc<GpuContext>>> = OnceLock::new();
     CONTEXT
         .get_or_init(|| {
@@ -78,7 +78,7 @@ pub(crate) fn profiling_context() -> Option<Arc<GpuContext>> {
 /// Deliberately not a flat fill: the per-pixel variation is what lets a test
 /// notice a shader that reads the wrong texel, a dispatch that covers the wrong
 /// area, or a stride computed with the wrong operator.
-pub(crate) fn gradient_image(width: u32, height: u32) -> DynamicImage {
+pub fn gradient_image(width: u32, height: u32) -> DynamicImage {
     let mut img = RgbaImage::new(width, height);
     for (x, y, px) in img.enumerate_pixels_mut() {
         // Coprime multipliers so no two pixels collide within realistic sizes,
@@ -99,7 +99,7 @@ pub(crate) fn gradient_image(width: u32, height: u32) -> DynamicImage {
 /// - the pixel buffer is the size those dimensions imply;
 /// - the content is not uniformly zero, which catches a dispatch that never
 ///   wrote anything as distinct from one that wrote the wrong thing.
-pub(crate) fn assert_plausible_output(result: &DynamicImage, input: &DynamicImage, op: &str) {
+pub fn assert_plausible_output(result: &DynamicImage, input: &DynamicImage, op: &str) {
     assert_eq!(
         result.dimensions(),
         input.dimensions(),
@@ -126,7 +126,7 @@ pub(crate) fn assert_plausible_output(result: &DynamicImage, input: &DynamicImag
 /// The counterpart to [`assert_plausible_output`]: for a filter that is supposed
 /// to have a visible effect, returning the input untouched is as wrong as
 /// returning a blank buffer, and a surprising number of mutants do exactly that.
-pub(crate) fn assert_changed(result: &DynamicImage, input: &DynamicImage, op: &str) {
+pub fn assert_changed(result: &DynamicImage, input: &DynamicImage, op: &str) {
     assert_plausible_output(result, input, op);
     assert_ne!(
         result.to_rgba8().as_raw(),

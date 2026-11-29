@@ -16,7 +16,7 @@ edition = "2024"
 path = "lib.rs"
 
 [dependencies]
-fcs-utils = { path = "shim", package = "fcs-kani-shim" }
+fcs-base = { path = "shim", package = "fcs-kani-shim" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

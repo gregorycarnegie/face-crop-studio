@@ -5,7 +5,7 @@ extern crate self as fcs_utils;
 use libfuzzer_sys::fuzz_target;
 
 #[allow(dead_code)]
-#[path = "../../fcs-utils/src/color.rs"]
+#[path = "../../fcs-base/src/color.rs"]
 mod color;
 pub use color::{RgbaColor, hsv_to_rgb, parse_hex_color};
 

@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-use fcs_utils::cuda::runtime::Runtime;
+use fcs_base::cuda::runtime::Runtime;
 
 /// Weights are shared read-only; each inference borrows an [`Executor`] of its own.
 #[derive(Debug)]
@@ -577,19 +577,18 @@ mod tests {
     fn the_shortlist_decodes_exactly_as_the_maps() -> Result<()> {
         use crate::scrfd::{decode_candidates, decode_maps};
         let model =
-            fcs_utils::model_path("models/scrfd80k_500m_640.onnx")?.context("model required")?;
+            fcs_base::model_path("models/scrfd80k_500m_640.onnx")?.context("model required")?;
         let cuda = CudaDetector::load(&model)?;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut images = std::fs::read_dir(root.join("fixtures/images"))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
-        images.retain(|path| fcs_utils::is_supported_image_path(path));
+        images.retain(|path| image::ImageFormat::from_path(path).is_ok());
         images.sort();
         let mut faces = 0;
         let mut last = None;
         for path in &images {
-            let (letterbox, fit) =
-                crate::scrfd::letterbox(&fcs_utils::load_image(path)?, INPUT_SIZE);
+            let (letterbox, fit) = crate::scrfd::letterbox(&image::open(path)?, INPUT_SIZE);
             let Heads::Maps(maps) = cuda.infer(&letterbox, None)? else {
                 anyhow::bail!("maps were asked for");
             };
@@ -620,7 +619,7 @@ mod tests {
     #[ignore = "requires a compatible NVIDIA GPU; run explicitly before shipping CUDA changes"]
     fn a_detector_dropped_on_another_thread_leaves_cuda_usable() -> Result<()> {
         let path =
-            fcs_utils::model_path("models/scrfd80k_500m_640.onnx")?.context("model required")?;
+            fcs_base::model_path("models/scrfd80k_500m_640.onnx")?.context("model required")?;
         let first = CudaDetector::load(&path)?;
         std::thread::spawn(move || drop(first))
             .join()
@@ -635,7 +634,7 @@ mod tests {
     #[ignore = "requires a compatible NVIDIA GPU; run explicitly before shipping CUDA changes"]
     fn cuda_matches_cpu_and_is_safe_for_concurrent_inference() -> Result<()> {
         let path =
-            fcs_utils::model_path("models/scrfd80k_500m_640.onnx")?.context("model required")?;
+            fcs_base::model_path("models/scrfd80k_500m_640.onnx")?.context("model required")?;
         let mut cuda = CudaDetector::load(&path)?;
         let cpu = crate::scrfd::plan::ScrfdWeights::load(&path)?;
         let side = INPUT_SIZE as usize;
@@ -675,8 +674,8 @@ mod tests {
             Ok(())
         };
         for ptx in [
-            include_str!("../../../fcs-utils/src/cuda/windows.ptx"),
-            include_str!("../../../fcs-utils/src/cuda/linux.ptx"),
+            include_str!("../../../fcs-base/src/cuda/windows.ptx"),
+            include_str!("../../../fcs-base/src/cuda/linux.ptx"),
         ] {
             cuda.runtime = Arc::new(Runtime::from_ptx(ptx)?);
             // Executors captured the previous module's kernels.

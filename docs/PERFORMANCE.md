@@ -780,12 +780,12 @@ A/A control that reads exactly 0.00 px and IoU 1.0000.
 | Change | Effect | Where |
 | --- | --- | --- |
 | Upload resized bytes and convert on the GPU | **-0.6 to -1.0 ms** on large images | `preprocess.rs`, `rgb_to_chw.wgsl` |
-| Threaded source resize above 4 MP | **-0.6 ms** on large images | `fcs-utils/src/image_utils.rs` |
-| No one-thread-pool hop inside a rayon worker | **-18%** of batch wall time | `fcs-utils/src/image_utils.rs` |
+| Threaded source resize above 4 MP | **-0.6 ms** on large images | `fcs-base/src/resize.rs` |
+| No one-thread-pool hop inside a rayon worker | **-18%** of batch wall time | `fcs-base/src/resize.rs` |
 | RGBA fast resize for crops | -2% of batch wall time | `image_utils.rs`, `face_cropper.rs` |
 | RGBA fast resize for the quality metric | **-9%** of batch wall time | `quality.rs` |
 | Borrow rather than clone to encode an export | below the noise floor; one less copy | `output/encoders.rs` |
-| One `fir::Resizer` per thread | -0.1 to -0.15 ms on large images | `fcs-utils/src/image_utils.rs` |
+| One `fir::Resizer` per thread | -0.1 to -0.15 ms on large images | `fcs-base/src/resize.rs` |
 | Stop zeroing the BGR/CHW buffer | -0.1 to -0.2 ms on large images | `fcs-utils/src/image_utils.rs` |
 | Decode straight from the GPU's channel-major heads | **-0.15 to -0.2 ms** | `model.rs`, `gpu/runtime.rs` |
 | `Tensor::from_vec` instead of copying | -0.02 to -0.03 ms | `gpu/runtime.rs`, `model.rs` |
@@ -813,7 +813,7 @@ A/A control that reads exactly 0.00 px and IoU 1.0000.
 | ONNX Runtime intra-op threads = logical CPUs / 4, clamped 1..=4 | CPU inference 7.27 -> 4.17 ms; folder unchanged | `fcs-ort/src/session.rs` |
 | Preview texture clamp through `fast_image_resize` | **3.2 s -> 0.1 s** on a 133 MP preview | `fcs-gui/src/core/detection.rs` |
 | Delete the three unread GUI caches, and `lru` | up to ~1.3 GB no longer retained; 179 lines | `fcs-gui` |
-| 30 s deadline on every GPU wait; one test device per binary | no runtime change; `fcs-utils` suite 2.6x faster, harness hang gone | `fcs-utils/src/gpu/mod.rs` |
+| 30 s deadline on every GPU wait; one test device per binary | no runtime change; `fcs-utils` suite 2.6x faster, harness hang gone | `fcs-base/src/gpu/mod.rs` |
 | Stem sized from its input tensor | none at 640; makes a 320 input runnable (75) | `gpu/graph.rs` |
 | One submission per SCRFD forward pass | **-1.6 to -1.8 ms** a detection: -44% on a 4090, -7% on an iGPU. Bit-identical on the 1,239-image folder. YuNet's runtime had this; SCRFD's port had lost it | `scrfd/gpu.rs` |
 

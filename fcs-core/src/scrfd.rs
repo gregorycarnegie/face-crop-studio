@@ -67,7 +67,7 @@ enum Backend {
 impl ScrfdDetector {
     /// Explicitly opt into CUDA Rust. Rejects disabled GPU policy and unsupported hardware.
     /// Errors are returned rather than silently selecting a different engine.
-    pub fn load_from_cuda(path: &Path, settings: &fcs_utils::config::GpuSettings) -> Result<Self> {
+    pub fn load_from_cuda(path: &Path, settings: &fcs_base::config::GpuSettings) -> Result<Self> {
         anyhow::ensure!(
             settings.enabled,
             "Enable GPU acceleration before enabling CUDA Rust"
@@ -90,7 +90,7 @@ impl ScrfdDetector {
     ///
     /// Returns `None` if the model is missing or cannot load on either built-in engine.
     pub fn load() -> Option<Self> {
-        Self::load_from(fcs_utils::resolve_data_path(DEFAULT_MODEL))
+        Self::load_from(fcs_base::resolve_data_path(DEFAULT_MODEL))
     }
 
     /// Load from an explicit path. See [`Self::load`] for the `None` cases.
@@ -109,13 +109,13 @@ impl ScrfdDetector {
     /// choose the adapter, the same way they do for the front-end's own GPU work.
     pub fn load_from_with_gpu<P: AsRef<Path>>(
         path: P,
-        gpu: &fcs_utils::GpuContextOptions,
+        gpu: &fcs_base::GpuContextOptions,
     ) -> Option<Self> {
         // Vulkan where no Intel driver could load, as in the CLI (experiment 107).
         Self::load_with_context(
             path.as_ref(),
-            || match fcs_utils::GpuContext::init_preferring_vulkan(gpu) {
-                fcs_utils::GpuAvailability::Available(context) => Some(context),
+            || match fcs_base::GpuContext::init_preferring_vulkan(gpu) {
+                fcs_base::GpuAvailability::Available(context) => Some(context),
                 other => {
                     debug!("no GPU for SCRFD ({other:?}); using the CPU graph");
                     None
@@ -130,7 +130,7 @@ impl ScrfdDetector {
     /// CLI did until experiment 104. `None` is the CPU graph, unprobed.
     pub fn load_from_with_context<P: AsRef<Path>>(
         path: P,
-        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        context: Option<std::sync::Arc<fcs_base::GpuContext>>,
     ) -> Option<Self> {
         Self::load_with_context(path.as_ref(), || context, true)
     }
@@ -141,7 +141,7 @@ impl ScrfdDetector {
     /// One untimed run still checks the GPU can run the network.
     pub fn load_for_job<P: AsRef<Path>>(
         path: P,
-        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        context: Option<std::sync::Arc<fcs_base::GpuContext>>,
         images: usize,
     ) -> Option<Self> {
         Self::load_with_context(path.as_ref(), || context, images > PROBE_PASSES)
@@ -151,7 +151,7 @@ impl ScrfdDetector {
     /// device.
     fn load_with_context(
         path: &Path,
-        context: impl FnOnce() -> Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        context: impl FnOnce() -> Option<std::sync::Arc<fcs_base::GpuContext>>,
         probe: bool,
     ) -> Option<Self> {
         if !path.exists() {
@@ -367,7 +367,7 @@ pub(crate) fn letterbox(image: &DynamicImage, size: u32) -> (RgbImage, Letterbox
     };
     let scale = new_height as f32 / height as f32;
 
-    let resized = fcs_utils::resize_image(
+    let resized = fcs_base::resize_image(
         image,
         new_width,
         new_height,
@@ -847,7 +847,7 @@ mod tests {
             return;
         }
         let detector =
-            ScrfdDetector::load_from_with_gpu(&model, &fcs_utils::GpuContextOptions::disabled())
+            ScrfdDetector::load_from_with_gpu(&model, &fcs_base::GpuContextOptions::disabled())
                 .expect("the shipped model loads");
         assert_eq!(detector.engine(), "cpu-graph");
     }
@@ -861,8 +861,8 @@ mod tests {
             eprintln!("skipped: no model present");
             return;
         }
-        let fcs_utils::GpuAvailability::Available(context) =
-            fcs_utils::GpuContext::init_preferring_vulkan(&Default::default())
+        let fcs_base::GpuAvailability::Available(context) =
+            fcs_base::GpuContext::init_preferring_vulkan(&Default::default())
         else {
             eprintln!("skipped: no GPU");
             return;

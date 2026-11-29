@@ -157,7 +157,7 @@ pub fn eye_positions(
     img_w: u32,
     img_h: u32,
     settings: &CropSettings,
-) -> Vec<fcs_utils::RedEye> {
+) -> Vec<fcs_base::RedEye> {
     let (Some(right), Some(left)) = (detection.landmarks[0], detection.landmarks[1]) else {
         return Vec::new();
     };
@@ -177,7 +177,7 @@ pub fn eye_positions(
         .map(|lm| {
             let px = lm.x - region.x as f32 - half_w;
             let py = lm.y - region.y as f32 - half_h;
-            fcs_utils::RedEye {
+            fcs_base::RedEye {
                 x: (cos * px + sin * py + half_w) * sx,
                 y: (cos * py - sin * px + half_h) * sy,
                 radius,
@@ -293,7 +293,7 @@ pub fn crop_face_from_image(
     // 10.9% of all CPU over a 1239-image folder. Same Lanczos3 kernel either side, so output
     // is equivalent up to rounding (experiment 88). `None` means fir declined the request --
     // a zero dimension, say -- and the original path still has to answer for it.
-    let resized = fcs_utils::resize_rgba_fast(
+    let resized = fcs_base::resize_rgba_fast(
         &canvas,
         settings.output_width,
         settings.output_height,

@@ -55,7 +55,7 @@ pub trait ComputeDispatch {
     /// an existing compute pass records directly into that pass. Neither submits work.
     fn record_dispatch(
         &mut self,
-        context: &fcs_utils::gpu::GpuContext,
+        context: &fcs_base::gpu::GpuContext,
         label: &str,
         pipeline: &wgpu::ComputePipeline,
         bind_group: &wgpu::BindGroup,
@@ -66,7 +66,7 @@ pub trait ComputeDispatch {
 impl ComputeDispatch for wgpu::CommandEncoder {
     fn record_dispatch(
         &mut self,
-        context: &fcs_utils::gpu::GpuContext,
+        context: &fcs_base::gpu::GpuContext,
         label: &str,
         pipeline: &wgpu::ComputePipeline,
         bind_group: &wgpu::BindGroup,
@@ -83,7 +83,7 @@ impl ComputeDispatch for wgpu::CommandEncoder {
 impl ComputeDispatch for wgpu::ComputePass<'_> {
     fn record_dispatch(
         &mut self,
-        _context: &fcs_utils::gpu::GpuContext,
+        _context: &fcs_base::gpu::GpuContext,
         _label: &str,
         pipeline: &wgpu::ComputePipeline,
         bind_group: &wgpu::BindGroup,

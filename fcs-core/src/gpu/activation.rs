@@ -1,10 +1,10 @@
 use super::utils::{buffer_entry, create_uniform_buffer, div_ceil_uniform, uniform_entry};
 use crate::gpu::GpuTensor;
-use fcs_utils::create_gpu_pipeline;
+use fcs_base::create_gpu_pipeline;
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use fcs_utils::gpu::GpuContext;
+use fcs_base::gpu::GpuContext;
 use std::sync::Arc;
 
 const ACTIVATION_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/activation.wgsl"));

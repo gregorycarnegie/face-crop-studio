@@ -8,7 +8,7 @@ on:
       - fcs-core/src/nms.rs
       - fcs-core/src/nms/**
       - fcs-core/src/scrfd/decode.rs
-      - fcs-utils/src/point.rs
+      - fcs-base/src/point.rs
       - tools/kani/**
       - .github/workflows/kani.yml
   pull_request:
@@ -17,7 +17,7 @@ on:
       - fcs-core/src/nms.rs
       - fcs-core/src/nms/**
       - fcs-core/src/scrfd/decode.rs
-      - fcs-utils/src/point.rs
+      - fcs-base/src/point.rs
       - tools/kani/**
       - .github/workflows/kani.yml
   workflow_dispatch:

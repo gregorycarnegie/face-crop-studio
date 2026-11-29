@@ -6,6 +6,7 @@ on:
     paths:
       - fcs-core/src/**
       - fcs-utils/src/**
+      - fcs-base/src/**
       - fcs-ort/src/**
       - tools/verification/**
       - .github/workflows/lean.yml
@@ -13,6 +14,7 @@ on:
     paths:
       - fcs-core/src/**
       - fcs-utils/src/**
+      - fcs-base/src/**
       - fcs-ort/src/**
       - tools/verification/**
       - .github/workflows/lean.yml

@@ -1332,13 +1332,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
+name = "fcs-base"
+version = "3.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cudarc",
+ "fast_image_resize",
+ "image",
+ "log",
+ "metal 0.33.0",
+ "pollster",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wgpu",
+ "windows",
+]
+
+[[package]]
 name = "fcs-core"
 version = "3.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
  "cudarc",
- "fcs-utils",
+ "fcs-base",
  "image",
  "imageproc",
  "log",
@@ -1392,27 +1412,24 @@ dependencies = [
  "crc32fast",
  "cudarc",
  "env_logger",
- "fast_image_resize",
+ "fcs-base",
+ "fcs-core",
  "image",
  "imagepipe",
  "imgref",
  "libheif-rs",
  "log",
- "metal 0.33.0",
  "mozjpeg",
  "nokhwa",
- "pollster",
  "ravif",
  "rayon",
  "rgb",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tiny-skia",
  "vstd",
  "wesl",
  "wgpu",
- "windows",
 ]
 
 [[package]]

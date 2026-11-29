@@ -33,7 +33,7 @@ pub mod gpu_geometry;
 #[allow(dead_code)]
 pub mod metadata_ranges;
 
-#[path = "../../fcs-utils/src/color/hex.rs"]
+#[path = "../../fcs-base/src/color/hex.rs"]
 #[allow(dead_code)]
 pub mod hex;
 
@@ -45,7 +45,7 @@ pub mod pixel_copy;
 #[allow(dead_code)]
 pub mod slots;
 
-#[path = "../../fcs-utils/src/gpu/buffer_math.rs"]
+#[path = "../../fcs-base/src/gpu/buffer_math.rs"]
 #[allow(dead_code)]
 pub mod buffer_math;
 

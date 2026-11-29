@@ -33,9 +33,9 @@
 //! [`scrfd::plan`] and [`scrfd::gpu`] run the network on the built-in CPU graph and the WGSL
 //! kernels respectively, given weights read by name from the export.
 //!
-//! [`CropSettings`] controls crop geometry. The serializable
-//! [`fcs_utils::config::CropSettings`] additionally includes export and UI options;
-//! convert it with `CropSettings::from(&settings)` when sharing configuration.
+//! [`CropSettings`] controls crop geometry. The serializable `fcs_utils::config::CropSettings`
+//! additionally includes export and UI options; `fcs-utils` converts it with
+//! `CropSettings::from(&settings)` when sharing configuration.
 
 #![warn(missing_docs)]
 
@@ -69,7 +69,7 @@ pub mod tensor;
 pub use crate::{
     cropper::{CropRegion, CropSettings, FillColor, PositioningMode, calculate_crop_region},
     face_cropper::{crop_face_from_image, eye_positions, rotate_photo},
-    presets::{CropPreset, apply_preset, preset_by_name, standard_presets},
+    presets::{CropPreset, preset_by_name, standard_presets},
 };
 
 pub use eye_refiner::EyeRefiner;

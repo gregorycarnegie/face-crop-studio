@@ -6,14 +6,14 @@
 
 use crate::postprocess::BoundingBox;
 
-use fcs_utils::color::RgbaColor;
+use fcs_base::color::RgbaColor;
 
-/// Alias exported alongside [`CropSettings`] so downstream crates don't need to depend on `fcs_utils::color`.
+/// Alias exported alongside [`CropSettings`] so downstream crates don't need to depend on `fcs_base::color`.
 pub type FillColor = RgbaColor;
 
 // Re-export so existing `fcs_core::PositioningMode` usage keeps working; the canonical
-// definition lives in `fcs-utils` so the config struct can store it directly.
-pub use fcs_utils::PositioningMode;
+// definition lives in `fcs-base` so the config struct can store it directly.
+pub use fcs_base::PositioningMode;
 
 mod region;
 pub use region::CropRegion;
@@ -53,25 +53,6 @@ impl Default for CropSettings {
             vertical_offset: 0.0,
             fill_color: FillColor::default(),
             eye_line_align: false,
-        }
-    }
-}
-
-// Stored dimensions win over the preset label: the `preset` field on the config
-// struct is just a UI hint and may disagree with `output_width`/`output_height`
-// for saved configs. The CLI's `apply_cli_overrides` pre-resolves preset → dims
-// when --preset is passed, so consumers always see authoritative dimensions here.
-impl From<&fcs_utils::config::CropSettings> for CropSettings {
-    fn from(cfg: &fcs_utils::config::CropSettings) -> Self {
-        Self {
-            output_width: cfg.output_width,
-            output_height: cfg.output_height,
-            face_height_pct: cfg.face_height_pct,
-            positioning_mode: cfg.positioning_mode,
-            horizontal_offset: cfg.horizontal_offset,
-            vertical_offset: cfg.vertical_offset,
-            fill_color: cfg.fill_color,
-            eye_line_align: cfg.eye_line_align,
         }
     }
 }
@@ -747,30 +728,5 @@ mod tests {
             ..base
         };
         assert_eq!(no_height.in_bounds_rect(100, 100), None);
-    }
-
-    #[test]
-    fn crop_settings_carry_over_from_the_shared_config() {
-        let shared = fcs_utils::config::CropSettings {
-            output_width: 321,
-            output_height: 654,
-            face_height_pct: 42.5,
-            positioning_mode: PositioningMode::RuleOfThirds,
-            horizontal_offset: -0.25,
-            vertical_offset: 0.75,
-            fill_color: FillColor::opaque(1, 2, 3),
-            eye_line_align: true,
-            ..Default::default()
-        };
-
-        let converted = CropSettings::from(&shared);
-        assert_eq!(converted.output_width, 321);
-        assert_eq!(converted.output_height, 654);
-        assert_eq!(converted.face_height_pct, 42.5);
-        assert_eq!(converted.positioning_mode, PositioningMode::RuleOfThirds);
-        assert_eq!(converted.horizontal_offset, -0.25);
-        assert_eq!(converted.vertical_offset, 0.75);
-        assert_eq!(converted.fill_color, FillColor::opaque(1, 2, 3));
-        assert!(converted.eye_line_align);
     }
 }

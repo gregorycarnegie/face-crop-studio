@@ -365,8 +365,8 @@ mod tests {
             CropShape::KochRectangle { iterations: 4 },
         ];
         for ptx in [
-            include_str!("../cuda/windows.ptx"),
-            include_str!("../cuda/linux.ptx"),
+            include_str!("../../../fcs-base/src/cuda/windows.ptx"),
+            include_str!("../../../fcs-base/src/cuda/linux.ptx"),
         ] {
             let cuda = CudaEnhancer::new(Arc::new(Runtime::from_ptx(ptx)?));
             let sixteen = DynamicImage::ImageLuma16(image::ImageBuffer::from_pixel(

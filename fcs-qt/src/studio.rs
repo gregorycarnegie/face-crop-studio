@@ -610,7 +610,7 @@ impl Studio {
 
     #[qslot(qml_name = "setPreset")]
     fn set_preset(&mut self, name: String) {
-        fcs_core::apply_preset(&mut self.settings.crop, &name);
+        fcs_utils::apply_preset(&mut self.settings.crop, &name);
         self.settings_edited();
     }
 

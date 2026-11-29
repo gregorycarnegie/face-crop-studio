@@ -55,7 +55,7 @@ impl EyeRefiner {
     /// Returns `None` if the model is missing or incompatible; the caller keeps the
     /// detector's own landmarks.
     pub fn load() -> Option<Self> {
-        Self::load_from(fcs_utils::resolve_data_path(DEFAULT_MODEL))
+        Self::load_from(fcs_base::resolve_data_path(DEFAULT_MODEL))
     }
 
     /// Load the refiner from an explicit path. See [`Self::load`] for the `None` cases.

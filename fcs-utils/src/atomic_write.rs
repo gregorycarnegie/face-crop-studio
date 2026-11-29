@@ -184,7 +184,7 @@ mod tests {
     fn a_bare_filename_resolves_to_the_working_directory() {
         let dir = tempdir().expect("tempdir");
         // `set_current_dir` is process-wide; the lock keeps lib.rs's cwd test from interleaving.
-        let _cwd = crate::path_tests::cwd_lock();
+        let _cwd = crate::cwd_lock();
         let restore = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(dir.path()).expect("chdir");
         let result = write_atomically(Path::new("bare.bin"), b"x");

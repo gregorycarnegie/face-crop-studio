@@ -4,7 +4,7 @@
 //! turned YuNet's `[N, 15]` rows into detections; SCRFD decodes its own nine head tensors in
 //! `crate::scrfd` because the layouts are nothing alike, so only the shared types remain here.
 
-use fcs_utils::point::Point;
+use fcs_base::point::Point;
 
 /// Axis-aligned bounding box in image coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]

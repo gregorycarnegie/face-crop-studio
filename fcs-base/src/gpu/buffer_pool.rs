@@ -136,12 +136,12 @@ const DEFAULT_MAX_IDLE_BYTES: u64 = 512 << 20;
 ///
 /// One definition for every filter, because the pool is keyed by usage: an acquire and a
 /// recycle that spelled the flags differently would file the buffer where it is never reused.
-pub(crate) const STORAGE_RW: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+pub const STORAGE_RW: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
     .union(wgpu::BufferUsages::COPY_DST);
 
 /// Host-mappable copy targets for reading results back.
-pub(crate) const READBACK: wgpu::BufferUsages =
+pub const READBACK: wgpu::BufferUsages =
     wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST);
 
 /// Best-fit GPU buffer pool, grouped by usage flags.

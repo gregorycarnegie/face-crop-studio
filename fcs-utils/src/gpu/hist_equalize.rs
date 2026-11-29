@@ -430,4 +430,46 @@ mod tests {
             "final row is uniform, so the dispatch missed the end of the image"
         );
     }
+
+    #[test]
+    fn the_profiler_times_every_pass_of_a_real_op() {
+        let Some(ctx) = crate::gpu::test_support::profiling_context() else {
+            eprintln!("Skipping profiler test: no GPU");
+            return;
+        };
+        let Some(_) = ctx.profiler() else {
+            eprintln!("Skipping profiler test: adapter has no TIMESTAMP_QUERY");
+            return;
+        };
+
+        // A real op through the normal API: this is the path the instrumentation has to
+        // work on, and it proves the label plumbed through from the pass descriptor.
+        let equalizer =
+            crate::gpu::GpuHistogramEqualizer::new(ctx.clone()).expect("histogram equalizer");
+        let image = crate::gpu::test_support::gradient_image(256, 256);
+        equalizer.equalize(&image).expect("equalize");
+
+        let timings = ctx.take_pass_timings().expect("timings");
+        let labels: Vec<&str> = timings.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["hist", "hist_cdf", "hist_apply"],
+            "every pass of the op should be recorded, in submission order"
+        );
+        assert!(
+            timings.iter().all(|t| t.duration_ns > 0.0),
+            "a dispatch that ran cannot take zero GPU time: {timings:?}"
+        );
+        // Loose upper bound: catches a period/unit mistake (ticks read as nanoseconds,
+        // or a missing timestamp_period multiply) without being flaky on a slow adapter.
+        assert!(
+            timings.iter().all(|t| t.duration_ns < 1e9),
+            "a 256x256 equalize pass taking over a second means the units are wrong: {timings:?}"
+        );
+
+        assert!(
+            ctx.take_pass_timings().expect("timings").is_empty(),
+            "taking the timings should clear them"
+        );
+    }
 }

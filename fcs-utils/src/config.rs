@@ -3,9 +3,13 @@
 //! These structures provide a common representation for inference, detection, cropping, and
 //! enhancement settings that can be serialized to disk and reused by CLI and GUI front-ends.
 
+pub use fcs_base::config::{
+    DEFAULT_CONFIDENCE, DEFAULT_NMS_THRESHOLD, DEFAULT_TOP_K, DetectionSettings, GpuSettings,
+    PositioningMode,
+};
+
 use crate::{
     color::RgbaColor,
-    gpu::GpuContextOptions,
     output::{ImageFormatHint, PngCompression},
     quality::Quality,
     shape::CropShape,
@@ -20,75 +24,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Default minimum confidence score for a detection to be considered valid.
-/// Where the shipped detector is run, chosen by eye on a corpus it had never seen: at 0.4 the
-/// 60 largest detections it found and YuNet missed held 32 false positives, and at 0.5 seven,
-/// losing 2 of 25 real faces (`tools/dataset/SCRFD_80K.md`).
-pub const DEFAULT_CONFIDENCE: f32 = 0.5;
-/// Default threshold for non-maximum suppression.
-pub const DEFAULT_NMS_THRESHOLD: f32 = 0.3;
-/// Default maximum number of detections to return.
-pub const DEFAULT_TOP_K: usize = 5_000;
 /// Default path to the detector's ONNX model.
 pub const DEFAULT_MODEL_PATH: &str = "models/scrfd80k_500m_640.onnx";
 /// Default path for persisted GUI settings.
 pub const DEFAULT_SETTINGS_PATH: &str = "config/gui_settings.json";
-
-/// Shared detection parameters.
-///
-/// `confidence` is deliberately not called `score_threshold` any more. The detector changed,
-/// and detector scores are not comparable between models: the old setting held YuNet-era
-/// values around 0.8-0.9, which on this detector would discard almost every face. Renaming it
-/// means an existing settings file falls back to the new default rather than silently applying
-/// a number that no longer means what it did.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DetectionSettings {
-    /// Minimum confidence for a detection to be kept, on the current detector's scale.
-    pub confidence: f32,
-    /// Threshold for non-maximum suppression to merge overlapping bounding boxes.
-    pub nms_threshold: f32,
-    /// The maximum number of detections to return.
-    pub top_k: usize,
-}
-
-impl Default for DetectionSettings {
-    fn default() -> Self {
-        Self {
-            confidence: DEFAULT_CONFIDENCE,
-            nms_threshold: DEFAULT_NMS_THRESHOLD,
-            top_k: DEFAULT_TOP_K,
-        }
-    }
-}
-
-impl DetectionSettings {
-    /// Clamp values to valid ranges, replacing NaN/infinity with defaults.
-    pub fn sanitize(&mut self) {
-        if !self.confidence.is_finite() {
-            self.confidence = DEFAULT_CONFIDENCE;
-        }
-        self.confidence = self.confidence.clamp(0.0, 1.0);
-
-        if !self.nms_threshold.is_finite() {
-            self.nms_threshold = DEFAULT_NMS_THRESHOLD;
-        }
-        self.nms_threshold = self.nms_threshold.clamp(0.0, 1.0);
-    }
-}
-/// How to position the face within the crop region.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PositioningMode {
-    /// Center the face in the crop region.
-    #[default]
-    Center,
-    /// Place the face roughly at the upper third (rule of thirds).
-    #[serde(alias = "rule_of_thirds", alias = "ruleofthirds", alias = "thirds")]
-    RuleOfThirds,
-    /// Use custom offsets (fractions) to nudge the face relative to crop center.
-    Custom,
-}
 
 /// Settings for face cropping operations.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -473,46 +412,48 @@ pub fn default_settings_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_SETTINGS_PATH))
 }
 
-/// GPU-specific runtime preferences.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GpuSettings {
-    /// Explicit opt-in to experimental CUDA Rust detection, enhancement and masking on NVIDIA GPUs.
-    pub experimental_cuda: bool,
-    /// Whether GPU acceleration should be attempted (auto-detect by default).
-    pub enabled: bool,
-    /// Respect `WGPU_*` environment overrides when initializing the backend.
-    pub respect_env: bool,
-}
-
-impl Default for GpuSettings {
-    fn default() -> Self {
+// Stored dimensions win over the preset label: the `preset` field on the config
+// struct is just a UI hint and may disagree with `output_width`/`output_height`
+// for saved configs. The CLI's `apply_cli_overrides` pre-resolves preset → dims
+// when --preset is passed, so consumers always see authoritative dimensions here.
+impl From<&CropSettings> for fcs_core::CropSettings {
+    fn from(cfg: &CropSettings) -> Self {
         Self {
-            experimental_cuda: false,
-            enabled: true,
-            respect_env: true,
+            output_width: cfg.output_width,
+            output_height: cfg.output_height,
+            face_height_pct: cfg.face_height_pct,
+            positioning_mode: cfg.positioning_mode,
+            horizontal_offset: cfg.horizontal_offset,
+            vertical_offset: cfg.vertical_offset,
+            fill_color: cfg.fill_color,
+            eye_line_align: cfg.eye_line_align,
         }
     }
 }
 
-impl From<GpuSettings> for GpuContextOptions {
-    fn from(settings: GpuSettings) -> Self {
-        GpuContextOptions {
-            enabled: settings.enabled,
-            respect_env: settings.respect_env,
-            ..Default::default()
-        }
-    }
-}
-
-impl From<&GpuSettings> for GpuContextOptions {
-    fn from(settings: &GpuSettings) -> Self {
-        GpuContextOptions {
-            enabled: settings.enabled,
-            respect_env: settings.respect_env,
-            ..Default::default()
-        }
-    }
+/// Switch `crop` to the named preset: its output size, a face size and framing that suit
+/// it, and a plain rectangle. Any front end's preset picker goes through here, so they all
+/// agree on what a preset means. Unknown names and `Custom` keep the size and framing.
+pub fn apply_preset(crop: &mut CropSettings, name: &str) {
+    crop.preset = name.to_string();
+    crop.shape = crate::CropShape::Rectangle;
+    // Only Custom has no size, and it is 0x0, so one dimension tells.
+    let Some(preset) = fcs_core::preset_by_name(name).filter(|p| p.width > 0) else {
+        return;
+    };
+    crop.output_width = preset.width;
+    crop.output_height = preset.height;
+    let (face_height_pct, positioning_mode) = match preset.name {
+        "Passport" => (75.0, PositioningMode::Center),
+        "Headshot" => (55.0, PositioningMode::RuleOfThirds),
+        "ID Card" => (62.0, PositioningMode::Center),
+        "Avatar" => (70.0, PositioningMode::Center),
+        _ => (55.0, PositioningMode::Center),
+    };
+    crop.face_height_pct = face_height_pct;
+    crop.positioning_mode = positioning_mode;
+    crop.horizontal_offset = 0.0;
+    crop.vertical_offset = 0.0;
 }
 
 #[cfg(test)]
@@ -635,27 +576,6 @@ mod tests {
     #[test]
     fn metadata_mode_from_str_rejects_unknown() {
         assert!("unknown".parse::<MetadataMode>().is_err());
-    }
-
-    #[test]
-    fn gpu_settings_into_context_options() {
-        let gs = GpuSettings {
-            experimental_cuda: false,
-            enabled: false,
-            respect_env: false,
-        };
-        let opts: GpuContextOptions = gs.into();
-        assert!(!opts.enabled);
-        assert!(!opts.respect_env);
-
-        let gs_ref = GpuSettings {
-            experimental_cuda: false,
-            enabled: true,
-            respect_env: true,
-        };
-        let opts_ref: GpuContextOptions = (&gs_ref).into();
-        assert!(opts_ref.enabled);
-        assert!(opts_ref.respect_env);
     }
 
     #[test]
@@ -935,5 +855,61 @@ mod tests {
             prop_assert!((0.0..=1.0).contains(&settings.confidence), "{settings:?}");
             prop_assert!((0.0..=1.0).contains(&settings.nms_threshold), "{settings:?}");
         }
+    }
+
+    #[test]
+    fn apply_preset_sets_size_and_framing_and_leaves_custom_alone() {
+        let mut crop = CropSettings {
+            shape: crate::CropShape::Ellipse,
+            vertical_offset: 0.4,
+            ..CropSettings::default()
+        };
+        apply_preset(&mut crop, "headshot");
+        assert_eq!((crop.output_width, crop.output_height), (600, 800));
+        assert_eq!(crop.face_height_pct, 55.0);
+        assert_eq!(crop.positioning_mode, PositioningMode::RuleOfThirds);
+        assert_eq!(crop.shape, crate::CropShape::Rectangle);
+        assert_eq!(crop.vertical_offset, 0.0);
+
+        let before = crop.clone();
+        apply_preset(&mut crop, "Custom");
+        assert_eq!(crop.preset, "Custom");
+        assert_eq!(crop.output_width, before.output_width);
+        assert_eq!(crop.face_height_pct, before.face_height_pct);
+    }
+
+    #[test]
+    fn apply_preset_frames_each_named_preset_its_own_way() {
+        for (name, pct) in [("Passport", 75.0), ("ID Card", 62.0), ("Avatar", 70.0)] {
+            let mut crop = CropSettings::default();
+            apply_preset(&mut crop, name);
+            assert_eq!(crop.face_height_pct, pct, "{name}");
+            assert_eq!(crop.positioning_mode, PositioningMode::Center, "{name}");
+        }
+    }
+
+    #[test]
+    fn crop_settings_carry_over_from_the_shared_config() {
+        let shared = CropSettings {
+            output_width: 321,
+            output_height: 654,
+            face_height_pct: 42.5,
+            positioning_mode: PositioningMode::RuleOfThirds,
+            horizontal_offset: -0.25,
+            vertical_offset: 0.75,
+            fill_color: fcs_core::FillColor::opaque(1, 2, 3),
+            eye_line_align: true,
+            ..Default::default()
+        };
+
+        let converted = fcs_core::CropSettings::from(&shared);
+        assert_eq!(converted.output_width, 321);
+        assert_eq!(converted.output_height, 654);
+        assert_eq!(converted.face_height_pct, 42.5);
+        assert_eq!(converted.positioning_mode, PositioningMode::RuleOfThirds);
+        assert_eq!(converted.horizontal_offset, -0.25);
+        assert_eq!(converted.vertical_offset, 0.75);
+        assert_eq!(converted.fill_color, fcs_core::FillColor::opaque(1, 2, 3));
+        assert!(converted.eye_line_align);
     }
 }

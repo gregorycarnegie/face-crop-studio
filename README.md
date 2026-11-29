@@ -69,9 +69,10 @@ eye refiner, SCRFD-80k still had the lowest eye-line error, at 2.03° median.
 
 ## Crates
 
-- **`fcs-core`** – Loads the detector, decodes its outputs, and implements the crop calculation logic. Holds the WGSL and pure-Rust CPU inference engines (see `ARCHITECTURE.md` for details).
+- **`fcs-base`** – The foundation the detector and the app share: the `wgpu` device, buffer pool and profiler, the experimental CUDA runtime, telemetry, colours, points, CPU resizing, data-file paths, and the detection and GPU settings. Decodes and encodes no image files.
+- **`fcs-core`** – Loads the detector, decodes its outputs, and implements the crop calculation logic. Holds the WGSL and pure-Rust CPU inference engines (see `ARCHITECTURE.md` for details). Depends on `fcs-base` alone.
 - **`fcs-ort`** – Development-only ONNX Runtime oracle for parity tests and benchmarks; excluded from application dependencies and release packages.
-- **`fcs-utils`** – Shared helpers: configuration structs, Laplacian-variance quality scoring, enhancement pipeline (CPU and GPU paths with 7 WGSL compute shaders), and output encoders with metadata support.
+- **`fcs-utils`** – The app layer over `fcs-core` and `fcs-base`: image loading, configuration structs, Laplacian-variance quality scoring, enhancement pipeline (CPU and GPU paths with 7 WGSL compute shaders), and output encoders with metadata support. Re-exports what moved to `fcs-base` under its old paths.
 - **`fcs-mapping`** – Tabular ingestion for the batch mapping workflow: reads CSV, Excel, Parquet, and SQLite tables into source-image/output-name pairs. Standalone — it depends on no other workspace crate.
 - **`fcs-cli`** – Command-line frontend aimed at batch processing and automation with optional GPU acceleration (auto-detected, with fallback to CPU). Shares one GPU context across enhancement and shape-mask work in a batch. Example invocations are documented in `docs/cli_recipes.md`.
 - **`fcs-qt`** – Qt Quick desktop app (through Qt Bridge for Rust) with live preview, crop adjustments, enhancements, undo, and batch export. Not a workspace member, since it needs Qt 6.10+: building, testing and packaging are in `fcs-qt/README.md`. Replaced the egui app (`fcs-gui`) in 3.0.

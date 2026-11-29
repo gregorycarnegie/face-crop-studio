@@ -1,10 +1,10 @@
 use super::utils::{ComputeDispatch, UniformCache, buffer_entry, uniform_entry};
-use fcs_utils::create_gpu_pipeline;
+use fcs_base::create_gpu_pipeline;
 
 use crate::gpu::GpuTensor;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use fcs_utils::gpu::{GpuBufferPool, GpuContext};
+use fcs_base::gpu::{GpuBufferPool, GpuContext};
 use std::sync::Arc;
 
 const UPSAMPLE_WORKGROUP_X: u32 = 8;

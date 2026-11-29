@@ -9,7 +9,7 @@ use super::{
 };
 
 use anyhow::Result;
-use fcs_utils::gpu::{GpuBufferPool, GpuContext};
+use fcs_base::gpu::{GpuBufferPool, GpuContext};
 use std::sync::Arc;
 
 /// Collection of GPU-backed inference primitives.
@@ -37,11 +37,11 @@ impl GpuInferenceOps {
         // large shader or five comparable ones.
         let conv2d = {
             let _g =
-                fcs_utils::telemetry::timing_guard("fcs_core::compile_conv2d", log::Level::Trace);
+                fcs_base::telemetry::timing_guard("fcs_core::compile_conv2d", log::Level::Trace);
             Conv2dPipeline::new(device, 4)?
         };
         let activation = {
-            let _g = fcs_utils::telemetry::timing_guard(
+            let _g = fcs_base::telemetry::timing_guard(
                 "fcs_core::compile_activation",
                 log::Level::Trace,
             );
@@ -49,15 +49,15 @@ impl GpuInferenceOps {
         };
         let max_pool = {
             let _g =
-                fcs_utils::telemetry::timing_guard("fcs_core::compile_max_pool", log::Level::Trace);
+                fcs_base::telemetry::timing_guard("fcs_core::compile_max_pool", log::Level::Trace);
             MaxPoolPipeline::new(device)?
         };
         let add = {
-            let _g = fcs_utils::telemetry::timing_guard("fcs_core::compile_add", log::Level::Trace);
+            let _g = fcs_base::telemetry::timing_guard("fcs_core::compile_add", log::Level::Trace);
             AddPipeline::new(device)?
         };
         let upsample2x = {
-            let _g = fcs_utils::telemetry::timing_guard(
+            let _g = fcs_base::telemetry::timing_guard(
                 "fcs_core::compile_upsample2x",
                 log::Level::Trace,
             );
@@ -113,7 +113,7 @@ impl GpuInferenceOps {
     /// The buffer pool backing every tensor this instance allocates.
     ///
     /// Exposed so a caller that encodes a whole graph before submitting can wrap that work in
-    /// a [`fcs_utils::gpu::GpuBufferPool::execution_scope`], keeping released intermediates out
+    /// a [`fcs_base::gpu::GpuBufferPool::execution_scope`], keeping released intermediates out
     /// of other threads' reach until the work has completed.
     pub fn buffer_pool(&self) -> &Arc<GpuBufferPool> {
         &self.buffer_pool
