@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use fcs_core::gpu::{
+use fcs_core::wgsl::{
     GpuInferenceOps, GpuTensor,
     conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims},
 };

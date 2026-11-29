@@ -999,7 +999,7 @@ cargo run --release --example profile_pipeline -p fcs-core
 cargo run --release -p fcs-core --example gpu_pass_breakdown
 
 # Actual shader A/B, current four-channel pointwise grid on both sides
-cargo run --release -p fcs-core --example conv2d_experiment -- fcs-core/src/gpu/conv2d.wesl fcs-core/src/gpu/conv2d.wesl 32 8 4 32 8 4
+cargo run --release -p fcs-core --example conv2d_experiment -- fcs-core/src/wgsl/conv2d.wesl fcs-core/src/wgsl/conv2d.wesl 32 8 4 32 8 4
 
 # Paired separate/merged pass encoding costs
 cargo run --release -p fcs-core --example gpu_encode_comparison
@@ -1055,7 +1055,7 @@ cargo run --release -p fcs-core --example adapter_cost -- dx12
 
 # What each WGSL file or entry point costs to compile (order matters: the first
 # pipeline in a process carries ~180 ms of one-off warm-up)
-cargo run --release -p fcs-core --example shader_compile_cost -- fcs-core/src/gpu/conv2d.wesl
+cargo run --release -p fcs-core --example shader_compile_cost -- fcs-core/src/wgsl/conv2d.wesl
 
 # Cost of the per-dispatch host objects: uniform buffers and bind groups
 cargo run --release -p fcs-core --example encode_cost
@@ -1141,8 +1141,8 @@ PowerShell process so the PATH change stays local (adjust the SDK path):
 ```powershell
 cargo build --release -p fcs-core --example conv2d_experiment
 $env:PATH='C:/Program Files (x86)/Windows Kits/10/bin/10.0.28000.0/x64;' + $env:PATH
-& target/release/examples/conv2d_experiment.exe fcs-core/src/gpu/conv2d.wesl fcs-core/examples/shaders/pointwise_f16.wesl 32 8 4 32 8 4 --f16-storage
-& target/release/examples/conv2d_experiment.exe fcs-core/src/gpu/conv2d.wesl fcs-core/examples/shaders/pointwise_subgroup.wesl 32 8 4 4 1 1
+& target/release/examples/conv2d_experiment.exe fcs-core/src/wgsl/conv2d.wesl fcs-core/examples/shaders/pointwise_f16.wesl 32 8 4 32 8 4 --f16-storage
+& target/release/examples/conv2d_experiment.exe fcs-core/src/wgsl/conv2d.wesl fcs-core/examples/shaders/pointwise_subgroup.wesl 32 8 4 4 1 1
 ```
 
 The subgroup kernel assumes a 32-lane subgroup and is not portable; with this naga

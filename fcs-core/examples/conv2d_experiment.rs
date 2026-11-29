@@ -5,7 +5,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use fcs_core::gpu::{
+use fcs_core::wgsl::{
     GpuInferenceOps, GpuTensor,
     conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims},
 };

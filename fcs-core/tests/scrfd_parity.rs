@@ -23,12 +23,12 @@
 
 use fcs_core::{
     cpu::tensor::Tensor,
-    gpu::{GpuInferenceOps, GpuTensor},
     scrfd::{
         self,
         gpu::{self as scrfd_gpu, ScrfdGpuWeights},
         plan::{self, ScrfdWeights},
     },
+    wgsl::{GpuInferenceOps, GpuTensor},
 };
 use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 
@@ -67,7 +67,7 @@ macro_rules! skip_without_gpu {
 /// **Cached, and that is not an optimisation.** A test that opens its own device costs one
 /// device per test, `cargo test` starts them together, and cargo-mutants multiplies that by its
 /// job count -- which is how the NVIDIA driver wedges (experiment 94; it once produced 86
-/// meaningless timeouts in four hours). `fcs_core::gpu::test_context` does the same thing for
+/// meaningless timeouts in four hours). `fcs_core::wgsl::test_context` does the same thing for
 /// the in-crate tests but is `cfg(test)` and so unreachable from here.
 ///
 /// Also keeps both tests answering "is there an adapter" the same way, and reports the reason

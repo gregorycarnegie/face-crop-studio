@@ -38,7 +38,7 @@ AVIF support).
 
 ## Development Setup
 
-Shaders are authored in WESL under `fcs-core/src/gpu`, `fcs-utils/src/gpu`, and
+Shaders are authored in WESL under `fcs-core/src/wgsl`, `fcs-utils/src/gpu`, and
 `fcs-core/examples/shaders`. Each crate's `build.rs` compiles its embedded shaders
 to WGSL and tracks imported files for rebuilds. Edit the WESL sources; generated
 WGSL stays in Cargo's output directory. The profiling examples accept WESL paths

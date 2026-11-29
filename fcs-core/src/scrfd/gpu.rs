@@ -10,12 +10,12 @@
 use anyhow::{Context, Result};
 
 use crate::{
-    gpu::{
+    scrfd::plan::Step,
+    wgsl::{
         ActivationKind, GpuInferenceOps, GpuTensor,
         conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims},
         utils::ComputeDispatch,
     },
-    scrfd::plan::Step,
 };
 
 /// SCRFD's weights, resident on the GPU.

@@ -1,5 +1,5 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use fcs_core::gpu::{
+use fcs_core::wgsl::{
     activation::ActivationKind,
     conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims},
     ops::GpuInferenceOps,

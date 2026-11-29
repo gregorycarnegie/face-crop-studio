@@ -390,7 +390,7 @@ mod tests {
     }
 
     fn test_context() -> Option<Arc<GpuContext>> {
-        crate::gpu::test_context()
+        crate::wgsl::test_context()
     }
 
     #[test]

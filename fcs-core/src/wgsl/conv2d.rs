@@ -2,7 +2,7 @@ use super::{
     activation::ActivationKind,
     utils::{ComputeDispatch, UniformCache, buffer_entry, compute_output_dim, uniform_entry},
 };
-use crate::gpu::GpuTensor;
+use crate::wgsl::GpuTensor;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -637,7 +637,7 @@ fn workgroups(config: &Conv2dConfig, kernel: Kernel, pixels_per_thread: u32) -> 
 #[cfg(test)]
 mod kernel_selection_tests {
     use super::*;
-    use crate::gpu::conv2d::{Conv2dChannels, Conv2dOptions, SpatialDims};
+    use crate::wgsl::conv2d::{Conv2dChannels, Conv2dOptions, SpatialDims};
     use rstest::rstest;
 
     /// A config with every field distinct from every other, so one field standing in for

@@ -1,6 +1,6 @@
 //! GPU inference building blocks, in WGSL compute shaders.
 //!
-//! [`GpuInferenceOps`](crate::gpu::GpuInferenceOps) exposes individual tensor operations,
+//! [`GpuInferenceOps`](crate::wgsl::GpuInferenceOps) exposes individual tensor operations,
 //! including variants that record work into a caller-owned encoder for a single queue
 //! submission. The topology that drives them lives with its model; see
 //! [`crate::scrfd::gpu`], which runs the whole detector on these ops.

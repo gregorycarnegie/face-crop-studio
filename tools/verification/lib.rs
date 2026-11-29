@@ -25,7 +25,7 @@ pub mod geometry;
 #[allow(dead_code)]
 pub mod transform;
 
-#[path = "../../fcs-core/src/gpu/geometry.rs"]
+#[path = "../../fcs-core/src/wgsl/geometry.rs"]
 #[allow(dead_code)]
 pub mod gpu_geometry;
 

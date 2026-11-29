@@ -16,7 +16,7 @@ use googletest::{
 use rstest::rstest;
 use std::sync::Arc;
 
-use crate::gpu::conv2d::{Conv2dChannels, Conv2dOptions, SpatialDims};
+use crate::wgsl::conv2d::{Conv2dChannels, Conv2dOptions, SpatialDims};
 
 fn gpu_ops() -> Option<GpuInferenceOps> {
     test_context().map(|ctx| GpuInferenceOps::new(ctx, None).expect("build ops"))
@@ -544,7 +544,7 @@ fn div_ceil_uniform_rounds_up_and_keeps_zero_at_zero(
 
 #[test]
 fn conv2d_reuses_one_uniform_buffer_per_distinct_config() {
-    use crate::gpu::conv2d::Conv2dPipeline;
+    use crate::wgsl::conv2d::Conv2dPipeline;
 
     let Some(ctx) = test_context() else {
         eprintln!("Skipping conv2d uniform cache test (no adapter)");

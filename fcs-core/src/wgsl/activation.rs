@@ -1,5 +1,5 @@
 use super::utils::{buffer_entry, create_uniform_buffer, div_ceil_uniform, uniform_entry};
-use crate::gpu::GpuTensor;
+use crate::wgsl::GpuTensor;
 use fcs_base::create_gpu_pipeline;
 
 use anyhow::Result;

@@ -3,7 +3,7 @@ use super::utils::{
 };
 use fcs_base::create_gpu_pipeline;
 
-use crate::gpu::GpuTensor;
+use crate::wgsl::GpuTensor;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use fcs_base::gpu::{GpuBufferPool, GpuContext};

@@ -60,7 +60,7 @@ pub struct ScrfdDetector {
 enum Backend {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     Cuda(Box<crate::cuda::CudaDetector>),
-    Gpu(Box<(crate::gpu::GpuInferenceOps, gpu::ScrfdGpuWeights)>),
+    Gpu(Box<(crate::wgsl::GpuInferenceOps, gpu::ScrfdGpuWeights)>),
     Cpu(Box<plan::ScrfdWeights>),
 }
 
@@ -172,7 +172,7 @@ impl ScrfdDetector {
             info!("SCRFD on {} from {}", cpu.engine(), path.display());
             return Some(cpu);
         };
-        let gpu = match crate::gpu::GpuInferenceOps::new(context, None)
+        let gpu = match crate::wgsl::GpuInferenceOps::new(context, None)
             .and_then(|ops| Ok((gpu::ScrfdGpuWeights::load(&ops, path)?, ops)))
         {
             Ok((weights, ops)) => Self {

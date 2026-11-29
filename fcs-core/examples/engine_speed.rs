@@ -27,12 +27,12 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use fcs_core::{
     cpu::tensor::Tensor,
-    gpu::{GpuInferenceOps, GpuTensor},
     scrfd::{
         self,
         gpu::{self as scrfd_gpu, ScrfdGpuWeights},
         plan::{self, ScrfdWeights},
     },
+    wgsl::{GpuInferenceOps, GpuTensor},
 };
 use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 

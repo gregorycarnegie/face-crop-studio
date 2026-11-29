@@ -22,7 +22,7 @@ use std::sync::mpsc;
 
 use anyhow::{Result, anyhow};
 use bytemuck::cast_slice;
-use fcs_core::gpu::GpuTensor;
+use fcs_core::wgsl::GpuTensor;
 use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 
 #[global_allocator]

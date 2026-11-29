@@ -51,8 +51,6 @@ pub mod eye_refiner;
 pub mod face_cropper;
 /// The detector the application uses, with its settings.
 pub mod face_detector;
-/// GPU inference building blocks, in WGSL compute shaders.
-pub mod gpu;
 /// Non-maximum suppression implementation (spatial grid + naive fallback).
 mod nms;
 /// Reading named float initializers out of an ONNX file.
@@ -65,6 +63,8 @@ pub mod presets;
 pub mod scrfd;
 /// The f32 tensor shared by every stage.
 pub mod tensor;
+/// GPU inference building blocks, in WGSL compute shaders.
+pub mod wgsl;
 
 pub use crate::{
     cropper::{CropRegion, CropSettings, FillColor, PositioningMode, calculate_crop_region},
