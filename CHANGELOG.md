@@ -58,6 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `fixtures` feature of `fcs-utils`. The fixture helpers are `fcs_base::fixtures`, behind
   `fcs-base`'s own `fixtures` feature.
 
+### Fixed
+
+- An unknown `--positioning-mode` value warns and keeps the configured mode, like the CLI's
+  other parsed flags, instead of silently switching to `center`.
+
 ## [3.0.0] - 2026-11-28
 
 ### Changed
