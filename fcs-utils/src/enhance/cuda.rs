@@ -15,8 +15,9 @@ use crate::{
 use fcs_base::{
     RgbaColor,
     cuda::Kernels,
-    gpu::{RedEye, pack_rgba_pixels, unpack_rgba_pixels},
+    gpu::{pack_rgba_pixels, unpack_rgba_pixels},
 };
+use fcs_core::RedEye;
 
 pub(super) struct CudaEnhancer {
     pub kernels: Arc<Kernels>,

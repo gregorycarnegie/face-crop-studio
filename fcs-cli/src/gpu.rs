@@ -2,9 +2,10 @@
 
 use anyhow::Result;
 use fcs_base::{
-    GpuAvailability, GpuContext, GpuContextOptions, RedEye,
+    GpuAvailability, GpuContext, GpuContextOptions,
     gpu::{GpuStatusIndicator, GpuStatusMode},
 };
+use fcs_core::RedEye;
 use fcs_utils::{EnhancementRuntime, EnhancementSettings, FinishedCrop, config::AppSettings};
 use image::DynamicImage;
 use log::{debug, info, warn};

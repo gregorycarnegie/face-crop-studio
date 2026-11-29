@@ -145,6 +145,17 @@ fn eye_line_angle(detection: &Detection, settings: &CropFraming) -> Option<f32> 
     Some((right_eye.y - left_eye.y).atan2(right_eye.x - left_eye.x))
 }
 
+/// A circle around one eye, in crop pixels, where red-eye removal looks.
+#[derive(Clone, Copy, Debug)]
+pub struct RedEye {
+    /// Horizontal eye-center coordinate in pixels from the crop's left edge.
+    pub x: f32,
+    /// Vertical eye-center coordinate in pixels from the crop's top edge.
+    pub y: f32,
+    /// Radius of the correction region in pixels.
+    pub radius: f32,
+}
+
 /// Map the two eye landmarks into output-crop coordinates, for targeted red-eye removal.
 ///
 /// Empty when either eye is absent: one point is not a pair, and there is nothing to aim at.
@@ -157,7 +168,7 @@ pub fn eye_positions(
     img_w: u32,
     img_h: u32,
     settings: &CropFraming,
-) -> Vec<fcs_base::RedEye> {
+) -> Vec<RedEye> {
     let (Some(right), Some(left)) = (detection.landmarks[0], detection.landmarks[1]) else {
         return Vec::new();
     };
@@ -177,11 +188,10 @@ pub fn eye_positions(
         .map(|lm| {
             let px = lm.x - region.x as f32 - half_w;
             let py = lm.y - region.y as f32 - half_h;
-            fcs_base::RedEye {
+            RedEye {
                 x: (cos * px + sin * py + half_w) * sx,
                 y: (cos * py - sin * px + half_h) * sy,
                 radius,
-                _pad: 0.0,
             }
         })
         .collect()

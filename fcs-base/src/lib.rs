@@ -42,7 +42,7 @@ pub use fixtures::{
     model_path,
 };
 pub use gpu::{
-    GpuAvailability, GpuContext, GpuContextOptions, GpuInitError, RedEye, platform_safe_backends,
+    GpuAvailability, GpuContext, GpuContextOptions, GpuInitError, platform_safe_backends,
 };
 pub use resize::{resize_image, resize_rgba_fast};
 pub use settings::PositioningMode;

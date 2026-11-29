@@ -13,7 +13,7 @@
 //! Steps 2 and 3 need neighbours and region statistics, so this runs on the CPU on both
 //! paths. It only walks the eye discs, which is cheaper than a GPU upload and readback.
 
-use fcs_base::gpu::red_eye::RedEye;
+use fcs_core::RedEye;
 
 use super::EPSILON;
 use image::{DynamicImage, RgbaImage};
@@ -196,12 +196,7 @@ mod tests {
     /// for almost any replacement value and for a correction region of almost
     /// any shape. These reach the private helpers directly and pin both.
     fn eye(x: f32, y: f32, radius: f32) -> RedEye {
-        RedEye {
-            x,
-            y,
-            radius,
-            _pad: 0.0,
-        }
+        RedEye { x, y, radius }
     }
 
     fn canvas(w: u32, h: u32) -> RgbaImage {

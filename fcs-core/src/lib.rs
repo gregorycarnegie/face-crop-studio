@@ -61,13 +61,13 @@ pub mod postprocess;
 pub mod presets;
 /// SCRFD, the detector trained on this project's own data.
 pub mod scrfd;
-/// The f32 tensor shared by every stage.
-pub mod tensor;
+/// Shape and size arithmetic shared by the CPU and GPU tensors.
+mod tensor;
 /// GPU inference building blocks, in WGSL compute shaders.
 pub mod wgsl;
 
 pub use crate::{
-    face_cropper::{crop_face_from_image, eye_positions, rotate_photo},
+    face_cropper::{RedEye, crop_face_from_image, eye_positions, rotate_photo},
     framing::{CropFraming, CropRegion, calculate_crop_region},
     presets::{CropPreset, preset_by_name, standard_presets},
 };

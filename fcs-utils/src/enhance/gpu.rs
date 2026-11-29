@@ -7,7 +7,8 @@ use crate::{
     },
     shape::CropShape,
 };
-use fcs_base::gpu::{GpuContext, red_eye::RedEye};
+use fcs_base::gpu::GpuContext;
+use fcs_core::RedEye;
 
 use super::{
     detail::{

@@ -44,7 +44,7 @@ pub mod config;
 pub mod enhance;
 /// GPU enhancement filters.
 pub mod gpu_filters;
-/// Image loading, resizing, and tensor conversion.
+/// Image loading and decoding.
 pub mod image_utils;
 /// Image output helpers (encoding, metadata preservation).
 pub mod output;
@@ -66,9 +66,7 @@ pub use enhance::{
     EnhancementRuntime, EnhancementSettings, FinishedCrop, WgpuEnhancer, apply_enhancements,
 };
 pub use image_utils::{
-    InputFit, LETTERBOX_PAD, SUPPORTED_IMAGE_EXTENSIONS, dynamic_to_bgr_chw, fit_input,
-    is_supported_image_path, load_image, load_image_raw, rgb_to_bgr_chw,
-    rgb_to_bgr_chw_letterboxed,
+    SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_path, load_image, load_image_raw,
 };
 use log::LevelFilter;
 pub use output::{

@@ -26,8 +26,8 @@ use crate::{
     shape::CropShape,
     shape::apply_shape_mask_dynamic,
 };
-use fcs_base::gpu::red_eye::RedEye;
 use fcs_base::{RgbaColor, gpu::GpuContext};
+use fcs_core::RedEye;
 
 /// Enhancement and shape masking, on the GPU when one is available.
 ///
@@ -354,7 +354,6 @@ mod tests {
             x: 8.0,
             y: 8.0,
             radius: 6.0,
-            _pad: 0.0,
         }];
 
         let targeted = runtime.enhance(&image, &settings, Some(&eyes)).to_rgba8();

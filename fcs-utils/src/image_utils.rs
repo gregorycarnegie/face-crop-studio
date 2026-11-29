@@ -1,11 +1,8 @@
-//! Image loading and conversion helpers shared across the workspace.
-//!
-//! This module centralizes routines for reading files, resizing RGB buffers, and converting to
-//! tensor-friendly layouts while preserving compatibility with OpenCV glue code.
+//! Image loading and decoding shared across the workspace: EXIF orientation, libjpeg-turbo for
+//! JPEGs, and the optional RAW and HEIC decoders.
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, metadata::Orientation};
-use rayon::prelude::*;
 use std::path::Path;
 
 /// Filename extensions recognized as decodable raster images across CLI and GUI.
@@ -143,12 +140,9 @@ fn load_heic_image(path: &Path) -> Result<DynamicImage> {
 
 #[cfg(any(feature = "heic", test))]
 use rows::pack_rows;
-
-mod planes;
 #[cfg(any(feature = "heic", test))]
 mod rows;
 mod unpack;
-use planes::write_planes;
 pub use unpack::unpack_rows;
 
 /// Returns `true` if the given path's extension is in [`SUPPORTED_IMAGE_EXTENSIONS`].
@@ -326,233 +320,9 @@ pub fn load_image_raw<P: AsRef<Path>>(path: P) -> Result<DynamicImage> {
         .with_context(|| format!("failed to decode image {}", path_ref.display()))
 }
 
-/// Convert an RGB image into a BGR CHW array with values matching OpenCV's `blobFromImage`.
-///
-/// This function rearranges the memory layout from HWC (height, width, channels) to
-/// CHW (channels, height, width) and swaps the red and blue channels.
-///
-/// Uses rayon to process channels in parallel for improved performance.
-/// Allocates one contiguous output buffer and fills it directly.
-///
-/// # Arguments
-///
-/// * `image` - The RGB image to convert.
-pub fn rgb_to_bgr_chw(image: &RgbImage) -> Vec<f32> {
-    let (width, height) = image.dimensions();
-    let w = width as usize;
-    let h = height as usize;
-    let channel_len = w * h;
-    let row_stride = w * 3; // Keep as multiplication since 3 is not a power of 2
-    let pixels = image.as_raw();
-
-    let total = 3 * channel_len;
-    // Deliberately uninitialised. The loop below writes every element, so `vec![0.0; total]`
-    // would zero 4.9 MB per 640x640 detection for nothing; profiling put that `memset` at
-    // 3.1% of all CPU time in the warm GPU path, and removing it measured 0.09-0.38 ms off
-    // preprocessing (experiment 49).
-    let mut data: Vec<f32> = Vec::with_capacity(total);
-    {
-        let spare = &mut data.spare_capacity_mut()[..total];
-        let (b_slice, rest) = spare.split_at_mut(channel_len);
-        let (g_slice, r_slice) = rest.split_at_mut(channel_len);
-
-        b_slice
-            .par_chunks_mut(w)
-            .zip(g_slice.par_chunks_mut(w))
-            .zip(r_slice.par_chunks_mut(w))
-            .enumerate()
-            .for_each(|(y, ((b_row, g_row), r_row))| {
-                let src_row = &pixels[y * row_stride..(y + 1) * row_stride];
-                write_planes(b_row, g_row, r_row, |x| {
-                    let src = 3 * x;
-                    [
-                        f32::from(src_row[src + 2]),
-                        f32::from(src_row[src + 1]),
-                        f32::from(src_row[src]),
-                    ]
-                });
-            });
-    }
-    // SAFETY: the three planes above partition all `total` elements, `par_chunks_mut(w)`
-    // covers each plane's `h` rows exactly, and `write_planes` (verified by tools/verus)
-    // writes all `w` of every row, so every element is initialised. `f32` has no destructor,
-    // so an unwind out of the loop leaves a length-0 `Vec` with nothing to drop.
-    unsafe { data.set_len(total) };
-    data
-}
-
-/// The same conversion, writing the image into a larger canvas and padding the rest.
-///
-/// The letterboxed counterpart of [`rgb_to_bgr_chw`]: `image` is the already-resized drawn
-/// region, `fit` says where it sits inside the model input. Padding is written here rather
-/// than by clearing the buffer first, which keeps the "every element is written exactly
-/// once" property the uninitialised allocation depends on.
-///
-/// Kept bit-identical to what `rgb_to_chw.wgsl` produces for the same inputs -- each output
-/// float is either an exact source byte or the pad value, with no arithmetic in between --
-/// because the CPU and GPU preprocessors are compared against each other by test.
-pub fn rgb_to_bgr_chw_letterboxed(
-    image: &RgbImage,
-    target: (u32, u32),
-    fit: &InputFit,
-) -> Vec<f32> {
-    let (target_w, target_h) = (target.0 as usize, target.1 as usize);
-    let (drawn_w, drawn_h) = (fit.drawn.0 as usize, fit.drawn.1 as usize);
-    let (origin_x, origin_y) = (fit.origin.0 as usize, fit.origin.1 as usize);
-    debug_assert_eq!(
-        (image.width() as usize, image.height() as usize),
-        (drawn_w, drawn_h),
-        "the drawn region must already be resized to the fit"
-    );
-
-    let channel_len = target_w * target_h;
-    let row_stride = drawn_w * 3;
-    let pixels = image.as_raw();
-    let total = 3 * channel_len;
-
-    let mut data: Vec<f32> = Vec::with_capacity(total);
-    {
-        let spare = &mut data.spare_capacity_mut()[..total];
-        let (b_slice, rest) = spare.split_at_mut(channel_len);
-        let (g_slice, r_slice) = rest.split_at_mut(channel_len);
-
-        b_slice
-            .par_chunks_mut(target_w)
-            .zip(g_slice.par_chunks_mut(target_w))
-            .zip(r_slice.par_chunks_mut(target_w))
-            .enumerate()
-            .for_each(|(y, ((b_row, g_row), r_row))| {
-                let src_y = y.wrapping_sub(origin_y);
-                if src_y >= drawn_h {
-                    write_planes(b_row, g_row, r_row, |_| [LETTERBOX_PAD; 3]);
-                    return;
-                }
-                let src_row = &pixels[src_y * row_stride..(src_y + 1) * row_stride];
-                write_planes(b_row, g_row, r_row, |x| {
-                    let src_x = x.wrapping_sub(origin_x);
-                    if src_x >= drawn_w {
-                        return [LETTERBOX_PAD; 3];
-                    }
-                    let src = 3 * src_x;
-                    [
-                        f32::from(src_row[src + 2]),
-                        f32::from(src_row[src + 1]),
-                        f32::from(src_row[src]),
-                    ]
-                });
-            });
-    }
-    // SAFETY: as in `rgb_to_bgr_chw` -- the three planes partition all `total` elements,
-    // every row is covered once, and `write_planes` (verified by tools/verus) writes all
-    // `target_w` of every row on both branches.
-    unsafe { data.set_len(total) };
-    data
-}
-
-/// The value the letterbox bars are filled with, on every path.
-///
-/// Black. Experiment 96 measured black against YOLO's 114 at four faces in 1239, so this is
-/// a choice with no measured consequence rather than a tuned constant.
-pub const LETTERBOX_PAD: f32 = 0.0;
-
-/// Convert any dynamic image into a BGR CHW array by first converting to RGB.
-///
-/// # Arguments
-///
-/// * `image` - The dynamic image to convert.
-pub fn dynamic_to_bgr_chw(image: &DynamicImage) -> Vec<f32> {
-    match image.as_rgb8() {
-        Some(rgb) => rgb_to_bgr_chw(rgb),
-        None => rgb_to_bgr_chw(&image.to_rgb8()),
-    }
-}
-
-/// How a source image is laid onto the model's fixed input.
-///
-/// One scale for both axes, centred, with the remainder padded -- letterboxing. The
-/// preprocessor used to scale x and y independently, which showed the model a face squashed
-/// in proportion to how far the source was from square: over 1239 images that cost 77
-/// detections outright and moved every box on a non-square source (experiment 96).
-///
-/// `scale` is what maps a model coordinate back to a source pixel, and `origin` is what has
-/// to come off it first. Both axes share one scale, so a detection cannot be distorted by
-/// the mapping alone.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InputFit {
-    /// Source pixels per model pixel, the same on both axes.
-    pub scale: f32,
-    /// Size of the drawn region inside the model input, in model pixels.
-    pub drawn: (u32, u32),
-    /// Where the drawn region starts inside the model input, in model pixels.
-    pub origin: (u32, u32),
-}
-
-impl InputFit {
-    /// The padding offset expressed in source pixels.
-    ///
-    /// Postprocessing multiplies a model coordinate by `scale`; subtracting this from the
-    /// result is the same as subtracting `origin` before the multiply, and does not need the
-    /// decode to know about letterboxing at all.
-    pub fn source_offset(&self) -> (f32, f32) {
-        (
-            self.origin.0 as f32 * self.scale,
-            self.origin.1 as f32 * self.scale,
-        )
-    }
-}
-
-/// Fit a source image inside the model input without distorting it.
-///
-/// # Arguments
-///
-/// * `original` - A tuple of the original image's (width, height).
-/// * `target` - A tuple of the model input's (width, height).
-///
-/// # Example
-///
-/// ```
-/// use fcs_utils::fit_input;
-///
-/// # fn main() -> anyhow::Result<()> {
-/// let fit = fit_input((1000, 500), (640, 640))?;
-/// assert_eq!(fit.scale, 1.5625); // width is the tight axis
-/// assert_eq!(fit.drawn, (640, 320));
-/// assert_eq!(fit.origin, (0, 160)); // bars above and below
-/// assert_eq!(fit.source_offset(), (0.0, 250.0));
-///
-/// assert!(fit_input((0, 500), (640, 640)).is_err());
-/// # Ok(())
-/// # }
-/// ```
-pub fn fit_input(original: (u32, u32), target: (u32, u32)) -> Result<InputFit> {
-    let (orig_w, orig_h) = original;
-    let (target_w, target_h) = target;
-    anyhow::ensure!(
-        target_w > 0 && target_h > 0,
-        "target dimensions must be non-zero"
-    );
-    anyhow::ensure!(
-        orig_w > 0 && orig_h > 0,
-        "original dimensions must be non-zero"
-    );
-    // The larger of the two ratios: whichever axis is tightest decides, and the other one
-    // gets bars. `max` rather than `min` because this is source pixels per model pixel.
-    let scale = (orig_w as f32 / target_w as f32).max(orig_h as f32 / target_h as f32);
-    let drawn = (
-        ((orig_w as f32 / scale).round() as u32).clamp(1, target_w),
-        ((orig_h as f32 / scale).round() as u32).clamp(1, target_h),
-    );
-    Ok(InputFit {
-        scale,
-        drawn,
-        origin: ((target_w - drawn.0) / 2, (target_h - drawn.1) / 2),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgb;
     use rstest::rstest;
 
     /// A four-component JPEG must not take the process down.
@@ -586,95 +356,6 @@ mod tests {
         );
     }
 
-    /// Every element of the output must be written, on an awkward size.
-    ///
-    /// `rgb_to_bgr_chw` fills a `Vec` it allocated uninitialised and then claims the whole
-    /// length, so "the loop covers every index" is a safety requirement, not a nicety. A
-    /// spot check of three elements cannot see a gap; this compares all of them against an
-    /// independently computed reference, at a width and height that share no convenient
-    /// factor with any chunking the implementation might use.
-    #[test]
-    fn rgb_to_bgr_chw_writes_every_element() {
-        let (w, h) = (37u32, 23u32);
-        let image = RgbImage::from_fn(w, h, |x, y| {
-            image::Rgb([
-                ((x * 7 + y) % 256) as u8,
-                ((y * 13 + x * 3) % 256) as u8,
-                ((x * y + 11) % 256) as u8,
-            ])
-        });
-
-        let out = rgb_to_bgr_chw(&image);
-        assert_eq!(out.len() as u32, 3 * w * h);
-
-        let plane = (w * h) as usize;
-        for y in 0..h {
-            for x in 0..w {
-                let px = image.get_pixel(x, y).0;
-                let cell = (y * w + x) as usize;
-                // BGR channel order, one plane per channel.
-                for (channel, source) in [px[2], px[1], px[0]].into_iter().enumerate() {
-                    let got = out[channel * plane + cell];
-                    assert_eq!(
-                        got,
-                        f32::from(source),
-                        "channel {channel} at ({x}, {y}) was not written correctly"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rgb_to_bgr_chw_converts_correctly() {
-        let mut image = RgbImage::new(2, 2);
-        image.put_pixel(0, 0, image::Rgb([0, 128, 255]));
-        image.put_pixel(1, 0, image::Rgb([255, 128, 0]));
-        image.put_pixel(0, 1, image::Rgb([64, 64, 64]));
-        image.put_pixel(1, 1, image::Rgb([255, 255, 255]));
-
-        let array = rgb_to_bgr_chw(&image);
-        assert_eq!(array.len(), 3 * 2 * 2);
-
-        // Flat CHW layout: index = channel * h * w + y * w + x
-        assert_eq!(array[0], 255.0); // B at (0, 0)
-        assert_eq!(array[2 * 4], 0.0); // R at (0, 0)
-        assert_eq!(array[4 + 1], 128.0); // G at (1, 0)
-    }
-
-    /// Every pixel of a multi-row image, not just the first row.
-    ///
-    /// The row offset is `y * row_stride`, which is 0 for y = 0 whatever the
-    /// operator — so assertions confined to the top row cannot tell a multiply
-    /// from a divide, and a mutant that made every row read row 0 survived.
-    #[test]
-    fn rgb_to_bgr_chw_reads_each_row_from_its_own_offset() {
-        let (w, h) = (3u32, 4u32);
-        let mut image = RgbImage::new(w, h);
-        for y in 0..h {
-            for x in 0..w {
-                // Distinct per pixel and per channel, so a row mixup cannot
-                // coincidentally produce the expected value.
-                let base = (y * w + x) as u8;
-                image.put_pixel(x, y, image::Rgb([base, base + 50, base + 100]));
-            }
-        }
-
-        let array = rgb_to_bgr_chw(&image);
-        let channel_len = (w * h) as usize;
-        assert_eq!(array.len(), 3 * channel_len);
-
-        for y in 0..h {
-            for x in 0..w {
-                let base = (y * w + x) as f32;
-                let flat = (y * w + x) as usize;
-                assert_eq!(array[flat], base + 100.0, "B at ({x}, {y})");
-                assert_eq!(array[channel_len + flat], base + 50.0, "G at ({x}, {y})");
-                assert_eq!(array[2 * channel_len + flat], base, "R at ({x}, {y})");
-            }
-        }
-    }
-
     #[rstest]
     fn is_supported_image_path_rejects_other_extensions_and_bare_names(
         #[values(
@@ -699,57 +380,6 @@ mod tests {
         // A representative positive case, so the test fails if the list breaks
         // rather than passing because everything returns false.
         assert!(is_supported_image_path(Path::new("photo.png")));
-    }
-
-    #[test]
-    fn a_square_target_letterboxes_the_wider_axis() {
-        // 16:9 into a square: full width, bars top and bottom, one scale for both axes.
-        let fit = fit_input((1920, 1080), (640, 640)).unwrap();
-        assert_eq!(fit.drawn, (640, 360));
-        assert_eq!(fit.origin, (0, 140));
-        assert!((fit.scale - 3.0).abs() < 1e-6);
-        // 1080 / 3.0 = 360, and the bars are (640 - 360) / 2 either side.
-        assert_eq!(fit.origin.1 * 2 + fit.drawn.1, 640);
-
-        // Portrait into a landscape target: bars left and right, so origin.x is the computed one.
-        let fit = fit_input((1000, 2000), (640, 480)).unwrap();
-        assert_eq!(fit.drawn, (240, 480));
-        assert_eq!(fit.origin, (200, 0)); // `%` would give 0, and 640 / 240 / 2 would give 1
-    }
-
-    #[rstest]
-    fn a_source_matching_the_target_aspect_gets_no_bars(
-        #[values((640, 640), (1280, 1280), (320, 320))] source: (u32, u32),
-    ) {
-        let fit = fit_input(source, (640, 640)).unwrap();
-        assert_eq!(fit.drawn, (640, 640), "{source:?}");
-        assert_eq!(fit.origin, (0, 0), "{source:?}");
-    }
-
-    #[rstest]
-    fn the_fit_maps_a_model_coordinate_back_to_the_source(
-        #[values((1920, 1080), (1080, 1920), (4000, 3000), (640, 640))] source: (u32, u32),
-    ) {
-        let fit = fit_input(source, (640, 640)).unwrap();
-        let (ox, oy) = fit.source_offset();
-        for corner in [(0.0f32, 0.0f32), (source.0 as f32, source.1 as f32)] {
-            // Source -> model, the way every preprocessor lays the image down.
-            let model_x = corner.0 / fit.scale + fit.origin.0 as f32;
-            let model_y = corner.1 / fit.scale + fit.origin.1 as f32;
-            // Model -> source, the way postprocessing reads it back.
-            let back_x = model_x * fit.scale - ox;
-            let back_y = model_y * fit.scale - oy;
-            assert!(
-                (back_x - corner.0).abs() < 0.01 && (back_y - corner.1).abs() < 0.01,
-                "{source:?}: {corner:?} came back as ({back_x}, {back_y})"
-            );
-        }
-    }
-
-    #[test]
-    fn fit_input_rejects_zero() {
-        assert!(fit_input((0, 480), (320, 240)).is_err());
-        assert!(fit_input((640, 480), (0, 240)).is_err());
     }
 
     #[test]
@@ -801,45 +431,6 @@ mod tests {
             turbo, image_crate,
             "the fixture must separate the two decoders"
         );
-    }
-
-    #[test]
-    fn letterboxed_conversion_pads_the_bars_and_keeps_the_pixels() {
-        // A 16:9 source drawn into a square: rows outside the drawn band are pad, and rows
-        // inside carry the exact source bytes with the channels swapped.
-        let fit = fit_input((1920, 1080), (64, 64)).unwrap();
-        assert_eq!(fit.drawn, (64, 36));
-        let drawn = RgbImage::from_fn(fit.drawn.0, fit.drawn.1, |x, y| {
-            image::Rgb([x as u8, y as u8, 200])
-        });
-        let data = rgb_to_bgr_chw_letterboxed(&drawn, (64, 64), &fit);
-        assert_eq!(data.len(), 3 * 64 * 64);
-
-        let plane = 64 * 64;
-        let at = |x: usize, y: usize, c: usize| data[c * plane + y * 64 + x];
-        let (ox, oy) = (fit.origin.0 as usize, fit.origin.1 as usize);
-        // A row above the drawn band.
-        assert_eq!(at(10, oy - 1, 0), LETTERBOX_PAD);
-        assert_eq!(at(10, oy - 1, 2), LETTERBOX_PAD);
-        // A pixel inside it: BGR order, so plane 0 is blue.
-        assert_eq!(at(10 + ox, 5 + oy, 0), 200.0);
-        assert_eq!(at(10 + ox, 5 + oy, 1), 5.0);
-        assert_eq!(at(10 + ox, 5 + oy, 2), 10.0);
-        // And a row below.
-        assert_eq!(at(10, oy + fit.drawn.1 as usize, 1), LETTERBOX_PAD);
-    }
-
-    #[test]
-    fn dynamic_to_bgr_chw_matches_rgb_input() {
-        let mut image = RgbImage::new(2, 1);
-        image.put_pixel(0, 0, Rgb([10, 20, 30]));
-        image.put_pixel(1, 0, Rgb([100, 150, 200]));
-        let dynamic = DynamicImage::ImageRgb8(image.clone());
-
-        let from_dynamic = dynamic_to_bgr_chw(&dynamic);
-        let from_rgb = rgb_to_bgr_chw(&image);
-
-        assert_eq!(from_dynamic, from_rgb);
     }
 
     #[test]
@@ -952,72 +543,5 @@ mod tests {
         };
         let img = super::load_image(&sample).expect("real RAW sample should decode");
         assert!(img.width() > 0 && img.height() > 0);
-    }
-}
-
-#[cfg(test)]
-mod benchmarks {
-    use super::*;
-    use image::RgbImage;
-    use std::time::Instant;
-
-    fn rgb_to_bgr_chw_baseline(image: &RgbImage) -> Vec<f32> {
-        let (width, height) = image.dimensions();
-        let w = width as usize;
-        let h = height as usize;
-        let channel_len = w * h;
-        let row_stride = w * 3;
-        let pixels = image.as_raw();
-        let mut data = vec![0f32; 3 * channel_len];
-
-        data.par_chunks_mut(channel_len)
-            .enumerate()
-            .for_each(|(channel, channel_buf)| {
-                let rgb_index = match channel {
-                    0 => 2,
-                    1 => 1,
-                    2 => 0,
-                    _ => unreachable!(),
-                };
-
-                for (row_idx, dst_row) in channel_buf.chunks_mut(w).enumerate() {
-                    let src_row = &pixels[row_idx * row_stride..(row_idx + 1) * row_stride];
-                    for x in 0..w {
-                        dst_row[x] = src_row[x * 3 + rgb_index] as f32;
-                    }
-                }
-            });
-
-        data
-    }
-
-    #[test]
-    fn bench_rgb_to_bgr_chw() {
-        // 640x640 image (typical inference size)
-        let img = RgbImage::new(640, 640);
-
-        for _ in 0..5 {
-            let _ = rgb_to_bgr_chw_baseline(&img);
-            let _ = rgb_to_bgr_chw(&img);
-        }
-
-        let start = Instant::now();
-        let iterations = 100;
-        for _ in 0..iterations {
-            let _ = rgb_to_bgr_chw(&img);
-        }
-        let optimized = start.elapsed();
-
-        let start_baseline = Instant::now();
-        for _ in 0..iterations {
-            let _ = rgb_to_bgr_chw_baseline(&img);
-        }
-        let baseline = start_baseline.elapsed();
-
-        println!(
-            "rgb_to_bgr_chw optimized avg: {:?}, baseline avg: {:?}",
-            optimized / iterations,
-            baseline / iterations
-        );
     }
 }

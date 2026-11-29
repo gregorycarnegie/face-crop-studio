@@ -5,8 +5,6 @@
 //! fallback when no compatible adapter is present.
 
 /// Eye regions for red-eye correction.
-pub mod red_eye;
-pub use red_eye::RedEye;
 mod buffer_math;
 /// Reusable GPU buffer allocations and execution scopes.
 pub mod buffer_pool;
@@ -534,11 +532,11 @@ impl GpuContext {
         instance_desc.backend_options.dx12.shader_compiler = options.dx12_shader_compiler.clone();
 
         let instance = {
-            let _g = crate::telemetry::timing_guard("fcs_utils::gpu_instance", log::Level::Trace);
+            let _g = crate::telemetry::timing_guard("fcs_base::gpu_instance", log::Level::Trace);
             Instance::new(instance_desc)
         };
         let _adapter_guard =
-            crate::telemetry::timing_guard("fcs_utils::gpu_request_adapter", log::Level::Trace);
+            crate::telemetry::timing_guard("fcs_base::gpu_request_adapter", log::Level::Trace);
         // `WGPU_POWER_PREF=low` reaches the integrated adapter on a machine that has both,
         // which is how the hardware baselines (experiment 10) run the same probes there.
         let power_preference = options
@@ -597,7 +595,7 @@ impl GpuContext {
 
         let (device, queue) = {
             let _g =
-                crate::telemetry::timing_guard("fcs_utils::gpu_request_device", log::Level::Trace);
+                crate::telemetry::timing_guard("fcs_base::gpu_request_device", log::Level::Trace);
             block_on(adapter.request_device(&device_desc)).map_err(GpuInitError::from)?
         };
 
