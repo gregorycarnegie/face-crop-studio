@@ -96,8 +96,6 @@ struct Camera {
     /// A frame is on its way to the screen; the stream drops frames until it arrives, so a busy
     /// UI never builds a queue of them.
     busy: Arc<AtomicBool>,
-    /// The newest frame, kept for a snapshot; it goes with the stream.
-    frame: Option<Arc<DynamicImage>>,
 }
 
 /// What the camera is asked for; `WebcamCapture` picks the nearest format it offers.
@@ -238,6 +236,9 @@ pub struct Studio {
     /// `mapping`, as the sidebar shows it.
     mapping_json: Value,
     camera: Option<Camera>,
+    /// The frame on screen, kept for a snapshot. It outlives a stream that fails, as the
+    /// picture does, and goes when the camera is closed.
+    camera_frame: Option<Arc<DynamicImage>>,
     camera_frames: u64,
     snapshots: u32,
     pastes: u32,
@@ -328,6 +329,7 @@ impl Default for Studio {
             mapping: None,
             mapping_json: json!({ "loaded": false }),
             camera: None,
+            camera_frame: None,
             camera_frames: 0,
             snapshots: 0,
             pastes: 0,
@@ -1003,7 +1005,6 @@ impl Studio {
             stop: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
-            frame: None,
         };
         let (stop, live, busy) = (
             camera.stop.clone(),
@@ -1077,7 +1078,7 @@ impl Studio {
     /// Add the frame on screen to the photos, held in memory.
     #[qslot]
     fn snapshot(&mut self) {
-        let Some(frame) = self.camera.as_ref().and_then(|c| c.frame.clone()) else {
+        let Some(frame) = self.camera_frame.clone() else {
             return self.toast("No camera frame yet".into(), String::new());
         };
         self.snapshots += 1;
