@@ -1,26 +1,26 @@
 {
   "model_path": "models/scrfd80k_500m_640.onnx",
   "detection": {
-    "nms_threshold": 0.2,
-    "top_k": 5000,
-    "confidence": 0.5
+    "confidence": 0.5,
+    "nms_threshold": 0.3,
+    "top_k": 5000
   },
   "crop": {
-    "preset": "avatar",
-    "output_width": 512,
-    "output_height": 512,
-    "face_height_pct": 48.120564,
+    "preset": "linkedin",
+    "output_width": 400,
+    "output_height": 400,
+    "face_height_pct": 70.0,
     "positioning_mode": "center",
-    "vertical_offset": -0.08126362,
-    "horizontal_offset": 0.026062053,
+    "vertical_offset": 0.0,
+    "horizontal_offset": 0.0,
     "fill_color": {
       "red": 0,
       "green": 0,
       "blue": 0,
-      "alpha": 0
+      "alpha": 255
     },
     "output_format": "png",
-    "jpeg_quality": 81,
+    "jpeg_quality": 90,
     "png_compression": "default",
     "auto_detect_format": true,
     "metadata": {
@@ -30,10 +30,10 @@
       "custom_tags": {}
     },
     "quality_rules": {
-      "auto_select_best_face": true,
+      "auto_select_best_face": false,
       "min_quality": null,
       "auto_skip_no_high_quality": false,
-      "quality_suffix": true
+      "quality_suffix": false
     },
     "shape": {
       "kind": "rectangle"
@@ -45,7 +45,9 @@
       "green": 0,
       "blue": 0,
       "alpha": 255
-    }
+    },
+    "eye_line_align": false,
+    "auto_orient_exif": true
   },
   "enhance": {
     "auto_color": false,
@@ -59,9 +61,10 @@
     "background_blur": false
   },
   "telemetry": {
-    "enabled": true,
-    "level": "trace"
+    "enabled": false,
+    "level": "debug"
   },
+  "batch_parallelism": null,
   "gpu": {
     "experimental_cuda": false,
     "enabled": true,

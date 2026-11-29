@@ -25,9 +25,14 @@ fixtures/*
 !/fixtures/images/
 
 # IDEs / Editors
+.agents/
 .claude/
 .codex
 .idea/
+.opencode/
+opencode.json
+.rules
+.vscode/
 
 # Logs and Caches
 *.log
