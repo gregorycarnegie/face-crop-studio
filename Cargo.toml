@@ -171,7 +171,7 @@ walkdir = "2.5.1"
 assert_cmd = "2.2.2"
 criterion = "0.8.2"
 googletest = "0.14.4"
-insta = { version = "1.48.0", default-features = false, features = ["json"] }
+insta = { version = "1.49.0", default-features = false, features = ["json"] }
 proptest = "1.12.0"
 # Table-driven tests: one named test per `#[case]`, so a failing row is reported on its own and
 # the rows after it still run. Default features only add async timeouts, which no test uses.
