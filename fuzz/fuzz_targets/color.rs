@@ -1,6 +1,6 @@
 #![no_main]
 
-extern crate self as fcs_utils;
+extern crate self as fcs_base;
 
 use libfuzzer_sys::fuzz_target;
 
