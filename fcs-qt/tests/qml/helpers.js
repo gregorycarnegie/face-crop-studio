@@ -1,5 +1,3 @@
-.pragma library
-
 // The first item under `item` (itself included) that passes `test`, searching children and
 // a Flickable's content.
 function descendant(item, test) {

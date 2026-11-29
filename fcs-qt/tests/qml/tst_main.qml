@@ -1,6 +1,5 @@
 import QtQuick
 import QtTest
-import fcs_qt
 
 // The whole window, built against the mock: every screen must load without a QML error.
 TestCase {

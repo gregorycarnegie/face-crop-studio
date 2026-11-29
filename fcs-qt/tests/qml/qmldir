@@ -1,0 +1,6 @@
+# Resolve the test fixtures and screens from a source checkout.
+singleton Studio Studio.qml
+ChoiceDialog ../../src/fcs_qt/ChoiceDialog.qml
+Inspector ../../src/fcs_qt/Inspector.qml
+Main ../../src/fcs_qt/Main.qml
+Sidebar ../../src/fcs_qt/Sidebar.qml

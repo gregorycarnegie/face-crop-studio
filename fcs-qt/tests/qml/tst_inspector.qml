@@ -1,6 +1,5 @@
 import QtQuick
 import QtTest
-import fcs_qt
 import "helpers.js" as H
 
 Item {
