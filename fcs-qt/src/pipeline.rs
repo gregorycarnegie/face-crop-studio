@@ -412,6 +412,8 @@ fn save_face(
 /// A `file:` URL from QML (FileDialog, drag and drop) as a local path.
 pub fn url_to_path(url: &str) -> PathBuf {
     let rest = url.strip_prefix("file://").unwrap_or(url);
+    // `file://server/share/x` (a network share) puts the server where `/` would be.
+    let unc = rest.len() < url.len() && !rest.starts_with('/');
     // `file:///C:/x` leaves `/C:/x` on Windows.
     let rest = match rest.as_bytes() {
         [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &rest[1..],
@@ -437,7 +439,12 @@ pub fn url_to_path(url: &str) -> PathBuf {
             }
         }
     }
-    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    let path = String::from_utf8_lossy(&out).into_owned();
+    if unc {
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        return PathBuf::from(format!("{sep}{sep}{}", path.replace('/', sep)));
+    }
+    PathBuf::from(path)
 }
 
 #[cfg(test)]
@@ -460,6 +467,12 @@ mod tests {
         );
         // A stray `%` is kept rather than dropped.
         assert_eq!(url_to_path("file:///tmp/50%"), Path::new("/tmp/50%"));
+        // A network share: QML gives `\\server\share\x` as `file://server/share/x`.
+        let unc = url_to_path("file://wdmycloudex4/Downloads/O%20IP.jpg");
+        #[cfg(windows)]
+        assert_eq!(unc, Path::new(r"\\wdmycloudex4\Downloads\O IP.jpg"));
+        #[cfg(not(windows))]
+        assert_eq!(unc, Path::new("//wdmycloudex4/Downloads/O IP.jpg"));
     }
 
     /// The real models end to end: detect a sample and export it twice into one folder (the
