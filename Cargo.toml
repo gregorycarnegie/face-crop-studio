@@ -30,7 +30,7 @@ edition = "2024"
 # in a version that needs a newer rustc than the workflows install.
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
-version = "3.0.0"
+version = "3.1.0"
 
 # Lint policy lives here rather than only in `clippy -- -D warnings` in CI, so a
 # local `cargo clippy` sees exactly what the pipeline sees. Members opt in with
