@@ -55,7 +55,7 @@ next to decoding and encoding, on a backend that is opt-in.
   or registers. Both compilers have to accept the same `tools/cuda/kernels.rs` -- Rust's NVPTX
   target on Windows and cuda-oxide on Linux -- so check how each declares shared memory and
   block barriers before designing around them.
-- [ ] Re-measure against WESL with `cargo run --release -p fcs-core --example cuda_comparison`
+- [ ] Re-measure against WESL with `cargo run --release -p fcs-utils --example cuda_comparison`
   (it uses mimalloc, like the application; the system allocator adds ~0.6 ms of page faults).
 
 ## Code signing (deferred)

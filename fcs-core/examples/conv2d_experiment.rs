@@ -5,11 +5,10 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use fcs_core::gpu::{
-    GpuInferenceOps, GpuTensor,
-    conv2d::{Conv2dChannels, Conv2dConfig, Conv2dOptions, SpatialDims},
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
+use fcs_core::wgsl::{
+    Conv2dChannels, Conv2dConfig, Conv2dOptions, GpuInferenceOps, GpuTensor, SpatialDims,
 };
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use wgpu::util::DeviceExt;
 
 #[global_allocator]

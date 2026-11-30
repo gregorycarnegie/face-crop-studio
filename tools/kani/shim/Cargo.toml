@@ -4,6 +4,6 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
-# Stands in for fcs-utils so the production detection types resolve `fcs_utils::point`.
+# Stands in for fcs-base so the production detection types resolve `fcs_base::point`.
 [lib]
 path = "lib.rs"

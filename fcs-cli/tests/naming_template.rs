@@ -1,4 +1,4 @@
-use fcs_core::cropper::CropSettings;
+use fcs_core::framing::CropFraming;
 use tempfile::tempdir;
 
 #[test]
@@ -7,7 +7,7 @@ fn naming_template_with_and_without_ext() {
     let idx = 2usize;
     let ext = "png";
 
-    let settings = CropSettings {
+    let settings = CropFraming {
         output_width: 200,
         output_height: 300,
         ..Default::default()

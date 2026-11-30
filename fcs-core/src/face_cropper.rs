@@ -1,10 +1,10 @@
 //! Face extraction and resizing utilities.
 //!
 //! Provides a simple `crop_face_from_image` helper that ties a `Detection` to
-//! a `CropSettings` and returns an owned `DynamicImage` sized to the requested output.
+//! a `CropFraming` and returns an owned `DynamicImage` sized to the requested output.
 
 use crate::{
-    cropper::{CropRegion, CropSettings, calculate_crop_region},
+    framing::{CropFraming, CropRegion, calculate_crop_region},
     postprocess::Detection,
 };
 
@@ -132,7 +132,7 @@ fn blit_region(
 /// Both eyes or nothing. Aligning from one point is not possible, and the sentinel this
 /// replaced made a missing eye look like a real one at the origin -- which rotated the
 /// crop 45 degrees when the other eye happened to sit diagonally from it.
-fn eye_line_angle(detection: &Detection, settings: &CropSettings) -> Option<f32> {
+fn eye_line_angle(detection: &Detection, settings: &CropFraming) -> Option<f32> {
     if !settings.eye_line_align {
         return None;
     }
@@ -143,6 +143,17 @@ fn eye_line_angle(detection: &Detection, settings: &CropSettings) -> Option<f32>
     // viewer's left eye towards the viewer's right. Positive angle = the eye on the right
     // sits lower on screen; rotate by -angle to level them.
     Some((right_eye.y - left_eye.y).atan2(right_eye.x - left_eye.x))
+}
+
+/// A circle around one eye, in crop pixels, where red-eye removal looks.
+#[derive(Clone, Copy, Debug)]
+pub struct RedEye {
+    /// Horizontal eye-center coordinate in pixels from the crop's left edge.
+    pub x: f32,
+    /// Vertical eye-center coordinate in pixels from the crop's top edge.
+    pub y: f32,
+    /// Radius of the correction region in pixels.
+    pub radius: f32,
 }
 
 /// Map the two eye landmarks into output-crop coordinates, for targeted red-eye removal.
@@ -156,8 +167,8 @@ pub fn eye_positions(
     detection: &Detection,
     img_w: u32,
     img_h: u32,
-    settings: &CropSettings,
-) -> Vec<fcs_utils::RedEye> {
+    settings: &CropFraming,
+) -> Vec<RedEye> {
     let (Some(right), Some(left)) = (detection.landmarks[0], detection.landmarks[1]) else {
         return Vec::new();
     };
@@ -177,11 +188,10 @@ pub fn eye_positions(
         .map(|lm| {
             let px = lm.x - region.x as f32 - half_w;
             let py = lm.y - region.y as f32 - half_h;
-            fcs_utils::RedEye {
+            RedEye {
                 x: (cos * px + sin * py + half_w) * sx,
                 y: (cos * py - sin * px + half_h) * sy,
                 radius,
-                _pad: 0.0,
             }
         })
         .collect()
@@ -240,7 +250,7 @@ fn grown_for_rotation(
 pub fn crop_face_from_image(
     img: &DynamicImage,
     detection: &Detection,
-    settings: &CropSettings,
+    settings: &CropFraming,
 ) -> DynamicImage {
     let (img_w, img_h) = img.dimensions();
 
@@ -293,7 +303,7 @@ pub fn crop_face_from_image(
     // 10.9% of all CPU over a 1239-image folder. Same Lanczos3 kernel either side, so output
     // is equivalent up to rounding (experiment 88). `None` means fir declined the request --
     // a zero dimension, say -- and the original path still has to answer for it.
-    let resized = fcs_utils::resize_rgba_fast(
+    let resized = fcs_base::resize_rgba_fast(
         &canvas,
         settings.output_width,
         settings.output_height,
@@ -424,10 +434,8 @@ mod tests {
             "blit disagreed for {format:?} rect {rect:?} canvas {cw}x{ch} offset {offset:?}"
         );
     }
-    use crate::{
-        cropper::{CropSettings, FillColor},
-        postprocess::BoundingBox,
-    };
+    use crate::{framing::CropFraming, postprocess::BoundingBox};
+    use fcs_base::RgbaColor;
     use image::{DynamicImage, Rgba, RgbaImage};
 
     #[test]
@@ -460,14 +468,14 @@ mod tests {
             score: 0.95,
         };
 
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 200,
             output_height: 300,
             face_height_pct: 60.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: crate::cropper::FillColor::default(),
+            fill_color: RgbaColor::default(),
             eye_line_align: false,
         };
 
@@ -508,14 +516,14 @@ mod tests {
             width: 4.0,
             height: 4.0,
         });
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 0,
             output_height: 0,
             face_height_pct: 100.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(1, 2, 3),
+            fill_color: RgbaColor::opaque(1, 2, 3),
             eye_line_align: false,
         };
 
@@ -525,7 +533,7 @@ mod tests {
         assert_eq!(out.height(), region.height.max(1));
 
         // A single zero dimension is enough to take the same path.
-        let half = CropSettings {
+        let half = CropFraming {
             output_width: 16,
             output_height: 0,
             ..settings.clone()
@@ -547,14 +555,14 @@ mod tests {
             width: 6.0,
             height: 6.0,
         });
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 0,
             output_height: 0,
             face_height_pct: 100.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(9, 9, 9),
+            fill_color: RgbaColor::opaque(9, 9, 9),
             eye_line_align: false,
         };
 
@@ -602,14 +610,14 @@ mod tests {
             width: 10.0,
             height: 10.0,
         });
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 0,
             output_height: 0,
             face_height_pct: 100.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(70, 80, 90),
+            fill_color: RgbaColor::opaque(70, 80, 90),
             eye_line_align: false,
         };
 
@@ -631,21 +639,21 @@ mod tests {
             width: 16.0,
             height: 16.0,
         };
-        let base = CropSettings {
+        let base = CropFraming {
             output_width: 24,
             output_height: 24,
             face_height_pct: 80.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: true,
         };
 
         // All-zero landmarks mean "no landmarks", so no rotation happens and
         // the result matches the unaligned path exactly.
         let zeroed = detection_at(bbox);
-        let unaligned = CropSettings {
+        let unaligned = CropFraming {
             eye_line_align: false,
             ..base.clone()
         };
@@ -702,12 +710,12 @@ mod tests {
             y: left_eye.1,
         });
 
-        let fill = FillColor::opaque(3, 5, 7);
-        let aligned = CropSettings {
+        let fill = RgbaColor::opaque(3, 5, 7);
+        let aligned = CropFraming {
             output_width: 24,
             output_height: 24,
             face_height_pct: 80.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
             fill_color: fill,
@@ -784,14 +792,14 @@ mod tests {
         });
         detection.landmarks[0] = Some(crate::postprocess::Landmark { x: 42.0, y: 44.0 });
         detection.landmarks[1] = Some(crate::postprocess::Landmark { x: 54.0, y: 50.0 });
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 32,
             output_height: 40,
             face_height_pct: 50.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: true,
         };
 
@@ -814,17 +822,17 @@ mod tests {
             width: 16.0,
             height: 16.0,
         };
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 24,
             output_height: 24,
             face_height_pct: 80.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: true,
         };
-        let unaligned = CropSettings {
+        let unaligned = CropFraming {
             eye_line_align: false,
             ..settings.clone()
         };
@@ -882,14 +890,14 @@ mod tests {
             width: 16.0,
             height: 16.0,
         };
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 24,
             output_height: 24,
             face_height_pct: 80.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: true,
         };
 
@@ -922,14 +930,14 @@ mod tests {
             landmarks: [None; 5],
             score: 0.8,
         };
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 16,
             output_height: 16,
             face_height_pct: 80.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(200, 10, 50),
+            fill_color: RgbaColor::opaque(200, 10, 50),
             eye_line_align: false,
         };
 
@@ -965,17 +973,17 @@ mod tests {
             width: 16.0,
             height: 16.0,
         };
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 24,
             output_height: 24,
             face_height_pct: 80.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: true,
         };
-        let unaligned = CropSettings {
+        let unaligned = CropFraming {
             eye_line_align: false,
             ..settings.clone()
         };
@@ -1013,14 +1021,14 @@ mod tests {
             width: 200.0,
             height: 160.0,
         };
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 320,
             output_height: 240,
             face_height_pct: 50.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: false,
         };
         let mut detection = detection_at(bbox);
@@ -1097,14 +1105,14 @@ mod tests {
                 y: y + 0.5,
             });
         }
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 120,
             output_height: 120,
             face_height_pct: 50.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: true,
         };
 
@@ -1153,14 +1161,14 @@ mod tests {
             width: 60.0,
             height: 80.0,
         };
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 128,
             output_height: 96,
             face_height_pct: 60.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: false,
         };
         let eye = Some(crate::postprocess::Landmark { x: 30.0, y: 45.0 });
@@ -1190,14 +1198,14 @@ mod tests {
             width: 9.0,
             height: 7.0,
         };
-        let settings = CropSettings {
+        let settings = CropFraming {
             output_width: 64,
             output_height: 48,
             face_height_pct: 3.0,
-            positioning_mode: crate::cropper::PositioningMode::Center,
+            positioning_mode: fcs_base::PositioningMode::Center,
             horizontal_offset: 0.0,
             vertical_offset: 0.0,
-            fill_color: FillColor::opaque(0, 0, 0),
+            fill_color: RgbaColor::opaque(0, 0, 0),
             eye_line_align: false,
         };
         let mut detection = detection_at(bbox);

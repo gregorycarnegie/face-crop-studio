@@ -3,11 +3,12 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result};
-use fcs_core::{PositioningMode, preset_by_name};
+use fcs_base::PositioningMode;
+use fcs_base::normalize_path;
+use fcs_core::preset_by_name;
 use fcs_utils::{
     ImageFormatHint, PngCompression, Quality,
     config::{AppSettings, MetadataMode, default_settings_path},
-    normalize_path,
 };
 use log::{info, warn};
 
@@ -113,7 +114,13 @@ pub fn apply_cli_overrides(settings: &mut AppSettings, args: &DetectArgs) {
         settings.crop.vertical_offset = offset;
     }
     if let Some(ref mode) = args.positioning_mode {
-        settings.crop.positioning_mode = parse_positioning_mode(mode);
+        match parse_positioning_mode(mode) {
+            Some(mode) => settings.crop.positioning_mode = mode,
+            None => warn!(
+                "unknown --positioning-mode '{}', keeping {:?}",
+                mode, settings.crop.positioning_mode
+            ),
+        }
     }
     if let Some(ref fill) = args.crop_fill_color {
         match parse_fill_color_spec(fill) {
@@ -183,14 +190,14 @@ pub fn apply_cli_overrides(settings: &mut AppSettings, args: &DetectArgs) {
     settings.crop.sanitize();
 }
 
-/// Parse the `--positioning-mode` CLI argument value. Reuses the serde aliases
-/// configured on [`PositioningMode`] so the CLI accepts the same spellings the
+/// Parse the `--positioning-mode` CLI argument value, or `None` for an unknown one. Reuses the
+/// serde aliases configured on [`PositioningMode`] so the CLI accepts the same spellings the
 /// config file does.
-fn parse_positioning_mode(value: &str) -> PositioningMode {
+fn parse_positioning_mode(value: &str) -> Option<PositioningMode> {
     let token = value.to_ascii_lowercase();
     // serde_json's enum string deserializer honors the `#[serde(alias = …)]` attrs,
     // so we can route every accepted spelling through one canonical path.
-    serde_json::from_value(serde_json::Value::String(token)).unwrap_or(PositioningMode::Center)
+    serde_json::from_value(serde_json::Value::String(token)).ok()
 }
 
 fn parse_metadata_tags_args(entries: &[String]) -> BTreeMap<String, String> {
@@ -302,48 +309,41 @@ mod tests {
     // --- parse_positioning_mode ---
 
     #[test]
-    fn positioning_mode_center_variants() {
-        assert!(matches!(
-            parse_positioning_mode("center"),
-            PositioningMode::Center
-        ));
-        assert!(matches!(
-            parse_positioning_mode("unknown"),
-            PositioningMode::Center
-        ));
-        assert!(matches!(
-            parse_positioning_mode(""),
-            PositioningMode::Center
-        ));
+    fn positioning_mode_spellings() {
+        for (spelling, mode) in [
+            ("center", PositioningMode::Center),
+            ("rule_of_thirds", PositioningMode::RuleOfThirds),
+            ("rule-of-thirds", PositioningMode::RuleOfThirds),
+            ("ruleofthirds", PositioningMode::RuleOfThirds),
+            // GUI inspector writes "thirds"; CLI must round-trip GUI configs.
+            ("thirds", PositioningMode::RuleOfThirds),
+            ("custom", PositioningMode::Custom),
+        ] {
+            assert_eq!(parse_positioning_mode(spelling), Some(mode), "{spelling}");
+        }
+        assert_eq!(parse_positioning_mode("unknown"), None);
+        assert_eq!(parse_positioning_mode(""), None);
     }
 
+    /// An unknown mode keeps the config's, like every other parsed flag, instead of
+    /// replacing it with `Center`.
     #[test]
-    fn positioning_mode_rule_of_thirds_variants() {
-        assert!(matches!(
-            parse_positioning_mode("rule_of_thirds"),
+    fn an_unknown_positioning_mode_keeps_the_configs() {
+        let mut settings = AppSettings::default();
+        settings.crop.positioning_mode = PositioningMode::RuleOfThirds;
+        let args = DetectArgs::try_parse_from([
+            "fcs-cli",
+            "--input",
+            "in.jpg",
+            "--positioning-mode",
+            "eyeline",
+        ])
+        .expect("parse");
+        apply_cli_overrides(&mut settings, &args);
+        assert_eq!(
+            settings.crop.positioning_mode,
             PositioningMode::RuleOfThirds
-        ));
-        assert!(matches!(
-            parse_positioning_mode("rule-of-thirds"),
-            PositioningMode::RuleOfThirds
-        ));
-        assert!(matches!(
-            parse_positioning_mode("ruleofthirds"),
-            PositioningMode::RuleOfThirds
-        ));
-        // GUI inspector writes "thirds"; CLI must round-trip GUI configs.
-        assert!(matches!(
-            parse_positioning_mode("thirds"),
-            PositioningMode::RuleOfThirds
-        ));
-    }
-
-    #[test]
-    fn positioning_mode_custom() {
-        assert!(matches!(
-            parse_positioning_mode("custom"),
-            PositioningMode::Custom
-        ));
+        );
     }
 
     // --- parse_metadata_tags_args ---
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(settings.crop.output_height, 654);
     }
 
-    // --- From<&fcs_utils::config::CropSettings> for fcs_core::CropSettings ---
+    // --- From<&fcs_utils::config::CropSettings> for fcs_core::CropFraming ---
 
     #[test]
     fn core_crop_settings_from_config_center() {
@@ -683,7 +683,7 @@ mod tests {
             positioning_mode: PositioningMode::Center,
             ..Default::default()
         };
-        let core: fcs_core::CropSettings = (&cfg).into();
+        let core: fcs_core::CropFraming = (&cfg).into();
         assert_eq!(core.output_width, 200);
         assert_eq!(core.output_height, 300);
         assert!(matches!(core.positioning_mode, PositioningMode::Center));
@@ -695,7 +695,7 @@ mod tests {
             positioning_mode: PositioningMode::RuleOfThirds,
             ..Default::default()
         };
-        let core: fcs_core::CropSettings = (&cfg).into();
+        let core: fcs_core::CropFraming = (&cfg).into();
         assert!(matches!(
             core.positioning_mode,
             PositioningMode::RuleOfThirds
@@ -712,7 +712,7 @@ mod tests {
             output_height: 888,
             ..Default::default()
         };
-        let core: fcs_core::CropSettings = (&cfg).into();
+        let core: fcs_core::CropFraming = (&cfg).into();
         assert_eq!(core.output_width, 999);
         assert_eq!(core.output_height, 888);
     }

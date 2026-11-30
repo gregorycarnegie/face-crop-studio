@@ -1,7 +1,7 @@
 //! Explicit NVIDIA hardware check against the CPU detector on the licensed image fixtures.
 use anyhow::{Context, Result, ensure};
+use fcs_base::settings::GpuSettings;
 use fcs_core::ScrfdDetector;
-use fcs_utils::config::GpuSettings;
 
 #[test]
 #[ignore = "requires a compatible NVIDIA GPU and the detector model"]
@@ -16,11 +16,11 @@ fn cuda_detection_matches_cpu_on_the_image_fixtures() -> Result<()> {
     let mut images = std::fs::read_dir(root.join("fixtures/images"))?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    images.retain(|path| fcs_utils::is_supported_image_path(path));
+    images.retain(|path| image::ImageFormat::from_path(path).is_ok());
     images.sort();
     ensure!(!images.is_empty(), "image fixtures required");
     for path in images {
-        let image = fcs_utils::load_image(&path)?;
+        let image = image::open(&path)?;
         let expected = cpu.detect(&image, 0.5, 0.4)?;
         let actual = cuda.detect(&image, 0.5, 0.4)?;
         assert_eq!(actual.len(), expected.len(), "{}", path.display());

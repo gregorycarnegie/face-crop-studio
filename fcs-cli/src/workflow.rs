@@ -134,7 +134,7 @@ fn process_crops(
         eye_refiner: _,
     } = ctx;
     let output_options = OutputOptions::from_crop_settings(&settings.crop);
-    let core_settings: fcs_core::CropSettings = (&settings.crop).into();
+    let core_settings: fcs_core::CropFraming = (&settings.crop).into();
     let Some(faces) = faces_to_crop(args, detections.len(), image_path) else {
         return;
     };
@@ -346,7 +346,7 @@ fn build_processed_crop(
     settings: &AppSettings,
     enhancement_settings: Option<&Arc<fcs_utils::EnhancementSettings>>,
     runtime: &gpu::CliGpuRuntime,
-    eyes: &[fcs_utils::RedEye],
+    eyes: &[fcs_core::RedEye],
 ) -> ProcessedCrop {
     // Red-eye removal needs to know where the eyes are. This used to pass `None`, so in
     // the CLI it had nothing to aim at while the GUI aimed properly.
@@ -398,7 +398,7 @@ fn generate_processed_crops(
     detections: &[Detection],
     faces: Range<usize>,
     settings: &AppSettings,
-    core_settings: &fcs_core::CropSettings,
+    core_settings: &fcs_core::CropFraming,
     enhancement_settings: Option<&Arc<fcs_utils::EnhancementSettings>>,
     runtime: &gpu::CliGpuRuntime,
 ) -> Vec<ProcessedCrop> {
@@ -469,7 +469,8 @@ fn select_best_quality_index(
 pub(crate) mod tests {
     use super::*;
     use clap::Parser;
-    use fcs_core::{FillColor, Landmark};
+    use fcs_base::RgbaColor;
+    use fcs_core::Landmark;
     use fcs_utils::QualityFilter;
     use googletest::{
         assert_that,
@@ -536,7 +537,8 @@ pub(crate) mod tests {
         let mut settings = AppSettings::default();
         settings.gpu.enabled = false;
         Arc::new(
-            init_cli_gpu_runtime(&settings, None).expect("disabled GPU runtime should initialize"),
+            init_cli_gpu_runtime(&settings, None, None)
+                .expect("disabled GPU runtime should initialize"),
         )
     }
 
@@ -546,7 +548,7 @@ pub(crate) mod tests {
         settings.crop.output_width = 16;
         settings.crop.output_height = 16;
         settings.crop.output_format = fcs_utils::ImageFormatHint::Png;
-        settings.crop.fill_color = FillColor::default();
+        settings.crop.fill_color = RgbaColor::default();
         Arc::new(settings)
     }
 
@@ -556,13 +558,13 @@ pub(crate) mod tests {
     /// return early having tested nothing.
     pub(crate) fn build_test_detector() -> Option<Arc<fcs_core::FaceDetector>> {
         let model_path =
-            fcs_utils::model_path("models/scrfd80k_500m_640.onnx").expect("resolve model")?;
+            fcs_base::model_path("models/scrfd80k_500m_640.onnx").expect("resolve model")?;
         // No GPU context: the CPU graph, and no device per test (experiment 94).
         let detector = build_cli_detector(
             &model_path,
-            &fcs_utils::config::DetectionSettings::default(),
+            &fcs_base::settings::DetectionSettings::default(),
             None,
-            &fcs_utils::config::GpuSettings::default(),
+            &fcs_base::settings::GpuSettings::default(),
             None,
         )
         .expect("the bundled model builds a detector");
@@ -940,7 +942,7 @@ pub(crate) mod tests {
     fn generate_processed_crops_produces_one_crop_per_detection() {
         let settings = crop_settings_app();
         let runtime = no_gpu_runtime();
-        let core_settings: fcs_core::CropSettings = (&settings.crop).into();
+        let core_settings: fcs_core::CropFraming = (&settings.crop).into();
         let detections = vec![sample_detection(2.0, 2.0, 10.0, 10.0, 0.95)];
 
         let crops = generate_processed_crops(
@@ -1295,13 +1297,12 @@ pub(crate) mod tests {
             ..fcs_utils::EnhancementSettings::default()
         });
         let det = sample_detection(0.0, 0.0, 16.0, 16.0, 0.9);
-        let eyes = [fcs_utils::RedEye {
+        let eyes = [fcs_core::RedEye {
             x: 8.0,
             y: 8.0,
             radius: 6.0,
-            _pad: 0.0,
         }];
-        let crop = |eyes: &[fcs_utils::RedEye]| {
+        let crop = |eyes: &[fcs_core::RedEye]| {
             build_processed_crop(
                 0,
                 &det,

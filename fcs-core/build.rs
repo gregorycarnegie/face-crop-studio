@@ -2,7 +2,7 @@ fn main() {
     let compiler = wesl::Compiler::default();
     for (directory, shaders) in [
         (
-            "src/gpu",
+            "src/wgsl",
             &["activation", "add", "conv2d", "pool", "resize2x"][..],
         ),
         ("examples/shaders", &["encode_noop", "pack_half"][..]),

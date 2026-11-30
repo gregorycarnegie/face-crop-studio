@@ -184,7 +184,7 @@ pub struct SessionOptions {
     /// rayon has already filled the cores there, so the extra threads have nothing to add.
     ///
     /// So this buys preview latency on a machine with no GPU and costs nothing in batch, which
-    /// is why [`default_intra_threads`] raises it only where there are spare cores.
+    /// is why `default_intra_threads` raises it only where there are spare cores.
     ///
     /// An earlier note here recorded 8.69/1.94/3.74 ms for 1/4/16 threads and concluded that
     /// the runtime "oversubscribes itself past about 4". The 16-thread regression did not

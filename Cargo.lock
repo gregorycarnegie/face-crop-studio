@@ -1334,12 +1334,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
+name = "fcs-base"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cudarc",
+ "fast_image_resize",
+ "googletest",
+ "image",
+ "log",
+ "metal 0.33.0",
+ "pollster",
+ "proptest",
+ "rayon",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "wgpu",
+ "windows",
+]
+
+[[package]]
 name = "fcs-cli"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
  "clap",
+ "fcs-base",
  "fcs-core",
  "fcs-mapping",
  "fcs-utils",
@@ -1362,15 +1387,14 @@ dependencies = [
 
 [[package]]
 name = "fcs-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
  "criterion",
  "cudarc",
- "env_logger",
+ "fcs-base",
  "fcs-ort",
- "fcs-utils",
  "googletest",
  "image",
  "imageproc",
@@ -1392,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "fcs-mapping"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1408,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "fcs-ort"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "libloading 0.9.1",
  "log",
@@ -1416,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "fcs-utils"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1425,7 +1449,8 @@ dependencies = [
  "criterion",
  "cudarc",
  "env_logger",
- "fast_image_resize",
+ "fcs-base",
+ "fcs-core",
  "googletest",
  "image",
  "imagepipe",
@@ -1433,11 +1458,10 @@ dependencies = [
  "insta",
  "libheif-rs",
  "log",
- "metal 0.33.0",
+ "mimalloc",
  "mozjpeg",
  "naga",
  "nokhwa",
- "pollster",
  "proptest",
  "ravif",
  "rayon",
@@ -1446,12 +1470,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tiny-skia",
  "vstd",
  "wesl",
  "wgpu",
- "windows",
 ]
 
 [[package]]

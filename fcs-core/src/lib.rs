@@ -11,15 +11,16 @@
 //! pixel space. Pass them directly to [`crop_face_from_image`] without rescaling.
 //!
 //! ```no_run
-//! use fcs_core::{CropSettings, FaceDetector, crop_face_from_image};
+//! use fcs_core::{CropFraming, FaceDetector, crop_face_from_image};
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! // `None` when the model file is missing: there is no second detector to fall back to.
 //! let detector = FaceDetector::load_from("models/scrfd80k_500m_640.onnx")
 //!     .ok_or_else(|| anyhow::anyhow!("no detector model"))?;
-//! let image = fcs_utils::load_image("portrait.jpg")?;
+//! // The app decodes with `fcs_utils::load_image`, which also applies EXIF orientation.
+//! let image = image::open("portrait.jpg")?;
 //! for (index, face) in detector.detect_image(&image)?.detections.iter().enumerate() {
-//!     let crop = crop_face_from_image(&image, face, &CropSettings::default());
+//!     let crop = crop_face_from_image(&image, face, &CropFraming::default());
 //!     crop.save(format!("face-{index}.png"))?;
 //! }
 //! # Ok(())
@@ -30,29 +31,27 @@
 //!
 //! [`ScrfdDetector`] is the detector itself, without the settings plumbing; it letterboxes,
 //! runs, and decodes in one call. [`scrfd::preprocess`] is that letterbox on its own, and
-//! [`scrfd::plan`] and [`scrfd::gpu`] run the network on the built-in CPU graph and the WGSL
+//! [`scrfd::plan`] and [`scrfd::gpu_plan`] run the network on the built-in CPU graph and the WGSL
 //! kernels respectively, given weights read by name from the export.
 //!
-//! [`CropSettings`] controls crop geometry. The serializable
-//! [`fcs_utils::config::CropSettings`] additionally includes export and UI options;
-//! convert it with `CropSettings::from(&settings)` when sharing configuration.
+//! [`CropFraming`] controls crop geometry. The serializable `fcs_utils::config::CropSettings`
+//! additionally includes export and UI options; `fcs-utils` converts it with
+//! `CropFraming::from(&settings)` when sharing configuration.
 
 #![warn(missing_docs)]
 
 /// Pure-Rust CPU inference building blocks.
 pub mod cpu;
-/// Face cropping geometry and padding.
-pub mod cropper;
-/// Experimental CUDA Rust inference and runtime availability.
-pub mod cuda;
+/// Experimental CUDA Rust inference.
+mod cuda;
 /// Optional refinement of a detector's two eye points, for eye-line alignment.
 pub mod eye_refiner;
 /// Utilities to extract and resize face crops from images.
 pub mod face_cropper;
 /// The detector the application uses, with its settings.
 pub mod face_detector;
-/// GPU inference building blocks, in WGSL compute shaders.
-pub mod gpu;
+/// Face cropping geometry and padding.
+pub mod framing;
 /// Non-maximum suppression implementation (spatial grid + naive fallback).
 mod nms;
 /// Reading named float initializers out of an ONNX file.
@@ -63,13 +62,15 @@ pub mod postprocess;
 pub mod presets;
 /// SCRFD, the detector trained on this project's own data.
 pub mod scrfd;
-/// The f32 tensor shared by every stage.
-pub mod tensor;
+/// Shape and size arithmetic shared by the CPU and GPU tensors.
+mod tensor;
+/// GPU inference building blocks, in WGSL compute shaders.
+pub mod wgsl;
 
 pub use crate::{
-    cropper::{CropRegion, CropSettings, FillColor, PositioningMode, calculate_crop_region},
-    face_cropper::{crop_face_from_image, eye_positions, rotate_photo},
-    presets::{CropPreset, apply_preset, preset_by_name, standard_presets},
+    face_cropper::{RedEye, crop_face_from_image, eye_positions, rotate_photo},
+    framing::{CropFraming, CropRegion, calculate_crop_region},
+    presets::{CropPreset, preset_by_name, standard_presets},
 };
 
 pub use eye_refiner::EyeRefiner;

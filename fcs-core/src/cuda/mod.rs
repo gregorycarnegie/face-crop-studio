@@ -1,5 +1,4 @@
-//! Experimental CUDA Rust detection and availability.
-pub use fcs_utils::cuda::{WARNING, availability};
+//! Experimental CUDA Rust detection.
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod backend;

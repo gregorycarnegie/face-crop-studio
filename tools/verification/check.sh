@@ -32,8 +32,8 @@ mkdir -p "$mutant"
 cp Cargo.toml Cargo.lock "$mutant/"
 printf 'pub mod region;\n' > "$mutant/lib.rs"
 sed 's/self.in_bounds_width().min(max_w)/self.in_bounds_width().max(max_w)/' \
-    "$root/fcs-core/src/cropper/region.rs" > "$mutant/region.rs"
-if cmp -s "$root/fcs-core/src/cropper/region.rs" "$mutant/region.rs"; then
+    "$root/fcs-core/src/framing/region.rs" > "$mutant/region.rs"
+if cmp -s "$root/fcs-core/src/framing/region.rs" "$mutant/region.rs"; then
     echo 'Mutation did not change the source' >&2
     exit 1
 fi

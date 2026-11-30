@@ -23,8 +23,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use fcs_base::normalize_path;
 use fcs_core::FaceDetector;
-use fcs_utils::{SUPPORTED_IMAGE_EXTENSIONS, normalize_path};
+use fcs_utils::SUPPORTED_IMAGE_EXTENSIONS;
 use log::{info, warn};
 use notify::{RecursiveMode, Watcher};
 use rayon::prelude::*;

@@ -3,7 +3,7 @@
 Face detection and cropping core for Face Crop Studio.
 
 - SCRFD face detection via `FaceDetector` (WGSL GPU kernels when available, otherwise a built-in CPU graph; no external inference runtime needed).
-- Pre/post-processing, NMS, eye refinement, and cropping presets (`crop_face_from_image`, `CropSettings`).
+- Pre/post-processing, NMS, eye refinement, and cropping presets (`crop_face_from_image`, `CropFraming`).
 - The ONNX model file is supplied by the caller.
 
 ## Example

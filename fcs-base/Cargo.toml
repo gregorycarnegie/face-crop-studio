@@ -1,0 +1,46 @@
+[package]
+name = "fcs-base"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+description = "The GPU device, CUDA runtime, telemetry and settings Face Crop Studio's detector and app share."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+fast_image_resize.workspace = true
+image.workspace = true
+log.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+# Only for `test-support`, whose helpers assert with it.
+googletest = { workspace = true, optional = true }
+
+[features]
+# Test fixture helpers; enabled by dev-dependencies only so they stay out of release builds.
+fixtures = []
+# Shared GPU test helpers for crates built on this one; dev-dependencies only.
+test-support = ["dep:googletest"]
+
+[dev-dependencies]
+googletest.workspace = true
+proptest.workspace = true
+rstest.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+cudarc.workspace = true

@@ -5,7 +5,7 @@
 //! YuNet missed while missing 13 it found (`tools/dataset/SCRFD_80K.md`). It cost about 10%
 //! more per image: 6.4 ms against 5.8 at 640x640 on ONNX Runtime.
 //!
-//! **It is the only detector.** It runs on the WGSL kernels (`gpu`) or the built-in CPU
+//! **It is the only detector.** It runs on the WGSL kernels (`gpu_plan`) or the built-in CPU
 //! graph (`plan`). Both agree with the test-only ONNX Runtime oracle to about 1e-05 and produce
 //! identical detections, so there is nothing a machine can be missing that leaves it without a
 //! detector. That is what let YuNet go: its weights come from WIDER FACE, "non-commercial
@@ -18,9 +18,8 @@
 
 /// Running the network on the WGSL engine.
 mod decode;
-pub mod gpu;
+pub mod gpu_plan;
 mod heads;
-/// Running the network without ONNX Runtime, on the built-in CPU graph.
 pub mod plan;
 mod slots;
 /// The generated step table; see `tools/dataset/scrfd_topology.zig`.
@@ -60,14 +59,14 @@ pub struct ScrfdDetector {
 enum Backend {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     Cuda(Box<crate::cuda::CudaDetector>),
-    Gpu(Box<(crate::gpu::GpuInferenceOps, gpu::ScrfdGpuWeights)>),
+    Gpu(Box<(crate::wgsl::GpuInferenceOps, gpu_plan::ScrfdGpuWeights)>),
     Cpu(Box<plan::ScrfdWeights>),
 }
 
 impl ScrfdDetector {
     /// Explicitly opt into CUDA Rust. Rejects disabled GPU policy and unsupported hardware.
     /// Errors are returned rather than silently selecting a different engine.
-    pub fn load_from_cuda(path: &Path, settings: &fcs_utils::config::GpuSettings) -> Result<Self> {
+    pub fn load_from_cuda(path: &Path, settings: &fcs_base::settings::GpuSettings) -> Result<Self> {
         anyhow::ensure!(
             settings.enabled,
             "Enable GPU acceleration before enabling CUDA Rust"
@@ -90,7 +89,7 @@ impl ScrfdDetector {
     ///
     /// Returns `None` if the model is missing or cannot load on either built-in engine.
     pub fn load() -> Option<Self> {
-        Self::load_from(fcs_utils::resolve_data_path(DEFAULT_MODEL))
+        Self::load_from(fcs_base::resolve_data_path(DEFAULT_MODEL))
     }
 
     /// Load from an explicit path. See [`Self::load`] for the `None` cases.
@@ -109,19 +108,18 @@ impl ScrfdDetector {
     /// choose the adapter, the same way they do for the front-end's own GPU work.
     pub fn load_from_with_gpu<P: AsRef<Path>>(
         path: P,
-        gpu: &fcs_utils::GpuContextOptions,
+        gpu: &fcs_base::GpuContextOptions,
     ) -> Option<Self> {
         // Vulkan where no Intel driver could load, as in the CLI (experiment 107).
         Self::load_with_context(
             path.as_ref(),
-            || match fcs_utils::GpuContext::init_preferring_vulkan(gpu) {
-                fcs_utils::GpuAvailability::Available(context) => Some(context),
+            || match fcs_base::GpuContext::init_preferring_vulkan(gpu) {
+                fcs_base::GpuAvailability::Available(context) => Some(context),
                 other => {
                     debug!("no GPU for SCRFD ({other:?}); using the CPU graph");
                     None
                 }
             },
-            true,
         )
     }
 
@@ -130,29 +128,29 @@ impl ScrfdDetector {
     /// CLI did until experiment 104. `None` is the CPU graph, unprobed.
     pub fn load_from_with_context<P: AsRef<Path>>(
         path: P,
-        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        context: Option<std::sync::Arc<fcs_base::GpuContext>>,
     ) -> Option<Self> {
-        Self::load_with_context(path.as_ref(), || context, true)
+        Self::load_with_context(path.as_ref(), || context)
     }
 
     /// [`Self::load_from_with_context`] for a job of `images` detections. A job no larger than
-    /// [`PROBE_PASSES`] keeps the GPU without timing the two engines: a wrong pick then costs
-    /// at most `images × |gpu − cpu|`, less than the probe's `PROBE_PASSES × (gpu + cpu)`.
-    /// One untimed run still checks the GPU can run the network.
+    /// [`PROBE_PASSES`] runs on the CPU graph, which loads in ~3 ms and is never far behind:
+    /// six detections in a fresh process, load included, took 59 ms on it, 59 ms on the WGSL
+    /// engine on an RTX 4090, and 250 ms on an integrated GPU.
     pub fn load_for_job<P: AsRef<Path>>(
         path: P,
-        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        context: Option<std::sync::Arc<fcs_base::GpuContext>>,
         images: usize,
     ) -> Option<Self> {
-        Self::load_with_context(path.as_ref(), || context, images > PROBE_PASSES)
+        let context = context.filter(|_| gpu_pays_off(images));
+        Self::load_with_context(path.as_ref(), || context)
     }
 
     /// The context is asked for only once the model has loaded, so a missing model never opens a
     /// device.
     fn load_with_context(
         path: &Path,
-        context: impl FnOnce() -> Option<std::sync::Arc<fcs_utils::GpuContext>>,
-        probe: bool,
+        context: impl FnOnce() -> Option<std::sync::Arc<fcs_base::GpuContext>>,
     ) -> Option<Self> {
         if !path.exists() {
             debug!("SCRFD not loaded: no model at {}", path.display());
@@ -172,8 +170,8 @@ impl ScrfdDetector {
             info!("SCRFD on {} from {}", cpu.engine(), path.display());
             return Some(cpu);
         };
-        let gpu = match crate::gpu::GpuInferenceOps::new(context, None)
-            .and_then(|ops| Ok((gpu::ScrfdGpuWeights::load(&ops, path)?, ops)))
+        let gpu = match crate::wgsl::GpuInferenceOps::new(context, None)
+            .and_then(|ops| Ok((gpu_plan::ScrfdGpuWeights::load(&ops, path)?, ops)))
         {
             Ok((weights, ops)) => Self {
                 backend: Backend::Gpu(Box::new((ops, weights))),
@@ -185,21 +183,6 @@ impl ScrfdDetector {
         };
 
         let input = vec![0.0f32; 3 * (INPUT_SIZE as usize).pow(2)];
-        if !probe {
-            let chosen = match gpu.infer(input) {
-                Ok(_) => gpu,
-                Err(err) => {
-                    warn!("SCRFD on the GPU failed its first run ({err}); using the CPU graph");
-                    cpu
-                }
-            };
-            info!(
-                "SCRFD on {} from {} (small job, not timed)",
-                chosen.engine(),
-                path.display()
-            );
-            return Some(chosen);
-        }
         let time = |detector: &Self| {
             median_ms(
                 || detector.infer(input.clone()).map(drop),
@@ -239,7 +222,7 @@ impl ScrfdDetector {
                 let (ops, weights) = boxed.as_ref();
                 let uploaded =
                     ops.upload_tensor(vec![1, 3, side, side], &input, Some("scrfd input"))?;
-                gpu::run(ops, &uploaded, weights)?
+                gpu_plan::run(ops, &uploaded, weights)?
                     .iter()
                     .map(|tensor| {
                         let dims = tensor.shape().dims();
@@ -248,7 +231,7 @@ impl ScrfdDetector {
                     .collect()
             }
             Backend::Cpu(weights) => {
-                let tensor = crate::cpu::tensor::Tensor::new(1, 3, side, side, input)?;
+                let tensor = crate::cpu::Tensor::new(1, 3, side, side, input)?;
                 Ok(plan::run(tensor, weights)?
                     .into_iter()
                     .map(|t| {
@@ -314,6 +297,12 @@ const RUNS: usize = 3;
 /// Forward passes the load-time probe spends on each engine.
 pub const PROBE_PASSES: usize = WARMUP + RUNS;
 
+/// Whether a job of `images` detections is big enough to be worth a GPU: see
+/// [`ScrfdDetector::load_for_job`].
+pub fn gpu_pays_off(images: usize) -> bool {
+    images > PROBE_PASSES
+}
+
 /// Median time of `run` in milliseconds, after untimed runs that absorb first-use costs (buffer
 /// allocation, the GPU's lazy pipeline state). One warm-up was not enough: an RTX 4090 still
 /// read 4.1 ms against its steady 2.
@@ -367,7 +356,7 @@ pub(crate) fn letterbox(image: &DynamicImage, size: u32) -> (RgbImage, Letterbox
     };
     let scale = new_height as f32 / height as f32;
 
-    let resized = fcs_utils::resize_image(
+    let resized = fcs_base::resize_image(
         image,
         new_width,
         new_height,
@@ -847,29 +836,36 @@ mod tests {
             return;
         }
         let detector =
-            ScrfdDetector::load_from_with_gpu(&model, &fcs_utils::GpuContextOptions::disabled())
+            ScrfdDetector::load_from_with_gpu(&model, &fcs_base::GpuContextOptions::disabled())
                 .expect("the shipped model loads");
         assert_eq!(detector.engine(), "cpu-graph");
     }
 
-    /// A job too small for the probe to pay off keeps the GPU untimed; a large one still times.
     #[test]
-    fn a_small_job_keeps_the_gpu_without_probing() {
+    fn only_a_job_past_the_probe_is_worth_a_gpu() {
+        assert!(!gpu_pays_off(0));
+        assert!(!gpu_pays_off(PROBE_PASSES));
+        assert!(gpu_pays_off(PROBE_PASSES + 1));
+    }
+
+    /// A job too small for the GPU to pay off runs on the CPU graph; a large one still times.
+    #[test]
+    fn a_small_job_runs_on_the_cpu_graph() {
         let model = default_model_for_test();
         if !model.exists() {
             assert!(!strict_tests(), "FCS_STRICT_TESTS: no model at {model:?}");
             eprintln!("skipped: no model present");
             return;
         }
-        let fcs_utils::GpuAvailability::Available(context) =
-            fcs_utils::GpuContext::init_preferring_vulkan(&Default::default())
+        let fcs_base::GpuAvailability::Available(context) =
+            fcs_base::GpuContext::init_preferring_vulkan(&Default::default())
         else {
             eprintln!("skipped: no GPU");
             return;
         };
         let small = ScrfdDetector::load_for_job(&model, Some(context.clone()), PROBE_PASSES)
             .expect("the shipped model loads");
-        assert_eq!(small.engine(), "wgsl-gpu");
+        assert_eq!(small.engine(), "cpu-graph");
         let large = ScrfdDetector::load_for_job(&model, Some(context), PROBE_PASSES + 1)
             .expect("the shipped model loads");
         assert!(["wgsl-gpu", "cpu-graph"].contains(&large.engine()));

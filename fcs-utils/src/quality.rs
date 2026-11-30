@@ -179,12 +179,7 @@ pub fn laplacian_variance(img: &DynamicImage) -> f64 {
         let resized = img
             .as_rgba8()
             .and_then(|rgba| {
-                crate::image_utils::resize_rgba_fast(
-                    rgba,
-                    nw,
-                    nh,
-                    image::imageops::FilterType::Triangle,
-                )
+                fcs_base::resize_rgba_fast(rgba, nw, nh, image::imageops::FilterType::Triangle)
             })
             .map(DynamicImage::ImageRgba8)
             .unwrap_or_else(|| {

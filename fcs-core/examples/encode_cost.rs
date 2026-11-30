@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable, bytes_of};
-use fcs_utils::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
+use fcs_base::gpu::{GpuAvailability, GpuContext, GpuContextOptions};
 use wgpu::util::DeviceExt;
 
 #[global_allocator]

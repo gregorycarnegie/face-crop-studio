@@ -22,7 +22,7 @@ pub fn build_enhancement_settings(
 
     // Base: named preset, the config's values, or defaults.
     let mut base = match args.enhancement_preset.as_deref() {
-        None if from_config => config.to_enhancement_settings(),
+        None if from_config => config.into(),
         None => EnhancementSettings::default(),
         Some(name) => EnhancementSettings::preset_by_name(name).unwrap_or_else(|| {
             warn!("unknown enhancement preset '{}', using defaults", name);
@@ -110,6 +110,23 @@ mod tests {
 
         let off = parse_args(&["--input", "input.jpg", "--enhance", "false"]);
         assert!(build_enhancement_settings(&config, &off).is_none());
+    }
+
+    /// A preset named on the command line replaces the config's values: flags beat the config.
+    #[test]
+    fn a_preset_flag_replaces_the_configs_values() {
+        let config = EnhanceSettings {
+            contrast: 1.4,
+            ..EnhanceSettings::default()
+        };
+        let args = parse_args(&["--input", "input.jpg", "--enhancement-preset", "vivid"]);
+
+        let settings = build_enhancement_settings(&config, &args).expect("enabled by config");
+        assert_eq!(settings.contrast, EnhancementSettings::vivid().contrast);
+        assert_eq!(
+            settings.unsharp_amount,
+            EnhancementSettings::vivid().unsharp_amount
+        );
     }
 
     #[test]

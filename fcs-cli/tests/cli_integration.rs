@@ -3,10 +3,8 @@ use std::fs;
 use image::{DynamicImage, RgbaImage};
 use tempfile::tempdir;
 
-use fcs_core::{
-    BoundingBox, CropSettings, Detection, FillColor, Landmark, PositioningMode,
-    crop_face_from_image,
-};
+use fcs_base::{PositioningMode, RgbaColor};
+use fcs_core::{BoundingBox, CropFraming, Detection, Landmark, crop_face_from_image};
 use fcs_utils::{EnhancementSettings, apply_enhancements};
 
 #[test]
@@ -40,14 +38,14 @@ fn cli_like_crop_and_enhance_saves_file() {
     };
 
     // Crop using default settings
-    let settings = CropSettings {
+    let settings = CropFraming {
         output_width: 256,
         output_height: 256,
         face_height_pct: 60.0,
         positioning_mode: PositioningMode::Center,
         horizontal_offset: 0.0,
         vertical_offset: 0.0,
-        fill_color: FillColor::default(),
+        fill_color: RgbaColor::default(),
         eye_line_align: false,
     };
 

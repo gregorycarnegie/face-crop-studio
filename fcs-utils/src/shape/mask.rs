@@ -1,6 +1,6 @@
 //! Shape mask application for RGBA and dynamic images.
 
-use crate::color::RgbaColor;
+use fcs_base::color::RgbaColor;
 
 use super::{outline::build_path, types::CropShape};
 use image::{DynamicImage, RgbaImage};

@@ -1,6 +1,6 @@
 //! Golden-output regression tests for the deterministic crop-geometry pipeline.
 //!
-//! The property tests in `cropper.rs` check invariants (aspect ratio, in-bounds
+//! The property tests in `framing.rs` check invariants (aspect ratio, in-bounds
 //! clamping) and the OpenCV parity test depends on the ONNX model. Neither pins
 //! the *exact* crop the geometry produces. These tests lock the integer
 //! `CropRegion` for a small pack of representative scenarios. The crop math is
@@ -14,8 +14,9 @@
 //! UPDATE_GOLDEN=1 cargo test -p fcs-core --test golden_crop_regions
 //! ```
 
-use fcs_core::{BoundingBox, CropRegion, CropSettings, PositioningMode, calculate_crop_region};
-use fcs_utils::fixtures_dir;
+use fcs_base::PositioningMode;
+use fcs_base::fixtures_dir;
+use fcs_core::{BoundingBox, CropFraming, CropRegion, calculate_crop_region};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, fs};
 
@@ -68,7 +69,7 @@ struct Scenario {
     img_w: u32,
     img_h: u32,
     bbox: BoundingBox,
-    settings: CropSettings,
+    settings: CropFraming,
 }
 
 fn scenario(
@@ -90,7 +91,7 @@ fn scenario(
             width: bbox[2],
             height: bbox[3],
         },
-        settings: CropSettings {
+        settings: CropFraming {
             output_width: output[0],
             output_height: output[1],
             face_height_pct,

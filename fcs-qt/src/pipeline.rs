@@ -2,13 +2,14 @@
 //! Mirrors what fcs-gui's core does, minus its egui types.
 
 use anyhow::{Context, Result};
+use fcs_base::{
+    GpuAvailability, GpuContext, GpuContextOptions, resolve_data_path, settings::DetectionSettings,
+};
 use fcs_core::{BoundingBox, Detection, EyeRefiner, FaceDetector};
 use fcs_utils::{
-    EnhancementRuntime, FinishedCrop, GpuAvailability, GpuContext, GpuContextOptions,
-    MetadataContext, OutputClaims, OutputOptions, Quality, QualityFilter,
-    append_suffix_to_filename,
-    config::{AppSettings, DetectionSettings},
-    estimate_sharpness, load_image, load_image_raw, resolve_data_path, save_dynamic_image,
+    EnhancementRuntime, FinishedCrop, MetadataContext, OutputClaims, OutputOptions, Quality,
+    QualityFilter, append_suffix_to_filename, config::AppSettings, estimate_sharpness, load_image,
+    load_image_raw, save_dynamic_image,
 };
 use image::{DynamicImage, RgbImage, RgbaImage};
 use std::{
@@ -223,7 +224,7 @@ pub fn canvas(image: &DynamicImage) -> RgbImage {
 
 fn scaled(image: &DynamicImage, side: u32) -> RgbImage {
     let (w, h) = fit(image.width(), image.height(), side);
-    fcs_utils::resize_image(image, w, h, image::imageops::FilterType::Triangle)
+    fcs_base::resize_image(image, w, h, image::imageops::FilterType::Triangle)
 }
 
 fn fit(w: u32, h: u32, side: u32) -> (u32, u32) {
@@ -242,13 +243,13 @@ pub fn finish(
     detection: &Detection,
     settings: &AppSettings,
 ) -> fcs_utils::FinishedCrop {
-    let core: fcs_core::CropSettings = (&settings.crop).into();
+    let core: fcs_core::CropFraming = (&settings.crop).into();
     let raw = fcs_core::crop_face_from_image(image, detection, &core);
     let eyes = fcs_core::eye_positions(detection, image.width(), image.height(), &core);
     engine.enhancement.finish_crop(
         raw,
         &settings.crop,
-        Some(&settings.enhance.to_enhancement_settings()),
+        Some(&(&settings.enhance).into()),
         (!eyes.is_empty()).then_some(&eyes[..]),
     )
 }
@@ -551,6 +552,10 @@ mod tests {
     /// from vcpkg's dynamic-CRT triplet. Both files are sample_01 at 512 px.
     #[test]
     fn decodes_heic_and_avif() {
+        // What `main` does first, so the test process does not load `C:\*.dll`.
+        // SAFETY: it writes the environment only on Windows, where `_wputenv_s` and the OS
+        // each lock their copy, so tests reading the environment concurrently are unaffected.
+        unsafe { fcs_utils::process_env::confine_libheif_plugins() };
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
         for name in ["sample_01.heic", "sample_01.avif"] {
             let image = load_image(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e:#}"));

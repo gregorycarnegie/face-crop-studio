@@ -1,6 +1,6 @@
 //! CPU enhancement pipeline orchestration.
 
-use crate::gpu::red_eye::RedEye;
+use fcs_core::RedEye;
 
 use super::{
     EPSILON,

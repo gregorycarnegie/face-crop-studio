@@ -11,12 +11,12 @@
 //! "non-commercial academic research only" (`tools/dataset/DATA_CARD.md`) -- the licence
 //! question this project set out to remove.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use image::DynamicImage;
 use std::{path::Path, sync::Arc};
 
 use crate::{postprocess::Detection, scrfd::ScrfdDetector};
-use fcs_utils::config::DetectionSettings;
+use fcs_base::settings::DetectionSettings;
 
 /// What one detection run produced.
 #[derive(Debug, Clone)]
@@ -64,7 +64,7 @@ pub const SCRFD_NMS_THRESHOLD: f32 = 0.4;
 
 impl FaceDetector {
     /// Opt into the experimental CUDA Rust engine, validating GPU policy and hardware.
-    pub fn load_from_cuda(path: &Path, gpu: &fcs_utils::config::GpuSettings) -> Result<Self> {
+    pub fn load_from_cuda(path: &Path, gpu: &fcs_base::settings::GpuSettings) -> Result<Self> {
         ScrfdDetector::load_from_cuda(path, gpu).map(Self::new)
     }
 
@@ -85,7 +85,7 @@ impl FaceDetector {
     /// [`ScrfdDetector::load_from_with_gpu`].
     pub fn load_from_with_gpu<P: AsRef<Path>>(
         path: P,
-        gpu: &fcs_utils::GpuContextOptions,
+        gpu: &fcs_base::GpuContextOptions,
     ) -> Option<Self> {
         ScrfdDetector::load_from_with_gpu(path, gpu).map(Self::new)
     }
@@ -94,7 +94,7 @@ impl FaceDetector {
     /// [`ScrfdDetector::load_from_with_context`].
     pub fn load_from_with_context<P: AsRef<Path>>(
         path: P,
-        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        context: Option<std::sync::Arc<fcs_base::GpuContext>>,
     ) -> Option<Self> {
         ScrfdDetector::load_from_with_context(path, context).map(Self::new)
     }
@@ -103,7 +103,7 @@ impl FaceDetector {
     /// [`ScrfdDetector::load_for_job`].
     pub fn load_for_job<P: AsRef<Path>>(
         path: P,
-        context: Option<std::sync::Arc<fcs_utils::GpuContext>>,
+        context: Option<std::sync::Arc<fcs_base::GpuContext>>,
         images: usize,
     ) -> Option<Self> {
         ScrfdDetector::load_for_job(path, context, images).map(Self::new)
@@ -115,7 +115,7 @@ impl FaceDetector {
             scrfd: Arc::new(scrfd),
             score_threshold: SCRFD_SCORE_THRESHOLD,
             nms_threshold: SCRFD_NMS_THRESHOLD,
-            top_k: fcs_utils::config::DEFAULT_TOP_K,
+            top_k: fcs_base::settings::DEFAULT_TOP_K,
         }
     }
 
@@ -144,14 +144,6 @@ impl FaceDetector {
             detections,
             original_size: (image.width(), image.height()),
         })
-    }
-
-    /// Run detection on an image file.
-    pub fn detect_path<P: AsRef<Path>>(&self, path: P) -> Result<DetectionOutput> {
-        let path = path.as_ref();
-        let image = fcs_utils::load_image(path)
-            .with_context(|| format!("failed to load image from {}", path.display()))?;
-        self.detect_image(&image)
     }
 
     /// Which detector is running, for logs and the GUI.
@@ -208,7 +200,7 @@ mod tests {
             .parent()
             .expect("fcs-core sits in the workspace root")
             .join(crate::scrfd::DEFAULT_MODEL);
-        let off = fcs_utils::GpuContextOptions::disabled();
+        let off = fcs_base::GpuContextOptions::disabled();
         let under_policy = FaceDetector::load_from_with_gpu(&model, &off).expect("loads");
         assert_eq!(under_policy.inference_backend(), "cpu-graph");
         let on_context = FaceDetector::load_from_with_context(&model, None).expect("loads");
@@ -217,7 +209,7 @@ mod tests {
 
     #[test]
     fn cuda_cannot_bypass_the_disabled_gpu_policy() {
-        let settings = fcs_utils::config::GpuSettings {
+        let settings = fcs_base::settings::GpuSettings {
             enabled: false,
             ..Default::default()
         };

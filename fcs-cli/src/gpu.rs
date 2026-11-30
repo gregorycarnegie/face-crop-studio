@@ -1,12 +1,12 @@
 //! GPU runtime and context management for fcs-cli.
 
 use anyhow::Result;
-use fcs_utils::{
-    EnhancementRuntime, EnhancementSettings, FinishedCrop, GpuAvailability, GpuContext,
-    GpuContextOptions, RedEye,
-    config::AppSettings,
+use fcs_base::{
+    GpuAvailability, GpuContext, GpuContextOptions,
     gpu::{GpuStatusIndicator, GpuStatusMode},
 };
+use fcs_core::RedEye;
+use fcs_utils::{EnhancementRuntime, EnhancementSettings, FinishedCrop, config::AppSettings};
 use image::DynamicImage;
 use log::{debug, info, warn};
 use std::sync::Arc;
@@ -100,13 +100,15 @@ fn needs_gpu_enhancer(settings: &AppSettings, enhancement: Option<&EnhancementSe
     enhancement.is_some() || !matches!(settings.crop.shape, fcs_utils::CropShape::Rectangle)
 }
 
-/// `enhancement` is the job's `--enhance` settings, `None` without it.
+/// `enhancement` is the job's `--enhance` settings, `None` without it. `images` is the job's
+/// size as `build_cli_detector` takes it, `None` when it is open-ended (webcam, watch).
 pub fn init_cli_gpu_runtime(
     settings: &AppSettings,
     enhancement: Option<&EnhancementSettings>,
+    images: Option<usize>,
 ) -> Result<CliGpuRuntime> {
     if settings.gpu.experimental_cuda {
-        eprintln!("Warning: {}", fcs_utils::cuda::WARNING);
+        eprintln!("Warning: {}", fcs_base::cuda::WARNING);
         anyhow::ensure!(
             settings.gpu.enabled,
             "CUDA Rust requires GPU acceleration to be enabled"
@@ -117,6 +119,18 @@ pub fn init_cli_gpu_runtime(
             status,
             context: None,
             enhancement,
+        };
+        runtime.log_status();
+        return Ok(runtime);
+    }
+    // A small job detects on the CPU graph (`ScrfdDetector::load_for_job`), so unless the
+    // enhancer needs it, nothing would touch a device opened here.
+    let detector_gpu = images.is_none_or(fcs_core::scrfd::gpu_pays_off);
+    if settings.gpu.enabled && !detector_gpu && !needs_gpu_enhancer(settings, enhancement) {
+        let runtime = CliGpuRuntime {
+            status: GpuStatusIndicator::disabled("not needed for a job this small"),
+            context: None,
+            enhancement: EnhancementRuntime::cpu_only(),
         };
         runtime.log_status();
         return Ok(runtime);
@@ -165,11 +179,8 @@ pub fn init_cli_gpu_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fcs_utils::{
-        EnhancementSettings,
-        config::AppSettings,
-        gpu::{GpuStatusIndicator, GpuStatusMode},
-    };
+    use fcs_base::gpu::{GpuStatusIndicator, GpuStatusMode};
+    use fcs_utils::{EnhancementSettings, config::AppSettings};
     use image::{DynamicImage, RgbaImage};
 
     fn no_gpu_settings() -> AppSettings {
@@ -261,19 +272,31 @@ mod tests {
     /// keeps; the enhancer is the observable consequence, and the thing a caller notices.
     #[test]
     fn init_runtime_gpu_disabled_has_no_enhancer() {
-        let runtime = init_cli_gpu_runtime(&no_gpu_settings(), None).expect("init");
+        let runtime = init_cli_gpu_runtime(&no_gpu_settings(), None, None).expect("init");
         assert_eq!(runtime.enhancement.backend(), "cpu");
+    }
+
+    /// A small default job detects on the CPU graph and dispatches no enhancer pipeline, so it
+    /// must not open a device at all, even with the GPU enabled.
+    #[test]
+    fn a_small_default_job_opens_no_device() {
+        let settings = AppSettings::default();
+        assert!(settings.gpu.enabled);
+        let small = Some(fcs_core::scrfd::PROBE_PASSES);
+        let runtime = init_cli_gpu_runtime(&settings, None, small).expect("init");
+        assert!(runtime.context().is_none());
+        assert!(matches!(runtime.status.mode, GpuStatusMode::Disabled));
     }
 
     #[test]
     fn log_status_does_not_panic() {
-        let runtime = init_cli_gpu_runtime(&no_gpu_settings(), None).expect("init");
+        let runtime = init_cli_gpu_runtime(&no_gpu_settings(), None, None).expect("init");
         runtime.log_status();
     }
 
     #[test]
     fn finish_crop_falls_back_to_cpu_and_preserves_dimensions() {
-        let runtime = init_cli_gpu_runtime(&no_gpu_settings(), None).expect("init");
+        let runtime = init_cli_gpu_runtime(&no_gpu_settings(), None, None).expect("init");
         let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
             20,
             30,

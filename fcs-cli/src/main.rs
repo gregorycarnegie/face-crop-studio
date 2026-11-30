@@ -10,7 +10,8 @@ use std::{fs, sync::Arc};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use fcs_utils::{configure_telemetry, init_logging, normalize_path, resolve_data_path};
+use fcs_base::{configure_telemetry, normalize_path, resolve_data_path};
+use fcs_utils::init_logging;
 use log::info;
 use rayon::prelude::*;
 
@@ -75,9 +76,30 @@ fn main() -> Result<()> {
     // policy is used for cropping, batch export, and future GUI wiring.
     let quality_filter = build_quality_filter(&settings.crop.quality_rules);
     let enhancement_settings = build_enhancement_settings(&settings.enhance, &args).map(Arc::new);
+    // Webcam and watch modes have no list up front: frames or new files supply the work.
+    // Collected before the GPU runtime, whose device a small job never needs.
+    let processing_items = if args.webcam || args.watch.is_some() {
+        Vec::new()
+    } else if let Some(mapping_file) = args.mapping_file.as_ref() {
+        collect_mapping_targets(mapping_file, &args)?
+    } else {
+        let input_arg = args
+            .input
+            .as_ref()
+            .ok_or_else(|| anyhow!("--input is required when --mapping-file is not provided"))?;
+        let input_path = normalize_path(input_arg)?;
+        collect_standard_targets(&input_path)?
+    };
+    if !args.webcam && args.watch.is_none() && processing_items.is_empty() {
+        anyhow::bail!("no images were queued for processing");
+    }
+
+    // The job size the detector picks its engine by; `None` when open-ended.
+    let job_images = (!args.webcam && args.watch.is_none()).then_some(processing_items.len());
     let gpu_runtime = Arc::new(init_cli_gpu_runtime(
         &settings,
         enhancement_settings.as_deref(),
+        job_images,
     )?);
 
     // Check if webcam mode is enabled
@@ -103,29 +125,12 @@ fn main() -> Result<()> {
         );
     }
 
-    // Watch mode has no list up front: the directory supplies one as files arrive.
-    let processing_items = if args.watch.is_some() {
-        Vec::new()
-    } else if let Some(mapping_file) = args.mapping_file.as_ref() {
-        collect_mapping_targets(mapping_file, &args)?
-    } else {
-        let input_arg = args
-            .input
-            .as_ref()
-            .ok_or_else(|| anyhow!("--input is required when --mapping-file is not provided"))?;
-        let input_path = normalize_path(input_arg)?;
-        collect_standard_targets(&input_path)?
-    };
-    if args.watch.is_none() && processing_items.is_empty() {
-        anyhow::bail!("no images were queued for processing");
-    }
-
     let detector = build_cli_detector(
         &model_path,
         &settings.detection,
         gpu_runtime.context(),
         &settings.gpu,
-        args.watch.is_none().then_some(processing_items.len()),
+        job_images,
     )?;
 
     if args.mapping_waits_for_crop() {

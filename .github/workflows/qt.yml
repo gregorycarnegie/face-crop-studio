@@ -11,6 +11,7 @@ on:
       - "fcs-cli/**"
       - "fcs-core/**"
       - "fcs-utils/**"
+      - "fcs-base/**"
       - "fcs-mapping/**"
       - "assets/**"
       - "installer/**"

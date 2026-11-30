@@ -3,10 +3,11 @@
 use std::{fs, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
+use fcs_base::normalize_path;
 use fcs_core::{FaceDetector, crop_face_from_image};
 use fcs_utils::{
     MetadataContext, OutputOptions, QualityFilter, WebcamCapture, append_suffix_to_filename,
-    config::AppSettings, list_webcam_devices, normalize_path, save_dynamic_image,
+    config::AppSettings, list_webcam_devices, save_dynamic_image,
 };
 use log::{debug, info, warn};
 
@@ -160,7 +161,7 @@ pub fn run_webcam_mode(
             && !output.detections.is_empty()
             && let Some(out_dir) = crop_output_dir.as_ref()
         {
-            let core_settings: fcs_core::CropSettings = (&settings.crop).into();
+            let core_settings: fcs_core::CropFraming = (&settings.crop).into();
             let output_options = OutputOptions::from_crop_settings(&settings.crop);
 
             for (idx, det) in output.detections.iter().enumerate() {

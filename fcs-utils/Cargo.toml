@@ -11,24 +11,23 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fcs-base.workspace = true
+fcs-core.workspace = true
 base64.workspace = true
 bytemuck.workspace = true
 crc32fast.workspace = true
 env_logger.workspace = true
-fast_image_resize.workspace = true
 # Already linked into every binary through nokhwa, which decodes webcam MJPEG with it.
 # Used here for still JPEGs too, behind FCS_JPEG_TURBO -- see `decode_jpeg_turbo`.
 mozjpeg.workspace = true
 image.workspace = true
 imgref.workspace = true
 log.workspace = true
-pollster.workspace = true
 ravif.workspace = true
 rayon.workspace = true
 rgb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tiny-skia.workspace = true
 vstd.workspace = true
 wgpu.workspace = true
@@ -46,13 +45,12 @@ workspace = true
 optional = true
 
 [features]
-# Test fixture helpers; enabled by dev-dependencies only so they stay out of release builds.
-fixtures = []
 webcam = ["dep:nokhwa"]
 raw = ["dep:imagepipe"]
 heic = ["dep:libheif-rs"]
 
 [dev-dependencies]
+fcs-base = { workspace = true, features = ["test-support", "fixtures"] }
 wesl.workspace = true
 insta.workspace = true
 googletest.workspace = true
@@ -61,6 +59,7 @@ rstest.workspace = true
 tempfile.workspace = true
 naga.workspace = true
 criterion.workspace = true
+mimalloc.workspace = true
 
 [build-dependencies]
 wesl.workspace = true
@@ -69,11 +68,9 @@ wesl.workspace = true
 name = "gpu_shaders"
 harness = false
 
-[target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-metal.workspace = true
+[[bench]]
+name = "crop_enhance"
+harness = false
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 cudarc.workspace = true

@@ -20,15 +20,14 @@ use image::DynamicImage;
 use log::warn;
 
 use super::{EnhancementSettings, WgpuEnhancer, apply_enhancements};
-use crate::gpu::red_eye::RedEye;
 use crate::{
-    color::RgbaColor,
     config::CropSettings,
-    gpu::GpuContext,
     quality::{Quality, estimate_sharpness},
     shape::CropShape,
     shape::apply_shape_mask_dynamic,
 };
+use fcs_base::{RgbaColor, gpu::GpuContext};
+use fcs_core::RedEye;
 
 /// Enhancement and shape masking, on the GPU when one is available.
 ///
@@ -83,7 +82,7 @@ impl EnhancementRuntime {
     pub fn experimental_cuda() -> anyhow::Result<Self> {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            let enhancer = super::cuda::CudaEnhancer::new(crate::cuda::runtime::Runtime::new()?);
+            let enhancer = super::cuda::CudaEnhancer::new(fcs_base::cuda::Kernels::new()?);
             Ok(Self {
                 enhancer: None,
                 cuda: Some(Arc::new(enhancer)),
@@ -112,7 +111,7 @@ impl EnhancementRuntime {
     pub fn adapter_name(&self) -> Option<String> {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(cuda) = &self.cuda {
-            return cuda.runtime.context.name().ok();
+            return cuda.kernels.context.name().ok();
         }
         self.enhancer
             .as_ref()
@@ -355,7 +354,6 @@ mod tests {
             x: 8.0,
             y: 8.0,
             radius: 6.0,
-            _pad: 0.0,
         }];
 
         let targeted = runtime.enhance(&image, &settings, Some(&eyes)).to_rgba8();
@@ -379,7 +377,7 @@ mod tests {
     /// shared test context, never a new device.
     #[test]
     fn a_gpu_runtime_names_its_adapter() {
-        let Some(context) = crate::gpu::test_support::test_context() else {
+        let Some(context) = fcs_base::gpu::test_support::test_context() else {
             return;
         };
         let expected = context.adapter_info().name.clone();
@@ -446,7 +444,7 @@ mod tests {
     #[case::koch_rectangle(CropShape::KochRectangle { iterations: 4 })]
     #[case::koch_polygon(CropShape::KochPolygon { sides: 9, rotation_deg: 0.0, iterations: 3, })]
     fn dense_outlines_match_the_cpu_mask_on_the_gpu_path(#[case] shape: CropShape) {
-        let Some(context) = crate::gpu::test_support::test_context() else {
+        let Some(context) = fcs_base::gpu::test_support::test_context() else {
             eprintln!("skipped: no GPU");
             return;
         };

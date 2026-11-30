@@ -6,7 +6,7 @@
 use std::{hint::black_box, time::Instant};
 
 use anyhow::Result;
-use fcs_core::{cpu::tensor::Tensor, scrfd};
+use fcs_core::{cpu::Tensor, scrfd};
 use image::{DynamicImage, RgbImage, imageops::FilterType};
 
 #[global_allocator]
@@ -221,7 +221,7 @@ fn resize(image: &DynamicImage, size: u32) -> RgbImage {
     } else {
         (size, ((size as f32 * ratio) as u32).max(1))
     };
-    fcs_utils::resize_image(image, w, h, FilterType::Triangle)
+    fcs_base::resize_image(image, w, h, FilterType::Triangle)
 }
 
 #[inline(never)]
@@ -378,7 +378,7 @@ fn main() -> Result<()> {
         })),
     )];
     for path in std::env::args().skip(1) {
-        images.push((path.clone(), fcs_utils::load_image(path)?));
+        images.push((path.clone(), image::open(&path)?));
     }
     let model =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/scrfd80k_500m_640.onnx");

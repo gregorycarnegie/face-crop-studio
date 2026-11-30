@@ -1,7 +1,7 @@
 use image::{DynamicImage, Rgba, RgbaImage};
 // tempfile not needed in this unit test
 use fcs_core::{
-    Detection, Landmark, crop_face_from_image, cropper::CropSettings, postprocess::BoundingBox,
+    Detection, Landmark, crop_face_from_image, framing::CropFraming, postprocess::BoundingBox,
 };
 use fcs_utils::{Quality, estimate_sharpness};
 
@@ -28,7 +28,7 @@ fn blurry_crop_is_skipped_when_min_quality_set() {
         score: 0.9,
     };
 
-    let settings = CropSettings {
+    let settings = CropFraming {
         output_width: 100,
         output_height: 100,
         ..Default::default()

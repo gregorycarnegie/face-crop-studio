@@ -3,7 +3,7 @@ import package::bindings_f32::{input_tensor, weights, bias};
 
 // Production's depthwise 3x3 kernel as a single `main`, for `conv2d_experiment` controls
 // (experiments 32 and 33). Must stay the arithmetic of `depthwise` in
-// `fcs-core/src/gpu/conv2d.wesl`.
+// `fcs-core/src/wgsl/conv2d.wesl`.
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
