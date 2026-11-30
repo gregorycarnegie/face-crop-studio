@@ -268,3 +268,29 @@ fn load_snapshot(name: &str) -> Result<String, Box<dyn Error>> {
     let contents = fs::read_to_string(&snapshot_path)?;
     Ok(contents)
 }
+
+/// A one-image job opens no GPU device: main hands the job size to the GPU runtime.
+#[test]
+fn a_one_image_job_opens_no_gpu() -> Result<(), Box<dyn Error>> {
+    let Some(model) = ensure_model_path() else {
+        return Ok(());
+    };
+    let work_dir = tempdir()?;
+    ImageBuffer::from_pixel(32, 32, Rgb([128u8, 128, 128])).save(work_dir.path().join("a.png"))?;
+    let output = cargo_bin_cmd!("fcs-cli")
+        .arg("--model")
+        .arg(&model)
+        .arg("--input")
+        .arg(work_dir.path())
+        .arg("--output-dir")
+        .arg(work_dir.path().join("out"))
+        .env("RUST_LOG", "info")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not needed for a job this small"),
+        "expected the GPU to be skipped:
+{stderr}"
+    );
+    Ok(())
+}

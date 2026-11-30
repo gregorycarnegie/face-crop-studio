@@ -125,7 +125,7 @@ pub fn init_cli_gpu_runtime(
     }
     // A small job detects on the CPU graph (`ScrfdDetector::load_for_job`), so unless the
     // enhancer needs it, nothing would touch a device opened here.
-    let detector_gpu = images.is_none_or(|n| n > fcs_core::scrfd::PROBE_PASSES);
+    let detector_gpu = images.is_none_or(fcs_core::scrfd::gpu_pays_off);
     if settings.gpu.enabled && !detector_gpu && !needs_gpu_enhancer(settings, enhancement) {
         let runtime = CliGpuRuntime {
             status: GpuStatusIndicator::disabled("not needed for a job this small"),

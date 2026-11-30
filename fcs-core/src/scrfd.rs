@@ -142,7 +142,7 @@ impl ScrfdDetector {
         context: Option<std::sync::Arc<fcs_base::GpuContext>>,
         images: usize,
     ) -> Option<Self> {
-        let context = context.filter(|_| images > PROBE_PASSES);
+        let context = context.filter(|_| gpu_pays_off(images));
         Self::load_with_context(path.as_ref(), || context)
     }
 
@@ -296,6 +296,12 @@ const WARMUP: usize = 3;
 const RUNS: usize = 3;
 /// Forward passes the load-time probe spends on each engine.
 pub const PROBE_PASSES: usize = WARMUP + RUNS;
+
+/// Whether a job of `images` detections is big enough to be worth a GPU: see
+/// [`ScrfdDetector::load_for_job`].
+pub fn gpu_pays_off(images: usize) -> bool {
+    images > PROBE_PASSES
+}
 
 /// Median time of `run` in milliseconds, after untimed runs that absorb first-use costs (buffer
 /// allocation, the GPU's lazy pipeline state). One warm-up was not enough: an RTX 4090 still
@@ -833,6 +839,13 @@ mod tests {
             ScrfdDetector::load_from_with_gpu(&model, &fcs_base::GpuContextOptions::disabled())
                 .expect("the shipped model loads");
         assert_eq!(detector.engine(), "cpu-graph");
+    }
+
+    #[test]
+    fn only_a_job_past_the_probe_is_worth_a_gpu() {
+        assert!(!gpu_pays_off(0));
+        assert!(!gpu_pays_off(PROBE_PASSES));
+        assert!(gpu_pays_off(PROBE_PASSES + 1));
     }
 
     /// A job too small for the GPU to pay off runs on the CPU graph; a large one still times.
