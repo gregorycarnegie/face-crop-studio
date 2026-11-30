@@ -452,7 +452,7 @@ pub fn apply_preset(crop: &mut CropSettings, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fcs_base::settings::{DEFAULT_CONFIDENCE, DEFAULT_NMS_THRESHOLD, DEFAULT_TOP_K};
+    use fcs_base::settings::DEFAULT_TOP_K;
     use proptest::prelude::*;
     use rstest::rstest;
     use tempfile::NamedTempFile;
@@ -496,45 +496,6 @@ mod tests {
         assert_eq!(loaded.telemetry.level_filter(), LevelFilter::Debug);
         assert!(loaded.gpu.enabled);
         assert!(loaded.gpu.respect_env);
-    }
-
-    #[test]
-    fn detection_settings_sanitize_clamps_and_fixes_nan() {
-        let mut s = DetectionSettings {
-            confidence: f32::NAN,
-            nms_threshold: 1.5,
-            top_k: 1,
-        };
-        s.sanitize();
-        assert!(s.confidence.is_finite());
-        assert_eq!(s.confidence, DEFAULT_CONFIDENCE);
-        assert_eq!(s.nms_threshold, 1.0);
-
-        let mut s2 = DetectionSettings {
-            confidence: -0.1,
-            nms_threshold: f32::INFINITY,
-            top_k: 1,
-        };
-        s2.sanitize();
-        assert_eq!(s2.confidence, 0.0);
-        assert_eq!(s2.nms_threshold, DEFAULT_NMS_THRESHOLD);
-    }
-
-    #[test]
-    fn existing_settings_do_not_enable_cuda_and_opt_in_round_trips() {
-        let legacy: GpuSettings =
-            serde_json::from_str(r#"{"enabled":true,"respect_env":false}"#).unwrap();
-        assert!(!legacy.experimental_cuda);
-        let opted_in = GpuSettings {
-            experimental_cuda: true,
-            ..legacy
-        };
-        let saved = serde_json::to_string(&opted_in).unwrap();
-        assert!(
-            serde_json::from_str::<GpuSettings>(&saved)
-                .unwrap()
-                .experimental_cuda
-        );
     }
 
     #[test]

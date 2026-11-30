@@ -122,7 +122,7 @@ mod tests {
             enabled: false,
             respect_env: false,
         };
-        let opts: GpuContextOptions = gs.into();
+        let opts: GpuContextOptions = gs.clone().into();
         assert!(!opts.enabled);
         assert!(!opts.respect_env);
 
@@ -134,5 +134,47 @@ mod tests {
         let opts_ref: GpuContextOptions = (&gs_ref).into();
         assert!(opts_ref.enabled);
         assert!(opts_ref.respect_env);
+        // Both off too: the defaults are on, so only this tells copying from defaulting.
+        let opts_ref: GpuContextOptions = (&gs).into();
+        assert!(!opts_ref.enabled && !opts_ref.respect_env);
+    }
+
+    #[test]
+    fn detection_settings_sanitize_clamps_and_fixes_nan() {
+        let mut s = DetectionSettings {
+            confidence: f32::NAN,
+            nms_threshold: 1.5,
+            top_k: 1,
+        };
+        s.sanitize();
+        assert!(s.confidence.is_finite());
+        assert_eq!(s.confidence, DEFAULT_CONFIDENCE);
+        assert_eq!(s.nms_threshold, 1.0);
+
+        let mut s2 = DetectionSettings {
+            confidence: -0.1,
+            nms_threshold: f32::INFINITY,
+            top_k: 1,
+        };
+        s2.sanitize();
+        assert_eq!(s2.confidence, 0.0);
+        assert_eq!(s2.nms_threshold, DEFAULT_NMS_THRESHOLD);
+    }
+
+    #[test]
+    fn existing_settings_do_not_enable_cuda_and_opt_in_round_trips() {
+        let legacy: GpuSettings =
+            serde_json::from_str(r#"{"enabled":true,"respect_env":false}"#).unwrap();
+        assert!(!legacy.experimental_cuda);
+        let opted_in = GpuSettings {
+            experimental_cuda: true,
+            ..legacy
+        };
+        let saved = serde_json::to_string(&opted_in).unwrap();
+        assert!(
+            serde_json::from_str::<GpuSettings>(&saved)
+                .unwrap()
+                .experimental_cuda
+        );
     }
 }
