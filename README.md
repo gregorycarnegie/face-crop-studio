@@ -74,6 +74,7 @@ eye refiner, SCRFD-80k still had the lowest eye-line error, at 2.03° median.
 - **`fcs-ort`** – Development-only ONNX Runtime oracle for parity tests and benchmarks; excluded from application dependencies and release packages.
 - **`fcs-utils`** – The app layer over `fcs-core` and `fcs-base`: image loading, configuration structs, Laplacian-variance quality scoring, enhancement pipeline (CPU and GPU paths with 6 WGSL compute shaders), and output encoders with metadata support.
 - **`fcs-mapping`** – Tabular ingestion for the batch mapping workflow: reads CSV, Excel, Parquet, and SQLite tables into source-image/output-name pairs. Standalone — it depends on no other workspace crate.
+- **`fcs-video`** – Video frames for cropping: a small decoder over a statically linked FFmpeg 9.1 (pinned in `fcs-video/vcpkg.json`, built by `tools/build-ffmpeg.zig`), picking frames by time, frame number, interval or all of them.
 - **`fcs-cli`** – Command-line frontend aimed at batch processing and automation with optional GPU acceleration (auto-detected, with fallback to CPU). Shares one GPU context across enhancement and shape-mask work in a batch. Example invocations are documented in `docs/cli_recipes.md`.
 - **`fcs-qt`** – Qt Quick desktop app (through Qt Bridge for Rust) with live preview, crop adjustments, enhancements, undo, and batch export. Not a workspace member, since it needs Qt 6.10+: building, testing and packaging are in `fcs-qt/README.md`. Replaced the egui app (`fcs-gui`) in 3.0.
 
@@ -180,6 +181,23 @@ by the widest margin (2.5x) on the fewest cores.
 - **Hardware**: Vulkan 1.2+, DirectX 12, or Metal-capable GPU.
 - **Drivers**: Up-to-date graphics drivers (NVIDIA 530+, AMD 23.x+, Intel 31.x+).
 - **Fallback**: System automatically falls back to CPU if no compatible adapter is found.
+
+## Faces from Video
+
+Give the CLI a video as `--input` and say which frames to take; each is detected and cropped
+like a photo, and named with its time and frame number:
+
+```powershell
+fcs-cli --input clip.mp4 --crop --output-dir faces --at 1:23.5,95   # the frames showing then
+fcs-cli --input clip.mp4 --crop --output-dir faces --every 2.5      # one each 2.5 s
+fcs-cli --input clip.mp4 --crop --output-dir faces --frames 0,3600  # frame numbers
+fcs-cli --input clip.mp4 --crop --output-dir faces --all-frames
+# -> faces/clip_t00-01-23.500_f002505_face1.png ...
+```
+
+Without a frame flag it takes one frame a second. In the desktop app, drop or open a video and
+pick the frames in the dialog that follows. Frame numbers count from 0 at the video's frame
+rate. Phone videos are turned upright by their rotation metadata.
 
 ## Mapping-driven Workflows
 

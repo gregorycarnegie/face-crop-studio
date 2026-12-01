@@ -293,6 +293,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
+      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
+      - uses: ./.github/actions/ffmpeg
+
       # ── Toolchain ────────────────────────────────────────────────────────
       - uses: mlugg/setup-zig@v2
         with:

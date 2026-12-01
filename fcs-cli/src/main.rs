@@ -26,6 +26,7 @@ mod input;
 mod output_path;
 mod quality;
 mod types;
+mod video;
 mod watch;
 mod webcam;
 mod workflow;
@@ -76,9 +77,15 @@ fn main() -> Result<()> {
     // policy is used for cropping, batch export, and future GUI wiring.
     let quality_filter = build_quality_filter(&settings.crop.quality_rules);
     let enhancement_settings = build_enhancement_settings(&settings.enhance, &args).map(Arc::new);
-    // Webcam and watch modes have no list up front: frames or new files supply the work.
-    // Collected before the GPU runtime, whose device a small job never needs.
-    let processing_items = if args.webcam || args.watch.is_some() {
+    // A video input is decoded frame by frame instead of collected.
+    let video_input = match args.input.as_ref() {
+        Some(input) if fcs_video::is_video_path(input) => Some(normalize_path(input)?),
+        _ => None,
+    };
+    // Webcam, watch and video modes have no list up front: frames or new files supply the
+    // work. Collected before the GPU runtime, whose device a small job never needs.
+    let open_ended = args.webcam || args.watch.is_some() || video_input.is_some();
+    let processing_items = if open_ended {
         Vec::new()
     } else if let Some(mapping_file) = args.mapping_file.as_ref() {
         collect_mapping_targets(mapping_file, &args)?
@@ -90,12 +97,12 @@ fn main() -> Result<()> {
         let input_path = normalize_path(input_arg)?;
         collect_standard_targets(&input_path)?
     };
-    if !args.webcam && args.watch.is_none() && processing_items.is_empty() {
+    if !open_ended && processing_items.is_empty() {
         anyhow::bail!("no images were queued for processing");
     }
 
     // The job size the detector picks its engine by; `None` when open-ended.
-    let job_images = (!args.webcam && args.watch.is_none()).then_some(processing_items.len());
+    let job_images = (!open_ended).then_some(processing_items.len());
     let gpu_runtime = Arc::new(init_cli_gpu_runtime(
         &settings,
         enhancement_settings.as_deref(),
@@ -139,7 +146,7 @@ fn main() -> Result<()> {
         );
     }
 
-    if args.watch.is_none() {
+    if !open_ended {
         info!("Processing {} target(s)...", processing_items.len());
     }
 
@@ -212,19 +219,30 @@ fn main() -> Result<()> {
         );
     }
 
-    let results: Vec<ImageDetections> = processing_items
-        .par_iter()
-        .filter_map(|target| {
-            process_single_image(
-                &batch_ctx,
-                target,
-                &detector,
-                &annotate_dir,
-                crop_enabled,
-                &crop_output_dir,
-            )
-        })
-        .collect();
+    let results: Vec<ImageDetections> = if let Some(video) = video_input.as_ref() {
+        video::process_video(
+            video,
+            &batch_ctx,
+            &detector,
+            &annotate_dir,
+            crop_enabled,
+            &crop_output_dir,
+        )?
+    } else {
+        processing_items
+            .par_iter()
+            .filter_map(|target| {
+                process_single_image(
+                    &batch_ctx,
+                    target,
+                    &detector,
+                    &annotate_dir,
+                    crop_enabled,
+                    &crop_output_dir,
+                )
+            })
+            .collect()
+    };
 
     if results.is_empty() {
         anyhow::bail!("all detections failed; cannot produce output");

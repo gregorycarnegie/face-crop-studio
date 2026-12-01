@@ -60,6 +60,7 @@ ApplicationWindow {
     Connections {
         target: Studio
         function onToast(message, url) { toast.show(message, url) }
+        function onVideosWaiting(count, name) { videoDialog.show(count, name) }
     }
 
     Shortcut {
@@ -93,9 +94,9 @@ ApplicationWindow {
 
     FileDialog {
         id: photoDialog
-        title: qsTr("Add photos")
+        title: qsTr("Add photos or videos")
         fileMode: FileDialog.OpenFiles
-        nameFilters: [Studio.imageFilter, qsTr("All files (*)")]
+        nameFilters: [Studio.mediaFilter, Studio.imageFilter, qsTr("All files (*)")]
         onAccepted: Studio.addFiles(selectedFiles.map(url => url.toString()))
     }
 
@@ -113,6 +114,10 @@ ApplicationWindow {
                 Studio.exportTo(folder, "keep", UiState.report)
             }
         }
+    }
+
+    VideoDialog {
+        id: videoDialog
     }
 
     // Asked before an export would land on files already in the folder.

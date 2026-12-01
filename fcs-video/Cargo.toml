@@ -1,0 +1,22 @@
+[package]
+name = "fcs-video"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Video frame decoding for Face Crop Studio, over a statically linked FFmpeg."
+
+[lints]
+workspace = true
+
+[dependencies]
+image.workspace = true
+
+[build-dependencies]
+bindgen = { version = "0.73.2", default-features = false, features = ["runtime"] }
+pkg-config = "0.3.34"
+
+[dev-dependencies]
+proptest.workspace = true
+rstest.workspace = true
+tempfile.workspace = true

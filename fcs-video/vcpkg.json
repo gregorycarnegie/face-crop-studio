@@ -1,0 +1,12 @@
+{
+  "builtin-baseline": "ed403b337098c6dab8fbdf4dfdba9ec89612eb27",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": ["avcodec", "avformat", "swscale", "dav1d", "zlib"]
+    },
+    { "name": "pkgconf", "host": true }
+  ],
+  "overrides": [{ "name": "ffmpeg", "version": "9.1", "port-version": 2 }]
+}

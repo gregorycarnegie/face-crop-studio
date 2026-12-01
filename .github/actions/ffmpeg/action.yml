@@ -1,0 +1,31 @@
+name: Build bundled FFmpeg
+description: Pinned static FFmpeg libraries and their corresponding sources
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v6
+      with:
+        path: |
+          target/ffmpeg
+          target/ffmpeg-sources.tar.gz
+        key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('fcs-video/vcpkg.json', 'tools/build-ffmpeg.zig') }}
+      id: native
+    # dav1d's assembly needs nasm; vcpkg fetches its own only on Windows.
+    - if: steps.native.outputs.cache-hit != 'true' && runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get install -y --no-install-recommends nasm
+    - if: steps.native.outputs.cache-hit != 'true' && runner.os == 'macOS'
+      shell: bash
+      run: brew install nasm
+    - if: steps.native.outputs.cache-hit != 'true'
+      uses: mlugg/setup-zig@v2
+      with:
+        version: 0.17.0
+    - if: steps.native.outputs.cache-hit != 'true'
+      shell: bash
+      run: zig run tools/build-ffmpeg.zig
+    # Only target/ffmpeg and the sources archive are used after the build. The
+    # vcpkg checkout and build tree are gigabytes that rust-cache would save,
+    # and its cleanup logs an ENOENT error for every `tests` folder inside.
+    - shell: bash
+      run: rm -rf target/ffmpeg-vcpkg target/ffmpeg-triplets

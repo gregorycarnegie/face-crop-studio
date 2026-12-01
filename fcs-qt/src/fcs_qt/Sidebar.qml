@@ -79,12 +79,15 @@ Rectangle {
                     spacing: 8
 
                     Spinner {
-                        visible: Studio.pending > 0
+                        visible: Studio.pending > 0 || Studio.reading > 0
                         size: 12
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: Studio.pending > 0 ? qsTr("Finding faces · %1 to go").arg(Studio.pending)
+                        // Before pending: between a video's frames nothing is pending, yet more are coming.
+                        text: Studio.reading === 1 ? qsTr("Reading frames from a video")
+                            : Studio.reading > 1 ? qsTr("Reading frames from %1 videos").arg(Studio.reading)
+                            : Studio.pending > 0 ? qsTr("Finding faces · %1 to go").arg(Studio.pending)
                             : queueModel.count > 0 ? qsTr("All photos ready") : ""
                         color: Theme.ink3
                         font.pixelSize: Theme.caption

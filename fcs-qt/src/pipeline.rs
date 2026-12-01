@@ -131,6 +131,13 @@ pub enum Source {
         name: PathBuf,
         image: Arc<DynamicImage>,
     },
+    /// A video frame, decoded again whenever it is loaded rather than held: a video gives
+    /// thousands. `name` is a stand-in carrying the time and frame number, for naming.
+    Frame {
+        video: PathBuf,
+        time: f64,
+        name: PathBuf,
+    },
 }
 
 impl Source {
@@ -138,7 +145,7 @@ impl Source {
     pub fn name(&self) -> &Path {
         match self {
             Self::File(path) => path,
-            Self::Memory { name, .. } => name,
+            Self::Memory { name, .. } | Self::Frame { name, .. } => name,
         }
     }
 
@@ -146,7 +153,7 @@ impl Source {
     pub fn file(&self) -> Option<&Path> {
         match self {
             Self::File(path) => Some(path),
-            Self::Memory { .. } => None,
+            Self::Memory { .. } | Self::Frame { .. } => None,
         }
     }
 }
@@ -159,6 +166,9 @@ pub fn load(source: &Source, orient: bool, turn: Turn) -> Result<DynamicImage> {
         Source::File(path) if orient => load_image(path),
         Source::File(path) => load_image_raw(path),
         Source::Memory { image, .. } => Ok((**image).clone()),
+        Source::Frame { video, time, .. } => fcs_video::frame_at(video, *time)
+            .map(|frame| DynamicImage::ImageRgba8(frame.image))
+            .map_err(anyhow::Error::msg),
     }
     .with_context(|| format!("failed to load {}", source.name().display()))?;
     let image = match turn.quarters % 4 {

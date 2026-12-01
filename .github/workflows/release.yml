@@ -216,6 +216,9 @@ jobs:
             "dav1d:${{ matrix.vcpkg-triplet }}" `
             "libheif[core,libde265]:${{ matrix.vcpkg-triplet }}"
 
+      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
+      - uses: ./.github/actions/ffmpeg
+
       - name: Build release binaries
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
@@ -282,6 +285,9 @@ jobs:
           if (Test-Path LICENSE-MIT) {
             Copy-Item LICENSE-MIT "$DistDir/LICENSE-MIT"
           }
+          # FFmpeg's licences came with the payload (package.ps1). The exact patched sources it
+          # was built from go beside the archive, for every platform's packages.
+          Copy-Item target/ffmpeg-sources.tar.gz "dist/$DistName-native-sources.tar.gz"
 
           Compress-Archive -Path "$DistDir/*" -DestinationPath "dist/$DistName.zip" -Force
 
@@ -407,6 +413,7 @@ jobs:
             dist/*.zip
             dist/*-setup.exe
             dist/*.msi
+            dist/*-native-sources.tar.gz
             dist/SHA256SUMS-windows-${{ matrix.arch }}.txt
 
       - name: Upload MSIX payload
@@ -568,4 +575,5 @@ jobs:
             dist/*.dmg
             dist/*.AppImage
             dist/*.deb
+            dist/*-native-sources.tar.gz
             dist/SHA256SUMS-*.txt

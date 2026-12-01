@@ -22,6 +22,7 @@ impl Studio {
     /// the queue's length to take in a whole one, so sending it per detection made a batch
     /// quadratic: 1,000 photos hung the window for over a quarter of an hour.
     pub(super) fn publish_queue(&mut self) {
+        self.queue_published = Instant::now();
         self.queue = self.entries.iter().map(queue_row).collect();
         self.queue_changed();
         self.publish_summary();
@@ -30,6 +31,11 @@ impl Studio {
     /// Send photo `position`'s row alone.
     pub(super) fn publish_row(&mut self, position: usize) {
         if self.queue.len() != self.entries.len() {
+            // Video frames join the queue QML holds in batches; the next one carries this row.
+            if self.queue.len() < self.entries.len() && self.queue_published.elapsed() < QUEUE_BATCH
+            {
+                return;
+            }
             return self.publish_queue();
         }
         let Some(entry) = self.entries.get(position) else {

@@ -152,6 +152,9 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-build-deps
 
+      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
+      - uses: ./.github/actions/ffmpeg
+
       # ── Toolchain ────────────────────────────────────────────────────────
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

@@ -20,6 +20,13 @@ Copy-Item "$root\LICENSE-MIT", "$root\LICENSE-APACHE" $dist
 # The MSI and setup.exe take their icon from the payload.
 Copy-Item "$root\assets\app_icon.ico" $dist
 Copy-Item "$root\fcs-qt\packaging\licenses\*" "$dist\licenses\"
+# FFmpeg (LGPL, linked statically by fcs-video) and its dependencies: release.yml publishes the
+# exact sources (target/ffmpeg-sources.tar.gz) beside the packages.
+$ffmpeg = New-Item -ItemType Directory -Force "$dist\licenses\ffmpeg"
+Copy-Item "$root\fcs-video\NOTICE.md", "$root\fcs-video\LICENSE.*" $ffmpeg
+foreach ($c in Get-ChildItem "$root\target\ffmpeg\*\*\share\*\copyright") {
+    Copy-Item $c.FullName (Join-Path $ffmpeg "$($c.Directory.Name).txt") -Force
+}
 $qtVersion = (qmake -query QT_VERSION).Trim()
 (Get-Content "$root\fcs-qt\packaging\NOTICE-Qt.txt" -Raw).
     Replace('{{QT_VERSION}}', $qtVersion).

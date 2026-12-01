@@ -19,7 +19,11 @@ On a machine that already has the [build tools](#development-setup) below:
 git clone https://github.com/gregorycarnegie/face-crop-studio
 cd face-crop-studio
 
-# 2. Build and launch the desktop app (auto-detects GPU, falls back to CPU; needs Qt,
+# 2. Build the pinned static FFmpeg that fcs-video links, once (and after a vcpkg.json bump).
+#    Needs Zig 0.17, plus LLVM (clang-cl and libclang) on Windows or nasm on Linux and macOS.
+zig run tools/build-ffmpeg.zig
+
+# 3. Build and launch the desktop app (auto-detects GPU, falls back to CPU; needs Qt,
 #    see fcs-qt/README.md). On macOS and Linux: ./fcs-qt/dev.sh run
 ./fcs-qt/dev.ps1 run
 

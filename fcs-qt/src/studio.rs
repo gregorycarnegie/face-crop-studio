@@ -43,6 +43,7 @@ mod preview;
 mod publish;
 mod queue;
 mod settings;
+mod video;
 
 use camera::frame_faces;
 use engine::gpu_key;
@@ -128,6 +129,15 @@ fn name_filter(label: &str, extensions: &[&str], match_case: bool) -> String {
     format!("{label} ({})", patterns.join(" "))
 }
 
+/// What the open dialog's "Photos and videos" filter lists.
+fn media_extensions() -> Vec<&'static str> {
+    [
+        fcs_utils::SUPPORTED_IMAGE_EXTENSIONS,
+        fcs_video::VIDEO_EXTENSIONS,
+    ]
+    .concat()
+}
+
 struct DetectJob {
     uid: u64,
     source: Source,
@@ -164,6 +174,8 @@ const MIN_BOX: f32 = 8.0;
 /// Canvas copies kept in memory: up to ~12 MB each at 2048 px, so a few photos back and forth
 /// switch instantly without holding a whole batch.
 const CANVAS_CACHE: usize = 8;
+/// How often video frames, arriving by the thousand, refresh the queue QML shows.
+const QUEUE_BATCH: std::time::Duration = std::time::Duration::from_millis(250);
 /// Activity log lines kept.
 const LOG_LIMIT: usize = 300;
 
@@ -217,7 +229,18 @@ pub struct Studio {
     previews: Vec<Value>,
     presets: Vec<Value>,
     image_filter: String,
+    /// Photos and videos together, the open dialog's first choice.
+    media_filter: String,
     mapping_filter: String,
+    /// Videos dropped or opened, waiting for the user to say which frames to take.
+    pending_videos: Vec<PathBuf>,
+    /// Videos whose frames are still arriving: the queue is not ready while any are.
+    reading: i32,
+    /// Set to stop the videos being read now; clearing the queue replaces it.
+    video_stop: Arc<AtomicBool>,
+    /// When frames last refreshed the whole queue: thousands arrive faster than QML can
+    /// rebuild its list for each.
+    queue_published: Instant,
     shapes: Vec<Value>,
     /// `settings`, serialized: QML binds to `Studio.settings.crop.face_height_pct` and the like.
     settings_json: Value,
@@ -311,7 +334,16 @@ impl Default for Studio {
                 fcs_utils::SUPPORTED_IMAGE_EXTENSIONS,
                 DIALOGS_MATCH_CASE,
             ),
+            media_filter: name_filter(
+                "Photos and videos",
+                &media_extensions(),
+                DIALOGS_MATCH_CASE,
+            ),
             mapping_filter: name_filter("Mapping files", MAPPING_EXTENSIONS, DIALOGS_MATCH_CASE),
+            pending_videos: Vec::new(),
+            reading: 0,
+            video_stop: Arc::new(AtomicBool::new(false)),
+            queue_published: Instant::now(),
             shapes: fcs_utils::shape_catalogue()
                 .into_iter()
                 .map(|(label, shape)| {
@@ -362,6 +394,7 @@ impl Drop for Studio {
     /// and camera threads hold the engine too, so joining the workers would not be enough (and
     /// would hang a close mid-export). The OS reclaims the device.
     fn drop(&mut self) {
+        self.video_stop.store(true, Ordering::Relaxed);
         drop(self.gpu_work.write().unwrap_or_else(|e| e.into_inner()));
         if let Some(engine) = self.engine.take() {
             std::mem::forget(engine);
@@ -393,6 +426,7 @@ impl Studio {
     qproperty!("version", Member = version, Constant);
     qproperty!("qtVersion", Member = qt_version, Constant);
     qproperty!("pending", Member = pending, Notify = summary_changed);
+    qproperty!("reading", Member = reading, Notify = summary_changed);
     qproperty!("queue", Member = queue, Notify = queue_changed);
     qproperty!(
         "selectedTotal",
@@ -421,6 +455,7 @@ impl Studio {
     qproperty!("previews", Member = previews, Notify = previews_changed);
     qproperty!("presets", Member = presets, Constant);
     qproperty!("imageFilter", Member = image_filter, Constant);
+    qproperty!("mediaFilter", Member = media_filter, Constant);
     qproperty!("mappingFilter", Member = mapping_filter, Constant);
     qproperty!("shapes", Member = shapes, Constant);
     qproperty!(
@@ -495,6 +530,9 @@ impl Studio {
     /// A transient message; `url` is a folder to offer opening, or empty.
     #[qsignal]
     fn toast(&mut self, message: String, url: String);
+    /// Videos are waiting for `takeFrames` or `cancelVideos`: `count` of them, the first `name`.
+    #[qsignal(qml_name = "videosWaiting")]
+    fn videos_waiting(&mut self, count: i32, name: String);
 
     /// Load the models off the UI thread. Called once the window is up, so the user looks at
     /// the app rather than at nothing while shaders compile.
@@ -580,9 +618,34 @@ impl Studio {
         }
     }
 
+    /// Take frames from the waiting videos: `mode` is "every" (seconds in `value`), "at"
+    /// (times), "frames" (frame numbers) or "all". Returns why `value` will not do, or empty
+    /// once the videos are being read.
+    #[qslot(qml_name = "takeFrames")]
+    fn take_frames(&mut self, mode: String, value: String) -> String {
+        match video::selection(&mode, &value) {
+            Ok(selection) => {
+                for path in std::mem::take(&mut self.pending_videos) {
+                    self.read_video(path, selection.clone());
+                }
+                String::new()
+            }
+            Err(err) => err,
+        }
+    }
+
+    /// Forget the waiting videos.
+    #[qslot(qml_name = "cancelVideos")]
+    fn cancel_videos(&mut self) {
+        self.pending_videos.clear();
+    }
+
     /// Empty the queue.
     #[qslot(qml_name = "clearQueue")]
     fn clear_queue(&mut self) {
+        // Frames still on their way would refill it.
+        self.video_stop.store(true, Ordering::Relaxed);
+        self.video_stop = Arc::new(AtomicBool::new(false));
         let removed = std::mem::take(&mut self.entries);
         for entry in &removed {
             self.forget(entry);
@@ -1204,6 +1267,7 @@ mod tests {
             "shapes": studio.shapes,
             // Case-matching filters are a platform detail: the fixture is the same everywhere.
             "imageFilter": name_filter("Images", fcs_utils::SUPPORTED_IMAGE_EXTENSIONS, false),
+            "mediaFilter": name_filter("Photos and videos", &media_extensions(), false),
             "mappingFilter": name_filter("Mapping files", MAPPING_EXTENSIONS, false),
             "version": studio.version,
         });

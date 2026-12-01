@@ -39,6 +39,8 @@ Module {
         Property { name: "previews"; type: "QVariantList"; read: "previews"; notify: "previewsChanged"; isReadonly: true }
         Property { name: "presets"; type: "QVariantList"; read: "presets"; isReadonly: true; isPropertyConstant: true }
         Property { name: "imageFilter"; type: "QString"; read: "imageFilter"; isReadonly: true; isPropertyConstant: true }
+        Property { name: "reading"; type: "int"; read: "reading"; notify: "summaryChanged"; isReadonly: true }
+        Property { name: "mediaFilter"; type: "QString"; read: "mediaFilter"; isReadonly: true; isPropertyConstant: true }
         Property { name: "mappingFilter"; type: "QString"; read: "mappingFilter"; isReadonly: true; isPropertyConstant: true }
         Property { name: "shapes"; type: "QVariantList"; read: "shapes"; isReadonly: true; isPropertyConstant: true }
         Property { name: "settings"; type: "QVariant"; read: "settings"; notify: "settingsChanged"; isReadonly: true }
@@ -81,12 +83,24 @@ Module {
             Parameter { name: "message"; type: "QString" }
             Parameter { name: "url"; type: "QString" }
         }
+        Signal {
+            name: "videosWaiting"
+            Parameter { name: "count"; type: "int" }
+            Parameter { name: "name"; type: "QString" }
+        }
 
         Method { name: "start" }
         Method {
             name: "addFiles"
             Parameter { name: "urls"; type: "QStringList" }
         }
+        Method {
+            name: "takeFrames"
+            type: "QString"
+            Parameter { name: "mode"; type: "QString" }
+            Parameter { name: "value"; type: "QString" }
+        }
+        Method { name: "cancelVideos" }
         Method {
             name: "select"
             Parameter { name: "index"; type: "int" }

@@ -68,6 +68,9 @@ jobs:
       - name: Install lavapipe
         run: sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
+      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
+      - uses: ./.github/actions/ffmpeg
+
       - name: Fetch ONNX Runtime
         run: |
           set -euo pipefail
@@ -107,6 +110,8 @@ jobs:
         env:
           FCS_STRICT_TESTS: "1"
           NEXTEST_PROFILE: ci
+          # cargo-mutants builds in a copy of the tree without target/.
+          FCS_FFMPEG_DIR: ${{ github.workspace }}/target/ffmpeg
         run: |
           status=0
           cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --test-tool nextest -j2 \

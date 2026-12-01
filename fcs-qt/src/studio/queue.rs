@@ -84,6 +84,7 @@ impl Studio {
 
     pub(super) fn add_paths(&mut self, dropped: Vec<PathBuf>) {
         let mut paths = Vec::new();
+        let mut videos = Vec::new();
         // Absolute, as dialogs and drops give them: command-line paths are relative to wherever
         // the app was started, and the queue list and reports must not depend on that.
         let dropped = dropped
@@ -100,8 +101,19 @@ impl Studio {
                     .collect();
                 found.sort();
                 paths.extend(found);
+                let mut found: Vec<_> = fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| fcs_video::is_video_path(p))
+                    .collect();
+                found.sort();
+                videos.extend(found);
             } else if is_supported_image_path(&path) {
                 paths.push(path);
+            } else if fcs_video::is_video_path(&path) {
+                videos.push(path);
             } else if is_mapping_file(&path) {
                 // A spreadsheet dropped with the photos names their exports.
                 self.open_mapping(path);
@@ -113,8 +125,10 @@ impl Studio {
                 .iter()
                 .any(|e| e.source.file() == Some(p.as_path()))
         });
+        // Asked about once the photos are in: which frames to take.
+        self.queue_videos(videos);
         if paths.is_empty() {
-            if self.mapping.is_none() {
+            if self.mapping.is_none() && self.pending_videos.is_empty() {
                 self.toast("No new supported photos there".into(), String::new());
             }
             return;

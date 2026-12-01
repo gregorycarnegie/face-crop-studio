@@ -16,6 +16,7 @@ fcs-base.workspace = true
 fcs-core.workspace = true
 fcs-mapping.workspace = true
 fcs-utils = { workspace = true, features = ["webcam", "raw", "heic"] }
+fcs-video.workspace = true
 image.workspace = true
 imageproc.workspace = true
 log.workspace = true

@@ -21,8 +21,21 @@ Item {
         function init() {
             Studio.queue = []
             Studio.pending = 0
+            Studio.reading = 0
             Studio.current = -1
             Studio.calls = []
+        }
+
+        // Between a video's frames nothing is pending, but the queue is not ready yet.
+        function test_a_video_still_being_read_is_not_ready() {
+            Studio.queue = [H.row("clip_t00-00-00.000_f000000.mp4")]
+            Studio.reading = 1
+            verify(shows("Reading frames from a video"))
+            verify(!shows("All photos ready"))
+            Studio.reading = 2
+            verify(shows("Reading frames from 2 videos"))
+            Studio.reading = 0
+            verify(shows("All photos ready"))
         }
 
         // The quadratic-batch fix: a whole queue arrives once, then single rows change alone.

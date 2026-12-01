@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Faces from video. The CLI takes a video file as `--input` and crops the frames
+  `--at 1:23.5,95` (times), `--frames 120,3600` (frame numbers), `--every 2.5` (seconds) or
+  `--all-frames` pick; one frame a second without any of them. In the desktop app, dropping or
+  opening a video asks which frames to take, and each joins the photos. Crops are named after
+  where they came from: `clip_t00-01-23.500_f002505_face1.jpg`. Decoding is FFmpeg 9.1, linked
+  statically (new crate `fcs-video`); one frame of a 2-minute 1080p H.264 clip takes 0.4 s,
+  and all 3,600 about 14 s.
+
+### Changed
+
+- Building from source now needs FFmpeg built once first: `zig run tools/build-ffmpeg.zig`
+  (LLVM's clang-cl on Windows, nasm on Linux and macOS). Release archives carry FFmpeg's
+  licences, and each release has its exact native sources as a `-native-sources.tar.gz` asset.
+
 ## [3.1.0] - 2026-11-30
 
 ### Changed

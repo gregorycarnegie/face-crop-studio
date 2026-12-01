@@ -31,6 +31,13 @@ notices() {
     mkdir -p "$1/licenses"
     cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/README.md" "$1/"
     cp "$qt/packaging/licenses/"* "$1/licenses/"
+    # FFmpeg (LGPL, linked statically by fcs-video) and its dependencies: release.yml publishes
+    # the exact sources (target/ffmpeg-sources.tar.gz) beside the packages.
+    mkdir -p "$1/licenses/ffmpeg"
+    cp "$root/fcs-video/NOTICE.md" "$root/fcs-video/"LICENSE.* "$1/licenses/ffmpeg/"
+    for c in "$root"/target/ffmpeg/*/*/share/*/copyright; do
+        cp "$c" "$1/licenses/ffmpeg/$(basename "$(dirname "$c")").txt"
+    done
     sed -e "s/{{QT_VERSION}}/$qt_version/g" -e "s/{{QT_SERIES}}/${qt_version%.*}/g" \
         "$qt/packaging/NOTICE-Qt.txt" > "$1/NOTICE-Qt.txt"
 }

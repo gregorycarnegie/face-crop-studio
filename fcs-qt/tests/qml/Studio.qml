@@ -15,6 +15,7 @@ QtObject {
     property string cudaWarning: ""
 
     property int pending: 0
+    property int reading: 0
     property var queue: []
     property int current: -1
     property var currentRow: null
@@ -34,6 +35,7 @@ QtObject {
     property var presets: Fixture.data.presets
     property var shapes: Fixture.data.shapes
     property string imageFilter: Fixture.data.imageFilter
+    property string mediaFilter: Fixture.data.mediaFilter
     property string mappingFilter: Fixture.data.mappingFilter
     property string version: Fixture.data.version
     property string qtVersion: "6"
@@ -57,6 +59,7 @@ QtObject {
     signal queueRowRemoved(int row)
     signal imageChanged()
     signal toast(string message, string url)
+    signal videosWaiting(int count, string name)
 
     // Every method call, oldest first, as { name, args }.
     property var calls: []
@@ -69,6 +72,10 @@ QtObject {
 
     function addFace() { record("addFace", arguments) }
     function addFiles() { record("addFiles", arguments) }
+    function cancelVideos() { record("cancelVideos", arguments) }
+    // Tests set this to the error the next takeFrames returns.
+    property string takeFramesError: ""
+    function takeFrames() { record("takeFrames", arguments); return takeFramesError }
     function clearMapping() { record("clearMapping", arguments) }
     function clearQueue() { record("clearQueue", arguments) }
     function closeCamera() { record("closeCamera", arguments) }

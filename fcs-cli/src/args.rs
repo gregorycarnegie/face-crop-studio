@@ -43,6 +43,26 @@ pub struct DetectArgs {
     #[arg(long, default_value_t = 0, requires = "webcam")]
     pub webcam_frames: u32,
 
+    /// Video input: take the frames showing at these times, comma-separated, as seconds
+    /// (83.5) or [hh:]mm:ss.fff (1:23.5). Without --at, --frames, --every or --all-frames a
+    /// video gives one frame a second. Crop names carry each frame's time and number:
+    /// `clip_t00-01-23.500_f002505_face1.jpg`.
+    #[arg(long, value_name = "TIMES", value_delimiter = ',', value_parser = parse_video_time, conflicts_with_all = ["frames", "every", "all_frames"])]
+    pub at: Vec<f64>,
+
+    /// Video input: take these frame numbers, comma-separated, counted from 0 at the
+    /// video's frame rate.
+    #[arg(long, value_name = "NUMBERS", value_delimiter = ',', conflicts_with_all = ["every", "all_frames"])]
+    pub frames: Vec<u64>,
+
+    /// Video input: take one frame each this many seconds (or [hh:]mm:ss.fff), from the start.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_video_time, conflicts_with = "all_frames")]
+    pub every: Option<f64>,
+
+    /// Video input: take every frame.
+    #[arg(long)]
+    pub all_frames: bool,
+
     /// Path to the detector ONNX model.
     #[arg(short, long, default_value = "models/scrfd80k_500m_640.onnx")]
     pub model: PathBuf,
@@ -331,6 +351,24 @@ impl DetectArgs {
     pub(crate) fn mapping_waits_for_crop(&self) -> bool {
         self.mapping_file.is_some() && !self.crop
     }
+
+    /// The frames of a video input to take; one a second unless the flags say otherwise.
+    pub(crate) fn video_selection(&self) -> fcs_video::Selection {
+        use fcs_video::Selection;
+        if self.all_frames {
+            Selection::All
+        } else if !self.at.is_empty() {
+            Selection::Times(self.at.clone())
+        } else if !self.frames.is_empty() {
+            Selection::Frames(self.frames.clone())
+        } else {
+            Selection::Every(self.every.unwrap_or(1.0))
+        }
+    }
+}
+
+fn parse_video_time(text: &str) -> Result<f64, String> {
+    fcs_video::parse_time(text)
 }
 
 #[cfg(test)]
@@ -359,5 +397,29 @@ mod tests {
         assert!(!parse(&["--mapping-file", "m.csv", "--crop"]).mapping_waits_for_crop());
         assert!(!parse(&[]).mapping_waits_for_crop());
         assert!(!parse(&["--crop"]).mapping_waits_for_crop());
+    }
+
+    #[test]
+    fn video_flags_pick_one_selection() {
+        use fcs_video::Selection;
+        let parse = |flags: &[&str]| {
+            let mut argv = vec!["fcs-cli", "--input", "clip.mp4"];
+            argv.extend_from_slice(flags);
+            <DetectArgs as clap::Parser>::try_parse_from(argv).map(|a| a.video_selection())
+        };
+        assert_eq!(parse(&[]).unwrap(), Selection::Every(1.0));
+        assert_eq!(parse(&["--every", "2.5"]).unwrap(), Selection::Every(2.5));
+        assert_eq!(
+            parse(&["--at", "1:23.5,7"]).unwrap(),
+            Selection::Times(vec![83.5, 7.0])
+        );
+        assert_eq!(
+            parse(&["--frames", "120,3600"]).unwrap(),
+            Selection::Frames(vec![120, 3600])
+        );
+        assert_eq!(parse(&["--all-frames"]).unwrap(), Selection::All);
+        assert!(parse(&["--at", "5", "--every", "2"]).is_err());
+        assert!(parse(&["--frames", "5", "--all-frames"]).is_err());
+        assert!(parse(&["--at", "soon"]).is_err());
     }
 }

@@ -62,23 +62,50 @@ pub(crate) fn process_single_image(
     crop_enabled: bool,
     crop_output_dir: &Arc<Option<PathBuf>>,
 ) -> Option<ImageDetections> {
+    if let Some(row) = target.mapping_row {
+        debug!("Mapping row {} -> {}", row, target.source.display());
+    }
+    // Decode once and reuse for detection, annotation, and cropping. Detection
+    // must see the same EXIF-oriented pixels the crops are taken from.
+    let Some(img) = load_source_image(&target.source) else {
+        ctx.counters
+            .images_processed
+            .fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    process_image(
+        ctx,
+        target,
+        &img,
+        detector,
+        annotate_dir,
+        crop_enabled,
+        crop_output_dir,
+    )
+}
+
+/// Detect, annotate and crop an image already decoded. `target.source` names it: in
+/// annotation and crop file names, the JSON records and the log. A video frame's is a
+/// stand-in carrying its time and frame number, with no file behind it.
+pub(crate) fn process_image(
+    ctx: &BatchContext<'_>,
+    target: &input::ProcessingItem,
+    img: &DynamicImage,
+    detector: &Arc<fcs_core::FaceDetector>,
+    annotate_dir: &Arc<Option<PathBuf>>,
+    crop_enabled: bool,
+    crop_output_dir: &Arc<Option<PathBuf>>,
+) -> Option<ImageDetections> {
     ctx.counters
         .images_processed
         .fetch_add(1, Ordering::Relaxed);
     let image_path = &target.source;
     let override_target = target.output_override.as_ref();
-    if let Some(row) = target.mapping_row {
-        debug!("Mapping row {} -> {}", row, image_path.display());
-    }
-
-    // Decode once and reuse for detection, annotation, and cropping. Detection
-    // must see the same EXIF-oriented pixels the crops are taken from.
-    let img = load_source_image(image_path)?;
-    let mut output = detect_image(detector, &img, image_path)?;
+    let mut output = detect_image(detector, img, image_path)?;
     // Before anything reads the landmarks: annotation draws them, the JSON records them, and
     // cropping levels by them, so refining here keeps all three consistent.
     if let Some(refiner) = ctx.eye_refiner {
-        refiner.refine(&img, &mut output.detections);
+        refiner.refine(img, &mut output.detections);
     }
     ctx.counters
         .faces_detected
@@ -90,12 +117,12 @@ pub(crate) fn process_single_image(
         output.detections.len()
     );
     let annotated_path =
-        annotate_image_if_requested(Some(&img), image_path, &output.detections, annotate_dir);
+        annotate_image_if_requested(Some(img), image_path, &output.detections, annotate_dir);
 
     if let (true, Some(out_dir)) = (crop_enabled, crop_output_dir.as_ref()) {
         process_crops(
             ctx,
-            &img,
+            img,
             image_path,
             &output.detections,
             out_dir,
@@ -103,7 +130,7 @@ pub(crate) fn process_single_image(
         );
     }
 
-    let detection_records = build_detection_records(&output.detections, Some(&img));
+    let detection_records = build_detection_records(&output.detections, Some(img));
 
     Some(ImageDetections {
         image: image_path.display().to_string(),

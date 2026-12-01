@@ -1,0 +1,680 @@
+//! Frames from a video file, for face cropping, over the FFmpeg libraries linked into
+//! fcs-video. The decode/scaling calls are adapted from Rudel's rudel-ffmpeg, itself adapted
+//! from ffmpeg-next and rsmpeg; see NOTICE.md.
+
+use std::{
+    ffi::{CStr, CString, c_int},
+    path::Path,
+    ptr,
+};
+
+use image::RgbaImage;
+
+#[allow(warnings, clippy::all, clippy::pedantic, unsafe_op_in_unsafe_fn)]
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/ffmpeg.rs"));
+}
+mod geometry;
+mod select;
+
+use ffi::*;
+use geometry::{MAX_PIXELS, Orientation, orient, seconds};
+pub use select::{Selection, parse_time};
+
+/// File extensions offered as videos. FFmpeg probes the content, so this only decides
+/// which inputs are treated as video rather than as images.
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "mts", "m2ts",
+    "3gp", "ogv", "y4m",
+];
+
+/// Whether `path` names a video by its extension.
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| e.eq_ignore_ascii_case(v)))
+}
+
+/// One decoded picture, upright as the video is shown.
+pub struct Frame {
+    pub image: RgbaImage,
+    /// Seconds from the start of the video.
+    pub time: f64,
+    /// `time` times the frame rate, rounded: exact for constant-rate video.
+    pub index: u64,
+}
+
+impl Frame {
+    /// `t00-01-23.456_f002075`: where this frame is, for a file name. Sorts by time.
+    pub fn label(&self) -> String {
+        let ms = (self.time.max(0.0) * 1000.0).round() as u64;
+        format!(
+            "t{:02}-{:02}-{:02}.{:03}_f{:06}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000,
+            self.index
+        )
+    }
+}
+
+/// Owns every native allocation; never exposes FFmpeg pointers to its caller.
+pub struct Video {
+    format: *mut AVFormatContext,
+    codec: *mut AVCodecContext,
+    packet: *mut AVPacket,
+    frame: *mut AVFrame,
+    scaled: *mut AVFrame,
+    scaler: *mut SwsContext,
+    stream: c_int,
+    draining: bool,
+    /// The stream's start, in its time base; times are measured from here.
+    start: i64,
+    rate: f64,
+    /// Time of the frame now held in `frame`, if one is.
+    current: Option<f64>,
+    last_key: Option<f64>,
+    /// Longest keyframe interval seen: seeking closer than this redecodes what was decoded.
+    key_gap: f64,
+}
+
+// SAFETY: the contexts belong to this value alone and FFmpeg allows them to be used from any
+// one thread at a time; `&mut self` on every call keeps it to one.
+unsafe impl Send for Video {}
+
+fn check(code: c_int) -> Result<c_int, String> {
+    if code >= 0 {
+        return Ok(code);
+    }
+    let mut message = [0; 256];
+    unsafe {
+        av_strerror(code, message.as_mut_ptr(), message.len());
+        Err(format!(
+            "FFmpeg: {}",
+            CStr::from_ptr(message.as_ptr()).to_string_lossy()
+        ))
+    }
+}
+
+/// The options `avformat_open_input` is given, freed however `open` returns.
+struct Options(*mut AVDictionary);
+
+impl Drop for Options {
+    fn drop(&mut self) {
+        unsafe { av_dict_free(&mut self.0) }
+    }
+}
+
+/// Frames per second when the stream does not say: frame numbers need some rate.
+const FALLBACK_RATE: f64 = 30.0;
+/// Seek rather than decode forward only past this many seconds, or one keyframe interval.
+const MIN_SEEK_GAP: f64 = 2.0;
+
+impl Video {
+    /// Open the video file at `path`. Only the local file is read: no other protocol, and
+    /// no playlist inside it reaching for the network.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let path = path.to_str().ok_or("video path is not valid UTF-8")?;
+        // FFmpeg takes anything before a colon for a protocol name, so a file called
+        // `take:2.mp4` would open something other than the file named. `file:` says which.
+        let input =
+            CString::new(format!("file:{path}")).map_err(|_| "video path contains a NUL")?;
+        // All pointers are either null or owned, including on partial failure.
+        let mut video = Self {
+            format: unsafe { avformat_alloc_context() },
+            codec: ptr::null_mut(),
+            packet: unsafe { av_packet_alloc() },
+            frame: unsafe { av_frame_alloc() },
+            scaled: unsafe { av_frame_alloc() },
+            scaler: unsafe { sws_alloc_context() },
+            stream: 0,
+            draining: false,
+            start: 0,
+            rate: FALLBACK_RATE,
+            current: None,
+            last_key: None,
+            key_gap: 0.0,
+        };
+        if video.format.is_null()
+            || video.packet.is_null()
+            || video.frame.is_null()
+            || video.scaled.is_null()
+            || video.scaler.is_null()
+        {
+            return Err("FFmpeg allocation failed".into());
+        }
+        let mut options = Options(ptr::null_mut());
+        // Inherited by every nested open, so a playlist cannot point FFmpeg at the network.
+        check(unsafe {
+            av_dict_set(
+                &mut options.0,
+                c"protocol_whitelist".as_ptr(),
+                c"file".as_ptr(),
+                0,
+            )
+        })?;
+        unsafe {
+            (*video.scaler).flags = FCS_BILINEAR as _;
+            // On failure this frees the context and nulls the pointer.
+            check(avformat_open_input(
+                &mut video.format,
+                input.as_ptr(),
+                ptr::null(),
+                &mut options.0,
+            ))?;
+            check(avformat_find_stream_info(video.format, ptr::null_mut()))?;
+            let mut decoder = ptr::null();
+            video.stream = check(av_find_best_stream(
+                video.format,
+                AVMEDIA_TYPE_VIDEO,
+                -1,
+                -1,
+                &mut decoder,
+                0,
+            ))?;
+            let stream = *(*video.format).streams.add(video.stream as usize);
+            video.codec = avcodec_alloc_context3(decoder);
+            if video.codec.is_null() {
+                return Err("FFmpeg decoder allocation failed".into());
+            }
+            check(avcodec_parameters_to_context(
+                video.codec,
+                (*stream).codecpar,
+            ))?;
+            (*video.codec).pkt_timebase = (*stream).time_base;
+            // Bound allocation on untrusted video dimensions.
+            (*video.codec).max_pixels = MAX_PIXELS;
+            // 0 = one decoding thread per core: detection waits on decoding otherwise.
+            (*video.codec).thread_count = 0;
+            check(avcodec_open2(video.codec, decoder, ptr::null_mut()))?;
+            if (*stream).start_time != FCS_NOPTS {
+                video.start = (*stream).start_time;
+            }
+            let rate = av_guess_frame_rate(video.format, stream, ptr::null_mut());
+            if rate.num > 0 && rate.den > 0 {
+                video.rate = f64::from(rate.num) / f64::from(rate.den);
+            }
+        }
+        Ok(video)
+    }
+
+    /// Frames per second, as FFmpeg guesses it; frame numbers are counted at this rate.
+    pub fn frame_rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Length in seconds, when the container says.
+    pub fn duration(&self) -> Option<f64> {
+        let duration = unsafe { (*self.format).duration };
+        // In AV_TIME_BASE units (microseconds).
+        (duration != FCS_NOPTS && duration > 0).then(|| duration as f64 / 1e6)
+    }
+
+    fn time_base(&self) -> AVRational {
+        unsafe { (**(*self.format).streams.add(self.stream as usize)).time_base }
+    }
+
+    /// The frame number of a time in seconds.
+    fn index_at(&self, time: f64) -> u64 {
+        (time.max(0.0) * self.rate).round() as u64
+    }
+
+    /// Decode the next presentation frame into `self.frame` and return its time, or None
+    /// once the decoder is fully drained, including delayed B-frames.
+    fn decode(&mut self) -> Result<Option<f64>, String> {
+        unsafe {
+            loop {
+                let received = avcodec_receive_frame(self.codec, self.frame);
+                if received == 0 {
+                    let frame = &*self.frame;
+                    let base = self.time_base();
+                    let time = if frame.best_effort_timestamp == FCS_NOPTS {
+                        None
+                    } else {
+                        seconds(frame.best_effort_timestamp - self.start, base.num, base.den)
+                    };
+                    // A frame without a timestamp follows the one before it.
+                    let time = time
+                        .or(self.current.map(|t| t + 1.0 / self.rate))
+                        .unwrap_or(0.0);
+                    if frame.flags & FCS_FRAME_KEY as c_int != 0 {
+                        if let Some(last) = self.last_key.filter(|&last| time > last) {
+                            self.key_gap = self.key_gap.max(time - last);
+                        }
+                        self.last_key = Some(time);
+                    }
+                    self.current = Some(time);
+                    return Ok(Some(time));
+                }
+                if received == FCS_EOF {
+                    return Ok(None);
+                }
+                if received != FCS_AGAIN {
+                    check(received)?;
+                }
+                if self.draining {
+                    return Err("FFmpeg requested input after end of stream".into());
+                }
+                loop {
+                    let read = av_read_frame(self.format, self.packet);
+                    if read == FCS_EOF {
+                        check(avcodec_send_packet(self.codec, ptr::null()))?;
+                        self.draining = true;
+                        break;
+                    }
+                    check(read)?;
+                    if (*self.packet).stream_index == self.stream {
+                        let sent = avcodec_send_packet(self.codec, self.packet);
+                        av_packet_unref(self.packet);
+                        check(sent)?;
+                        break;
+                    }
+                    av_packet_unref(self.packet);
+                }
+            }
+        }
+    }
+
+    /// Move to the keyframe at or before `time` seconds; the next decode starts there.
+    fn seek(&mut self, time: f64) -> Result<(), String> {
+        let base = self.time_base();
+        let ticks = self.start + (time * f64::from(base.den) / f64::from(base.num.max(1))) as i64;
+        unsafe {
+            check(av_seek_frame(
+                self.format,
+                self.stream,
+                ticks,
+                AVSEEK_FLAG_BACKWARD as c_int,
+            ))?;
+            avcodec_flush_buffers(self.codec);
+            av_packet_unref(self.packet);
+            av_frame_unref(self.frame);
+        }
+        self.draining = false;
+        self.current = None;
+        // The next keyframe follows a jump, not the last one decoded.
+        self.last_key = None;
+        Ok(())
+    }
+
+    /// The frame `decode` last returned, as upright RGBA at full resolution.
+    fn picture(&mut self) -> Result<RgbaImage, String> {
+        // Frame planes/strides come from FFmpeg, and remain alive throughout
+        // scaling/copying. Output is an FFmpeg allocation too: its SIMD paths
+        // require alignment/padding that a tightly packed Vec does not promise.
+        unsafe {
+            let frame = &*self.frame;
+            if frame.width <= 0 || frame.height <= 0 {
+                return Err("invalid video dimensions".into());
+            }
+            let stream = *(*self.format).streams.add(self.stream as usize);
+            // A phone's MOV/MP4 carries its display matrix as stream side
+            // data; a frame may carry its own.
+            let side = av_frame_get_side_data(self.frame, AV_FRAME_DATA_DISPLAYMATRIX);
+            let matrix = if !side.is_null() && (*side).size >= 36 {
+                (*side).data
+            } else {
+                let params = &*(*stream).codecpar;
+                let side = av_packet_side_data_get(
+                    params.coded_side_data,
+                    params.nb_coded_side_data,
+                    AV_PKT_DATA_DISPLAYMATRIX,
+                );
+                if !side.is_null() && (*side).size >= 36 {
+                    (*side).data
+                } else {
+                    ptr::null_mut()
+                }
+            };
+            let orientation = if matrix.is_null() {
+                Orientation::default()
+            } else {
+                Orientation::from_display_matrix(&ptr::read_unaligned(matrix.cast::<[i32; 9]>()))
+            };
+            let (width, height) = (frame.width, frame.height);
+            if i64::from(width) * i64::from(height) > MAX_PIXELS {
+                return Err("video frame is too large".into());
+            }
+            if (*self.scaled).width != width || (*self.scaled).height != height {
+                av_frame_unref(self.scaled);
+                (*self.scaled).format = AV_PIX_FMT_RGBA;
+                (*self.scaled).width = width;
+                (*self.scaled).height = height;
+                check(av_frame_get_buffer(self.scaled, 32))?;
+            }
+            (*self.scaled).color_range = AVCOL_RANGE_JPEG;
+            (*self.scaled).colorspace = AVCOL_SPC_RGB;
+            (*self.scaled).color_primaries = frame.color_primaries;
+            (*self.scaled).color_trc = frame.color_trc;
+            // FFmpeg's frame API handles changing formats and colour metadata.
+            check(sws_scale_frame(self.scaler, self.scaled, self.frame))?;
+            let scaled = &*self.scaled;
+            let rgba = orient(width as usize, height as usize, orientation, |y| {
+                std::slice::from_raw_parts(
+                    scaled.data[0].offset(y as isize * scaled.linesize[0] as isize),
+                    width as usize * 4,
+                )
+            });
+            let (out_width, out_height) = if orientation.sideways() {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            RgbaImage::from_raw(out_width as u32, out_height as u32, rgba)
+                .ok_or_else(|| "video frame size mismatch".into())
+        }
+    }
+
+    /// The frames `selection` picks, in time order. Decoding stops at the first error.
+    pub fn frames(self, selection: Selection) -> Frames {
+        Frames {
+            targets: selection.targets(self.rate),
+            video: self,
+            next: 0,
+            last_index: None,
+            done: false,
+        }
+    }
+}
+
+/// The frame showing at `time` seconds into the video at `path`: one frame decoded again
+/// later, from a seek to the keyframe before it.
+pub fn frame_at(path: &Path, time: f64) -> Result<Frame, String> {
+    Video::open(path)?
+        .frames(Selection::Times(vec![time]))
+        .next()
+        .unwrap_or_else(|| Err(format!("no frame at {time:.3} s")))
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        unsafe {
+            sws_free_context(&mut self.scaler);
+            av_frame_free(&mut self.scaled);
+            av_frame_free(&mut self.frame);
+            av_packet_free(&mut self.packet);
+            avcodec_free_context(&mut self.codec);
+            avformat_close_input(&mut self.format);
+        }
+    }
+}
+
+/// Iterator over the frames a [`Selection`] picks; see [`Video::frames`].
+pub struct Frames {
+    video: Video,
+    targets: select::Targets,
+    /// Which target comes next.
+    next: usize,
+    last_index: Option<u64>,
+    done: bool,
+}
+
+impl Frames {
+    fn advance(&mut self) -> Result<Option<Frame>, String> {
+        let video = &mut self.video;
+        loop {
+            let Some(target) = self.targets.get(self.next) else {
+                // All frames: every decoded one is a target.
+                if self.targets.is_all() {
+                    return match video.decode()? {
+                        Some(time) => Ok(Some(Frame {
+                            index: video.index_at(time),
+                            time,
+                            image: video.picture()?,
+                        })),
+                        None => Ok(None),
+                    };
+                }
+                return Ok(None);
+            };
+            self.next += 1;
+            if video.duration().is_some_and(|d| target > d) {
+                return Ok(None);
+            }
+            // Jump only when decoding forward would cost more than seeking: past a
+            // keyframe interval, so the seek cannot land behind where decoding already is.
+            // A seek that fails leaves the position alone, and decoding forward still gets there.
+            let from = video.current.unwrap_or(0.0);
+            if target - from > MIN_SEEK_GAP.max(video.key_gap) {
+                let _ = video.seek(target);
+            }
+            // The frame showing at `target`: the first within half a frame of it.
+            let half = 0.5 / video.rate;
+            while video.current.is_none_or(|t| t < target - half) {
+                if video.decode()?.is_none() {
+                    return Ok(None);
+                }
+            }
+            let time = video.current.unwrap_or(target);
+            let index = video.index_at(time);
+            // Targets closer together than a frame land on the same one.
+            if self.last_index == Some(index) {
+                continue;
+            }
+            self.last_index = Some(index);
+            return Ok(Some(Frame {
+                image: video.picture()?,
+                time,
+                index,
+            }));
+        }
+    }
+}
+
+impl Iterator for Frames {
+    type Item = Result<Frame, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let item = self.advance().transpose();
+        self.done = !matches!(item, Some(Ok(_)));
+        item
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A `frames`-frame 4:4:4 Y4M clip at `fps`, whose frame n has luma `luma(n, x)` in
+    /// column x. Y4M needs no encoder, so these tests need none either.
+    fn clip(
+        width: usize,
+        height: usize,
+        frames: usize,
+        fps: u32,
+        luma: impl Fn(usize, usize) -> u8,
+    ) -> Vec<u8> {
+        let mut data = format!("YUV4MPEG2 W{width} H{height} F{fps}:1 Ip A1:1 C444\n").into_bytes();
+        for frame in 0..frames {
+            data.extend_from_slice(b"FRAME\n");
+            for _ in 0..height {
+                data.extend((0..width).map(|x| luma(frame, x)));
+            }
+            data.extend(vec![128; width * height * 2]);
+        }
+        data
+    }
+
+    fn write(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    /// `frames` frames at `fps`, frame n flat at luma 16 + 2n so each can be told apart.
+    fn numbered(dir: &tempfile::TempDir, frames: usize, fps: u32) -> Video {
+        let path = write(
+            dir,
+            "numbered.y4m",
+            &clip(16, 8, frames, fps, |n, _| 16 + 2 * n as u8),
+        );
+        Video::open(&path).unwrap()
+    }
+
+    /// Which frame of `numbered` this is, by its brightness.
+    fn which(frame: &Frame) -> u64 {
+        // Limited-range luma 16 + 2n expands to about 2.33n full-range grey.
+        (f64::from(frame.image.get_pixel(0, 0)[0]) / (255.0 / 219.0) / 2.0).round() as u64
+    }
+
+    fn taken(video: Video, selection: Selection) -> Vec<(u64, u64, f64)> {
+        video
+            .frames(selection)
+            .map(|f| f.map(|f| (f.index, which(&f), f.time)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn all_yields_every_frame_with_its_number_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = numbered(&dir, 10, 10);
+        assert_eq!(video.frame_rate(), 10.0);
+        let frames = taken(video, Selection::All);
+        assert_eq!(frames.len(), 10);
+        for (n, &(index, content, time)) in frames.iter().enumerate() {
+            assert_eq!((index, content), (n as u64, n as u64));
+            assert!((time - n as f64 / 10.0).abs() < 1e-9, "{time}");
+        }
+    }
+
+    #[test]
+    fn times_take_the_frame_showing_then_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // 0.35 s falls inside frame 3 (0.3-0.4 s); past the end is nothing.
+        let frames = taken(
+            numbered(&dir, 10, 10),
+            Selection::Times(vec![0.9, 0.35, 0.0, 5.0]),
+        );
+        let indices: Vec<_> = frames.iter().map(|f| (f.0, f.1)).collect();
+        assert_eq!(indices, [(0, 0), (3, 3), (9, 9)]);
+    }
+
+    #[test]
+    fn frame_numbers_and_steps_pick_those_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = taken(numbered(&dir, 10, 10), Selection::Frames(vec![7, 2, 7]));
+        assert_eq!(frames.iter().map(|f| f.1).collect::<Vec<_>>(), [2, 7]);
+        let frames = taken(numbered(&dir, 10, 10), Selection::Every(0.3));
+        assert_eq!(frames.iter().map(|f| f.1).collect::<Vec<_>>(), [0, 3, 6, 9]);
+    }
+
+    #[test]
+    fn long_steps_seek_and_still_land_on_the_right_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        // 12 s at 10 fps: every 3 s is past the seek threshold each time.
+        let frames = taken(numbered(&dir, 120, 10), Selection::Every(3.0));
+        let got: Vec<_> = frames.iter().map(|f| (f.0, f.1)).collect();
+        assert_eq!(got, [(0, 0), (30, 30), (60, 60), (90, 90)]);
+    }
+
+    #[test]
+    fn frame_at_decodes_the_frame_taken_at_that_time_again() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(numbered(&dir, 120, 10));
+        let path = dir.path().join("numbered.y4m");
+        let first = Video::open(&path)
+            .unwrap()
+            .frames(Selection::Times(vec![7.0]))
+            .next()
+            .unwrap()
+            .unwrap();
+        let again = frame_at(&path, first.time).unwrap();
+        assert_eq!((again.index, which(&again)), (70, 70));
+        assert_eq!(again.image, first.image);
+        assert!(frame_at(&path, 60.0).is_err());
+    }
+
+    #[test]
+    fn steps_under_a_frame_yield_each_frame_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = taken(numbered(&dir, 5, 10), Selection::Every(0.01));
+        assert_eq!(
+            frames.iter().map(|f| f.1).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn a_display_matrix_turns_the_picture_upright() {
+        // Left half dark, right half bright.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            &dir,
+            "halves.y4m",
+            &clip(64, 16, 1, 25, |_, x| if x < 32 { 32 } else { 200 }),
+        );
+        let video = Video::open(&path).unwrap();
+        // 90° counter-clockwise, as a phone's MOV/MP4 carries it: the left half ends up at
+        // the bottom.
+        unsafe {
+            let stream = *(*video.format).streams.add(video.stream as usize);
+            let params = &mut *(*stream).codecpar;
+            let side = av_packet_side_data_new(
+                &mut params.coded_side_data,
+                &mut params.nb_coded_side_data,
+                AV_PKT_DATA_DISPLAYMATRIX,
+                36,
+                0,
+            );
+            assert!(!side.is_null());
+            let matrix: [i32; 9] = [0, -65536, 0, 65536, 0, 0, 0, 0, 1 << 30];
+            ptr::copy_nonoverlapping(matrix.as_ptr(), (*side).data.cast(), 9);
+        }
+        let turned = video.frames(Selection::All).next().unwrap().unwrap().image;
+        assert_eq!(turned.dimensions(), (16, 64));
+        assert!(
+            turned.get_pixel(8, 0)[0] > 150,
+            "top is the bright right half"
+        );
+        assert!(
+            turned.get_pixel(8, 63)[0] < 80,
+            "bottom is the dark left half"
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_video_is_an_ffmpeg_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.mp4");
+        let junk = write(&dir, "junk.mp4", b"not a video at all");
+        for path in [missing, junk] {
+            let error = Video::open(&path).map(drop).unwrap_err();
+            assert!(error.starts_with("FFmpeg: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_colon_in_a_file_name_is_not_a_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "take:2.y4m", &clip(16, 8, 1, 25, |_, _| 100));
+        // Windows forbids ':' in names; elsewhere this must open the file itself.
+        if path.exists() {
+            assert!(Video::open(&path).is_ok());
+        }
+    }
+
+    #[test]
+    fn labels_sort_by_time_and_carry_the_frame_number() {
+        let frame = |time, index| Frame {
+            image: RgbaImage::new(1, 1),
+            time,
+            index,
+        };
+        assert_eq!(frame(83.456, 2075).label(), "t00-01-23.456_f002075");
+        assert_eq!(frame(3723.0, 7).label(), "t01-02-03.000_f000007");
+        assert_eq!(frame(-1.0, 0).label(), "t00-00-00.000_f000000");
+    }
+
+    #[test]
+    fn video_extensions_are_recognised_in_any_case() {
+        assert!(is_video_path(Path::new("a/clip.MP4")));
+        assert!(is_video_path(Path::new("clip.mkv")));
+        assert!(!is_video_path(Path::new("photo.jpg")));
+        assert!(!is_video_path(Path::new("mp4")));
+    }
+}

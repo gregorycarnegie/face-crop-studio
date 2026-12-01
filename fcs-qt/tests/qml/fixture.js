@@ -4,6 +4,7 @@
 var data = {
   "imageFilter": "Images (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff *.avif *.dng *.cr2 *.cr3 *.nef *.arw *.rw2 *.orf *.raf *.srw *.pef *.heic *.heif *.hif)",
   "mappingFilter": "Mapping files (*.csv *.tsv *.xlsx *.xls *.xlsm *.ods *.parquet *.pq *.db *.sqlite *.sqlite3)",
+  "mediaFilter": "Photos and videos (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff *.avif *.dng *.cr2 *.cr3 *.nef *.arw *.rw2 *.orf *.raf *.srw *.pef *.heic *.heif *.hif *.mp4 *.m4v *.mov *.mkv *.webm *.avi *.wmv *.flv *.mpg *.mpeg *.ts *.mts *.m2ts *.3gp *.ogv *.y4m)",
   "presets": [
     {
       "height": 400,
