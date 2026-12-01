@@ -13,6 +13,8 @@ on:
       - "fcs-utils/**"
       - "fcs-base/**"
       - "fcs-mapping/**"
+      - "fcs-video/**"
+      - "tools/build-ffmpeg.zig"
       - "assets/**"
       - "installer/**"
       - "Cargo.lock"
@@ -179,20 +181,20 @@ jobs:
       - name: Test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./fcs-qt/dev.ps1 test
+        run: ./fcs-qt/dev.ps1 test --locked
 
       - name: Clippy (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./fcs-qt/dev.ps1 clippy --all-targets '--' -D warnings
+        run: ./fcs-qt/dev.ps1 clippy --locked --all-targets '--' -D warnings
 
       - name: Test (macOS / Linux)
         if: runner.os != 'Windows'
-        run: ./fcs-qt/dev.sh test
+        run: ./fcs-qt/dev.sh test --locked
 
       - name: Clippy (macOS / Linux)
         if: runner.os != 'Windows'
-        run: ./fcs-qt/dev.sh clippy --all-targets -- -D warnings
+        run: ./fcs-qt/dev.sh clippy --locked --all-targets -- -D warnings
 
       # Fails on errors only: qmllint exits 0 on warnings, and the expected ones are
       # "unqualified access" to Studio, the Rust singleton it cannot see.

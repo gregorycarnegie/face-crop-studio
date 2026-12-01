@@ -68,7 +68,7 @@ mod tensor;
 pub mod wgsl;
 
 pub use crate::{
-    face_cropper::{RedEye, crop_face_from_image, eye_positions, rotate_photo},
+    face_cropper::{RedEye, crop_face_center, crop_face_from_image, eye_positions, rotate_photo},
     framing::{CropFraming, CropRegion, calculate_crop_region},
     presets::{CropPreset, preset_by_name, standard_presets},
 };

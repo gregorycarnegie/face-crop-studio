@@ -15,10 +15,12 @@ use fcs_base::{
     create_gpu_pipeline, gpu_readback, gpu_uniforms, storage_buffer_entry, uniform_buffer_entry,
 };
 
-gpu_uniforms!(BackgroundBlurUniforms, 1, {
+gpu_uniforms!(BackgroundBlurUniforms, 3, {
     width: u32,
     height: u32,
     mask_size: f32,
+    center_x: f32,
+    center_y: f32,
 });
 
 /// GPU blending of a sharp foreground and an already-blurred background.
@@ -68,6 +70,20 @@ impl GpuBackgroundBlur {
         blurred: &DynamicImage,
         mask_size: f32,
     ) -> Result<DynamicImage> {
+        self.blend_at(sharp, blurred, mask_size, (0.5, 0.5))
+    }
+
+    /// Blend matching-size images using a soft ellipse anchored at normalized `center` (`0.0..=1.0`).
+    ///
+    /// `mask_size` scales the ellipse radii relative to half the image dimensions and is
+    /// clamped to `0.3..=1.0`. Pixels near `center` stay sharp while pixels outside are blurred.
+    pub fn blend_at(
+        &self,
+        sharp: &DynamicImage,
+        blurred: &DynamicImage,
+        mask_size: f32,
+        center: (f32, f32),
+    ) -> Result<DynamicImage> {
         let sharp_rgba = sharp.to_rgba8();
         let blur_rgba = blurred.to_rgba8();
         let (width, height) = sharp_rgba.dimensions();
@@ -77,6 +93,8 @@ impl GpuBackgroundBlur {
         }
 
         let mask_size = mask_size.clamp(0.3, 1.0);
+        let center_x = center.0.clamp(0.0, 1.0);
+        let center_y = center.1.clamp(0.0, 1.0);
         let sharp_u32 = pack_rgba_pixels(sharp_rgba.as_raw());
         let blur_u32 = pack_rgba_pixels(blur_rgba.as_raw());
 
@@ -100,7 +118,9 @@ impl GpuBackgroundBlur {
             width,
             height,
             mask_size,
-            __padding: [0; 1],
+            center_x,
+            center_y,
+            __padding: [0; 3],
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("background_blur_uniforms"),
@@ -303,5 +323,33 @@ mod tests {
         // Out of range on both sides: mask_size clamps to 0.3 / 1.0.
         let result = blurrer.blend(&sharp, &blurred, mask).expect("blend");
         assert_plausible_output(&result, &sharp, "blend (clamped mask)");
+    }
+
+    #[test]
+    fn blend_at_keeps_an_off_centre_subject_sharp_and_blurs_the_middle() {
+        let Some(ctx) = test_context() else {
+            eprintln!("Skipping background_blur off-centre test: no GPU");
+            return;
+        };
+        let blurrer = GpuBackgroundBlur::new(ctx).expect("init");
+        let sharp =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(33, 33, image::Rgba([255, 0, 0, 255])));
+        let blurred =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(33, 33, image::Rgba([0, 0, 255, 255])));
+
+        let result = blurrer
+            .blend_at(&sharp, &blurred, 0.35, (0.15, 0.85))
+            .expect("blend_at");
+        let out = result.to_rgba8();
+        let subject = out.get_pixel(5, 28);
+        let middle = out.get_pixel(16, 16);
+        assert!(
+            subject[0] > subject[2],
+            "off-centre subject should stay sharp, got {subject:?}"
+        );
+        assert!(
+            middle[2] > middle[0],
+            "middle background should be blurred when face is off-centre, got {middle:?}"
+        );
     }
 }

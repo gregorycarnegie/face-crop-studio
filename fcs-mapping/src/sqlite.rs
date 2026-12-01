@@ -84,12 +84,15 @@ pub(super) fn prepare_guarded<'c>(
     if let Ok(mut slot) = denied.lock() {
         *slot = None;
     }
-    conn.prepare(sql).map_err(
-        |err| match denied.lock().ok().and_then(|slot| slot.clone()) {
+    conn.prepare(sql).map_err(|err| {
+        if matches!(err, rusqlite::Error::MultipleStatement) {
+            return anyhow!("custom SQL queries must contain a single statement");
+        }
+        match denied.lock().ok().and_then(|slot| slot.clone()) {
             Some(action) => anyhow!("custom SQL queries may only read; SQLite refused {action}"),
             None => anyhow::Error::new(err).context("failed to prepare the SQL query"),
-        },
-    )
+        }
+    })
 }
 
 pub(super) fn table_sqlite_internal(
@@ -183,25 +186,26 @@ pub(super) fn quote_identifier(name: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Reject a user-supplied query that is not a single SELECT.
+/// Reject a user-supplied query that does not start with a read query keyword (`SELECT` or `WITH`).
 ///
-/// This is not what makes the query read-only — [`open_guarded`]'s authorizer is. It
-/// rejects the two shapes that would otherwise be silently misread: `prepare` compiles the
-/// first statement and ignores any tail, so a trailing statement would vanish rather than
-/// run, and a non-SELECT would come back with no columns rather than an error.
+/// This is not what makes the query read-only — [`open_guarded`]'s authorizer is, and
+/// [`prepare_guarded`] maps `rusqlite::Error::MultipleStatement` so multi-statement queries are
+/// rejected by SQLite's own lexer while trailing `;` and `;` inside string literals remain valid.
 fn validate_sql_query(query: &str) -> Result<()> {
     let normalized = query.trim().to_ascii_uppercase();
 
     anyhow::ensure!(
-        normalized.starts_with("SELECT"),
-        "custom SQL queries must begin with SELECT"
-    );
-
-    // Reject statement separators (prevents multi-statement injection).
-    anyhow::ensure!(
-        !query.contains(';'),
-        "custom SQL queries must not contain semicolons"
+        starts_with_keyword(&normalized, "SELECT") || starts_with_keyword(&normalized, "WITH"),
+        "custom SQL queries must begin with SELECT or WITH"
     );
 
     Ok(())
+}
+
+fn starts_with_keyword(upper: &str, keyword: &str) -> bool {
+    upper.strip_prefix(keyword).is_some_and(|rest| {
+        rest.bytes()
+            .next()
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
+    })
 }

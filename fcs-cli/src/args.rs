@@ -368,7 +368,7 @@ impl DetectArgs {
 }
 
 fn parse_video_time(text: &str) -> Result<f64, String> {
-    fcs_video::parse_time(text)
+    fcs_video::parse_time(text).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

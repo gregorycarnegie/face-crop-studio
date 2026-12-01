@@ -64,6 +64,7 @@ pub use atomic_write::write_atomically;
 pub use config::apply_preset;
 pub use enhance::{
     EnhancementRuntime, EnhancementSettings, FinishedCrop, WgpuEnhancer, apply_enhancements,
+    apply_enhancements_with_focus,
 };
 pub use image_utils::{
     SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_path, load_image, load_image_raw,

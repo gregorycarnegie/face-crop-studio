@@ -6,10 +6,18 @@ publish = false
 license = "MIT OR Apache-2.0"
 description = "Face Crop Studio — Qt Quick desktop app (Qt Bridge for Rust)."
 
-# Standalone, not a workspace member: it needs Qt 6.10+ with qmake on PATH, which the CI
-# runners do not have, and CI builds with `--workspace`. Build with
-# `cargo run --manifest-path fcs-qt/Cargo.toml`.
+# Standalone, not a workspace member: it needs Qt 6.10+ (6.12+ on macOS arm64 with current
+# Xcode clang) with qmake on PATH, which the CI runners do not have, and CI builds with
+# `--workspace`. Build with `./fcs-qt/dev.ps1` or `cargo run --manifest-path fcs-qt/Cargo.toml`.
 [workspace]
+
+# Mirror the root `[workspace.lints]` policy since standalone crates cannot inherit it.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [dependencies]
 anyhow = "1.0.105"

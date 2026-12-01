@@ -10,6 +10,13 @@ cargo-fuzz = true
 # Compile the actual parser sources without the application/GPU/native codec graph.
 [workspace]
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
 [dependencies]
 # Not workspace-inherited (see above); keep in step with the root [workspace.dependencies].
 anyhow = "1.0.105"

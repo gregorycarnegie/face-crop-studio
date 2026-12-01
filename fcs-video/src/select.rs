@@ -58,10 +58,14 @@ impl Targets {
 }
 
 /// A time in seconds from `83.5`, `83.5s`, `1:23.5` or `01:01:23.500`.
-pub fn parse_time(text: &str) -> Result<f64, String> {
-    let text = text.trim();
-    let bad = || format!("not a time: {text:?} (use seconds like 83.5, or a time like 1:23.5)");
-    let mut parts = text.strip_suffix('s').unwrap_or(text).split(':').rev();
+pub fn parse_time(text: &str) -> Result<f64, crate::VideoError> {
+    let trimmed = text.trim();
+    let bad = || crate::VideoError::InvalidTime(trimmed.to_string());
+    let mut parts = trimmed
+        .strip_suffix('s')
+        .unwrap_or(trimmed)
+        .split(':')
+        .rev();
     let seconds: f64 = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
     let mut total = seconds;
     for (unit, part) in [60.0, 3600.0].into_iter().zip(&mut parts) {

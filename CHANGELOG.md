@@ -23,6 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (LLVM's clang-cl on Windows, nasm on Linux and macOS). Release archives carry FFmpeg's
   licences, and each release has its exact native sources as a `-native-sources.tar.gz` asset.
 
+### Fixed
+
+- `fcs-qt` now shares a single `wgpu` device between `FaceDetector` and `EnhancementRuntime`
+  instead of opening two devices at startup, and omits the GPU adapter name from the status pill
+  when the detector selects `cpu-graph`.
+- Exporting video frames in `fcs-qt` now decodes each video sequentially in a single forward
+  pass (`Video::frame_at` on a shared decoder) instead of reopening the container and seeking
+  per frame across worker threads.
+- Portrait background blur now anchors its sharp ellipse on the projected face centre in crop
+  coordinates (`fcs_core::crop_face_center`), keeping off-centre faces (Rule of Thirds, custom
+  offsets, and eye-line rotation) sharp across CPU, WESL GPU, and CUDA backends.
+- Custom SQLite mapping queries now accept trailing semicolons, semicolons inside string
+  literals, and read-only `WITH` CTEs while rejecting multi-statement queries through SQLite's
+  statement compiler.
+- `fcs-video` now returns structured `VideoError` values, strips Windows `\\?\` verbatim
+  prefixes on local and UNC `file:` URLs, and preserves raw non-UTF-8 `OsStr` paths on Unix.
+
 ## [3.1.0] - 2026-11-30
 
 ### Changed

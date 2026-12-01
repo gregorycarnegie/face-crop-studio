@@ -48,7 +48,7 @@ pub(crate) fn process_video(
                     break;
                 }
             }
-            Ok::<_, String>(())
+            Ok::<_, fcs_video::VideoError>(())
         });
         let results: Vec<ImageDetections> = decoded
             .into_iter()

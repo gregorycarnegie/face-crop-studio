@@ -1228,28 +1228,33 @@ fn sqlite_blob_column_is_encoded_as_base64() {
 }
 
 #[test]
-fn sqlite_mapping_rejects_non_select_queries_and_semicolons() {
+fn sqlite_mapping_rejects_non_select_queries_and_multiple_statements() {
     let dir = tempdir().unwrap();
     let path = write_sqlite(
         dir.path(),
         "mapping.db",
         r#"
             CREATE TABLE photos (source TEXT, output TEXT);
-            INSERT INTO photos VALUES ('a.jpg', 'out-a');
+            INSERT INTO photos VALUES ('a;b.jpg', 'out;a');
             "#,
     );
 
     let bad_cases = [
         ("DELETE FROM photos", "must begin with SELECT"),
         ("UPDATE photos SET output = 'x'", "must begin with SELECT"),
+        ("SELECTING FROM photos", "must begin with SELECT"),
         (
             "SELECT * FROM photos; DROP TABLE photos",
-            "must not contain semicolons",
+            "SQLite refused Delete",
         ),
-        // Not a keyword scan any more: a trailing DROP is simply not valid SQL, and SQLite
-        // says so while compiling it. Every statement that *would* write is already gone by
-        // the line above, which is why the authorizer never fires on this path — it is the
-        // guard for when it does.
+        (
+            "SELECT * FROM photos; SELECT * FROM photos",
+            "must contain a single statement",
+        ),
+        (
+            "WITH c AS (SELECT 1) DELETE FROM photos",
+            "SQLite refused Delete",
+        ),
         (
             "SELECT * FROM photos DROP",
             "failed to prepare the SQL query",
@@ -1272,6 +1277,24 @@ fn sqlite_mapping_rejects_non_select_queries_and_semicolons() {
             err.contains(expected),
             "unexpected error for {query}: {err}"
         );
+    }
+
+    // Trailing semicolons, semicolons inside string literals, and read-only CTEs are valid SQL.
+    for valid_query in [
+        "SELECT source, output FROM photos;",
+        "SELECT replace(source, ';', '_'), replace(output, ';', '-') FROM photos;",
+        "WITH c AS (SELECT source, output FROM photos) SELECT * FROM c;",
+    ] {
+        let preview = load_mapping_preview(
+            &path,
+            &MappingReadOptions {
+                format: Some(MappingFormat::Sqlite),
+                sql_query: Some(valid_query.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|err| panic!("expected {valid_query:?} to succeed: {err}"));
+        assert_eq!(preview.total_rows, 1);
     }
 }
 

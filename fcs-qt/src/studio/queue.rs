@@ -128,7 +128,7 @@ impl Studio {
         // Asked about once the photos are in: which frames to take.
         self.queue_videos(videos);
         if paths.is_empty() {
-            if self.mapping.is_none() && self.pending_videos.is_empty() {
+            if self.mapping.is_none() && !self.videos.has_pending() {
                 self.toast("No new supported photos there".into(), String::new());
             }
             return;

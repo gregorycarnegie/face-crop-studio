@@ -1516,6 +1516,7 @@ dependencies = [
  "proptest",
  "rstest",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]

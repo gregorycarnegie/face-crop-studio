@@ -6,7 +6,9 @@ use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use image::{DynamicImage, RgbaImage};
 
 use super::{
-    EnhancementSettings, detail::apply_unsharp_with_preblur, red_eye::apply_red_eye_removal,
+    EnhancementSettings,
+    detail::{apply_background_blur_with_preblur_at, apply_unsharp_with_preblur},
+    red_eye::apply_red_eye_removal,
 };
 use crate::{
     gpu_filters::{GpuPixelAdjust, gaussian_blur::build_kernel},
@@ -99,11 +101,22 @@ impl CudaEnhancer {
         Ok(output)
     }
 
+    #[cfg(test)]
     pub fn apply(
         &self,
         image: &DynamicImage,
         settings: &EnhancementSettings,
         eyes: Option<&[RedEye]>,
+    ) -> Result<DynamicImage> {
+        self.apply_with_focus(image, settings, eyes, (0.5, 0.5))
+    }
+
+    pub fn apply_with_focus(
+        &self,
+        image: &DynamicImage,
+        settings: &EnhancementSettings,
+        eyes: Option<&[RedEye]>,
+        focus: (f32, f32),
     ) -> Result<DynamicImage> {
         if image.width() == 0 || image.height() == 0 {
             return Ok(image.clone());
@@ -199,17 +212,30 @@ impl CudaEnhancer {
                     height,
                     settings.background_blur_radius,
                 )?;
-                let mut output = stream.alloc_zeros::<u32>(len as usize)?;
-                stream
-                    .launch_builder(&self.kernels.background)
-                    .arg(&pixels)
-                    .arg(&blurred)
-                    .arg(&mut output)
-                    .arg(&width)
-                    .arg(&height)
-                    .arg(&settings.background_blur_mask_size.clamp(0.3, 1.0))
-                    .launch(config(len))?;
-                pixels = output;
+                let fx = focus.0.clamp(0.0, 1.0);
+                let fy = focus.1.clamp(0.0, 1.0);
+                if (fx - 0.5).abs() <= 1e-6 && (fy - 0.5).abs() <= 1e-6 {
+                    let mut output = stream.alloc_zeros::<u32>(len as usize)?;
+                    stream
+                        .launch_builder(&self.kernels.background)
+                        .arg(&pixels)
+                        .arg(&blurred)
+                        .arg(&mut output)
+                        .arg(&width)
+                        .arg(&height)
+                        .arg(&settings.background_blur_mask_size.clamp(0.3, 1.0))
+                        .launch(config(len))?;
+                    pixels = output;
+                } else {
+                    let sharp = Self::download(&stream, &pixels, width, height)?;
+                    let blurred = Self::download(&stream, &blurred, width, height)?;
+                    return Ok(apply_background_blur_with_preblur_at(
+                        &sharp,
+                        &blurred,
+                        settings.background_blur_mask_size,
+                        (fx, fy),
+                    ));
+                }
             }
         }
         Self::download(&stream, &pixels, width, height)

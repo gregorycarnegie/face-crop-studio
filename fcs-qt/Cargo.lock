@@ -1470,6 +1470,7 @@ dependencies = [
  "bindgen 0.73.2",
  "image",
  "pkg-config",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

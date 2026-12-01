@@ -1,6 +1,6 @@
 # Architecture Overview
 
-The Face Crop Studio workspace has five application crates and one development-only inference oracle. The desktop app, `fcs-qt`, sits beside it as a standalone crate, since it needs Qt.
+The Face Crop Studio workspace has six application crates and one development-only inference oracle. The desktop app, `fcs-qt`, sits beside it as a standalone crate, since it needs Qt.
 
 ```text
 Root Cargo.toml
@@ -8,6 +8,7 @@ Root Cargo.toml
 ├── fcs-core     # Detection, cropping, presets, ONNX integration
 ├── fcs-ort      # Development-only ONNX Runtime oracle
 ├── fcs-mapping  # Tabular input mappings
+├── fcs-video    # Video frame decoding over a statically linked FFmpeg 9.1
 ├── fcs-utils    # Shared config, quality scoring, enhancement & export helpers
 └── fcs-cli      # Command-line entry point and batch automation
 
@@ -17,7 +18,7 @@ fcs-qt/          # Qt Quick desktop application (own Cargo.toml; not a member)
 ## How the Crates Talk
 
 Dependencies point downward: the two front-ends depend on `fcs-core`,
-`fcs-utils` and `fcs-base`, `fcs-utils` depends on `fcs-core`, and both sit on `fcs-base`, the
+`fcs-utils`, `fcs-video`, `fcs-mapping` and `fcs-base`; `fcs-utils` depends on `fcs-core`, and both sit on `fcs-base`, the
 foundation that decodes no image files. `fcs-core` depends on `fcs-base` alone;
 its tests and examples also use `fcs-utils`, as a dev-dependency. Nothing depends back up toward the front-ends, so
 the detection/crop/enhance logic stays UI-agnostic and is exercised by both
@@ -31,12 +32,15 @@ graph TD
     utils["fcs-utils<br/><i>image loading, config, quality scoring,<br/>enhancement, export</i>"]
     base["fcs-base<br/><i>GPU device, CUDA runtime,<br/>telemetry, resizing, settings</i>"]
     mapping["fcs-mapping<br/><i>CSV/XLSX/Parquet/SQLite ingestion</i>"]
+    video["fcs-video<br/><i>static FFmpeg 9.1 frame decoder</i>"]
 
     cli --> core
     cli --> mapping
+    cli --> video
     cli -->|features: webcam| utils
     gui --> core
     gui --> mapping
+    gui --> video
     gui -->|features: webcam| utils
     cli --> base
     gui --> base
@@ -50,10 +54,11 @@ graph TD
 | `fcs-base` | — | Foundation: the `wgpu` device, buffer pool and profiler, the CUDA runtime, telemetry, colours, points, CPU resizing, data-file paths, and the detection and GPU settings. |
 | `fcs-utils` | `fcs-core`, `fcs-base` | App layer: image loading, config structs, Laplacian quality scoring, CPU+GPU enhancement, and output encoders. |
 | `fcs-mapping` | — | Tabular ingestion: reads CSV, Excel, Parquet, and SQLite tables into source/output path pairs. Depends on nothing else in the workspace. |
+| `fcs-video` | — | Video decoding: decodes upright RGBA frames by timestamp, frame index, interval, or full stream over statically linked FFmpeg 9.1. |
 | `fcs-core` | `fcs-base` | Detection and geometry: WGSL and built-in CPU inference, decoding, `calculate_crop_region`. |
 | `fcs-ort` | — | Development-only ONNX Runtime bindings for parity tests and benchmarks. |
-| `fcs-cli` | `fcs-core`, `fcs-utils`, `fcs-base`, `fcs-mapping` | Synchronous batch front-end with GPU auto-detection and a shared enhancement/shape-mask context. |
-| `fcs-qt` | `fcs-core`, `fcs-utils`, `fcs-base`, `fcs-mapping` | Desktop front-end on Qt Quick (Qt Bridge for Rust); runs detection and export on worker threads and hands results back to the Qt thread. Standalone crate. |
+| `fcs-cli` | `fcs-core`, `fcs-utils`, `fcs-base`, `fcs-mapping`, `fcs-video` | Synchronous batch front-end with GPU auto-detection and a shared detection/enhancement/shape-mask context. |
+| `fcs-qt` | `fcs-core`, `fcs-utils`, `fcs-base`, `fcs-mapping`, `fcs-video` | Desktop front-end on Qt Quick (Qt Bridge for Rust); shares one GPU context across detection and enhancement, and runs detection and export on worker threads. Standalone crate. |
 
 This document focuses on the crop calculation pipeline introduced in Phase 4 and extended through Phase 9.
 

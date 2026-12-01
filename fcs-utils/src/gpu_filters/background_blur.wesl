@@ -7,7 +7,11 @@ struct BackgroundBlurUniforms {
     width : u32,
     height : u32,
     mask_size : f32,
-    _pad : f32,
+    center_x : f32,
+    center_y : f32,
+    _pad0 : f32,
+    _pad1 : f32,
+    _pad2 : f32,
 };
 
 @group(0) @binding(0)
@@ -42,9 +46,13 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     let idx = y * params.width + x;
     let sharp = vec2<f32>(f32(x), f32(y));
-    let half = vec2<f32>(f32(params.width) * 0.5, f32(params.height) * 0.5);
-    let radii = half * params.mask_size;
-    let blend = compute_blend(sharp - half, radii);
+    let dims = vec2<f32>(f32(params.width), f32(params.height));
+    let center = vec2<f32>(
+        dims.x * clamp(params.center_x, 0.0, 1.0),
+        dims.y * clamp(params.center_y, 0.0, 1.0),
+    );
+    let radii = dims * 0.5 * params.mask_size;
+    let blend = compute_blend(sharp - center, radii);
 
     let sharp_px = unpack_pixel(sharp_pixels[idx]);
     let blur_px = unpack_pixel(blur_pixels[idx]);

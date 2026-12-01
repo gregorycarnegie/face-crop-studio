@@ -197,6 +197,31 @@ pub fn eye_positions(
         .collect()
 }
 
+/// Center of `detection`'s face box in normalized `[0.0, 1.0]` output-crop coordinates,
+/// after crop framing and optional eye-line alignment.
+///
+/// Used by portrait background blur so off-center framing (Rule of Thirds, custom offsets)
+/// anchors the sharp ellipse on the subject rather than hardcoding `(0.5, 0.5)`.
+pub fn crop_face_center(
+    detection: &Detection,
+    img_w: u32,
+    img_h: u32,
+    settings: &CropFraming,
+) -> (f32, f32) {
+    let region = calculate_crop_region(img_w, img_h, detection.bbox, settings);
+    let w = region.width.max(1) as f32;
+    let h = region.height.max(1) as f32;
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let (sin, cos) = eye_line_angle(detection, settings).map_or((0.0, 1.0), f32::sin_cos);
+    let center = detection.bbox.center();
+    let px = center.x - region.x as f32 - half_w;
+    let py = center.y - region.y as f32 - half_h;
+    let rx = cos * px + sin * py + half_w;
+    let ry = cos * py - sin * px + half_h;
+    ((rx / w).clamp(0.0, 1.0), (ry / h).clamp(0.0, 1.0))
+}
+
 /// `region` cut out of `img`, with `fill` wherever it runs past the image.
 fn padded_canvas(img: &DynamicImage, region: &CropRegion, fill: Rgba<u8>) -> RgbaImage {
     let (img_w, img_h) = img.dimensions();
@@ -1217,6 +1242,57 @@ mod tests {
             (eyes[0].radius - 4.0).abs() < 1e-3,
             "radius should sit on the floor, got {}",
             eyes[0].radius
+        );
+    }
+
+    #[test]
+    fn crop_face_center_tracks_positioning_modes_and_eye_rotation() {
+        let bbox = BoundingBox {
+            x: 400.0,
+            y: 400.0,
+            width: 200.0,
+            height: 200.0,
+        };
+        let mut detection = detection_at(bbox);
+        detection.landmarks[0] = Some(crate::postprocess::Landmark { x: 450.0, y: 460.0 });
+        detection.landmarks[1] = Some(crate::postprocess::Landmark { x: 550.0, y: 500.0 });
+
+        let center_framing = CropFraming {
+            output_width: 400,
+            output_height: 400,
+            face_height_pct: 50.0,
+            positioning_mode: fcs_base::PositioningMode::Center,
+            ..Default::default()
+        };
+        let (cx, cy) = crop_face_center(&detection, 1000, 1000, &center_framing);
+        assert!((cx - 0.5).abs() < 1e-3 && (cy - 0.5).abs() < 1e-3);
+
+        let thirds_framing = CropFraming {
+            positioning_mode: fcs_base::PositioningMode::RuleOfThirds,
+            ..center_framing.clone()
+        };
+        let (tx, ty) = crop_face_center(&detection, 1000, 1000, &thirds_framing);
+        assert!((tx - 0.5).abs() < 1e-3, "tx={tx}");
+        assert!((ty - 2.0 / 3.0).abs() < 1e-2, "ty={ty}");
+
+        let custom_framing = CropFraming {
+            positioning_mode: fcs_base::PositioningMode::Custom,
+            horizontal_offset: 0.5,
+            vertical_offset: -0.5,
+            ..center_framing.clone()
+        };
+        let (ox, oy) = crop_face_center(&detection, 1000, 1000, &custom_framing);
+        assert!((ox - 0.25).abs() < 1e-2 && (oy - 0.75).abs() < 1e-2);
+
+        let rotated = CropFraming {
+            eye_line_align: true,
+            ..thirds_framing
+        };
+        let (rx, _) = crop_face_center(&detection, 1000, 1000, &rotated);
+        // Rotating an off-center face around the crop center moves its horizontal coordinate.
+        assert!(
+            (rx - 0.5).abs() > 0.02,
+            "expected rotation shift, got rx={rx}"
         );
     }
 }

@@ -31,6 +31,7 @@ impl CliGpuRuntime {
     }
 
     /// Enhance, score, then shape and fill: the order every front-end exports in.
+    #[cfg(test)]
     pub fn finish_crop(
         &self,
         crop: DynamicImage,
@@ -38,8 +39,20 @@ impl CliGpuRuntime {
         enhancement: Option<&EnhancementSettings>,
         eyes: Option<&[RedEye]>,
     ) -> FinishedCrop {
+        self.finish_crop_focused(crop, crop_settings, enhancement, eyes, (0.5, 0.5))
+    }
+
+    /// [`Self::finish_crop`] with portrait background blur anchored at normalized `focus`.
+    pub fn finish_crop_focused(
+        &self,
+        crop: DynamicImage,
+        crop_settings: &fcs_utils::config::CropSettings,
+        enhancement: Option<&EnhancementSettings>,
+        eyes: Option<&[RedEye]>,
+        focus: (f32, f32),
+    ) -> FinishedCrop {
         self.enhancement
-            .finish_crop(crop, crop_settings, enhancement, eyes)
+            .finish_crop_focused(crop, crop_settings, enhancement, eyes, focus)
     }
 }
 

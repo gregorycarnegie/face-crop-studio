@@ -3,14 +3,22 @@
 use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
 use rayon::prelude::*;
 
-/// Apply background blur with centered elliptical mask (portrait mode effect).
-///
-/// Blurs the background while keeping a centered elliptical region (the face) sharp.
-/// Creates a professional portrait look similar to smartphone portrait mode.
+/// Apply background blur with centered elliptical mask (portrait vignette effect).
+#[cfg(test)]
 pub(super) fn apply_background_blur(
     img: &DynamicImage,
     radius: f32,
     mask_size: f32,
+) -> DynamicImage {
+    apply_background_blur_at(img, radius, mask_size, (0.5, 0.5))
+}
+
+/// Apply background blur with an elliptical mask anchored at normalized `center` (`0.0..=1.0`).
+pub(super) fn apply_background_blur_at(
+    img: &DynamicImage,
+    radius: f32,
+    mask_size: f32,
+    center: (f32, f32),
 ) -> DynamicImage {
     if radius <= 0.0 {
         return img.clone();
@@ -19,23 +27,47 @@ pub(super) fn apply_background_blur(
     // fast_blur is a linear-time box-blur approximation of the Gaussian; at
     // portrait-blur radii it is visually indistinguishable and far cheaper.
     let blurred = image::imageops::fast_blur(&sharp, radius);
-    DynamicImage::ImageRgba8(background_blur_from_rgba(&sharp, &blurred, mask_size))
+    DynamicImage::ImageRgba8(background_blur_from_rgba_at(
+        &sharp, &blurred, mask_size, center,
+    ))
 }
 
+#[cfg(test)]
 pub(super) fn apply_background_blur_with_preblur(
     img: &DynamicImage,
     blurred: &DynamicImage,
     mask_size: f32,
 ) -> DynamicImage {
-    let sharp = img.to_rgba8();
-    let blurred = blurred.to_rgba8();
-    DynamicImage::ImageRgba8(background_blur_from_rgba(&sharp, &blurred, mask_size))
+    apply_background_blur_with_preblur_at(img, blurred, mask_size, (0.5, 0.5))
 }
 
+pub(super) fn apply_background_blur_with_preblur_at(
+    img: &DynamicImage,
+    blurred: &DynamicImage,
+    mask_size: f32,
+    center: (f32, f32),
+) -> DynamicImage {
+    let sharp = img.to_rgba8();
+    let blurred = blurred.to_rgba8();
+    DynamicImage::ImageRgba8(background_blur_from_rgba_at(
+        &sharp, &blurred, mask_size, center,
+    ))
+}
+
+#[cfg(test)]
 pub(super) fn background_blur_from_rgba(
     sharp: &RgbaImage,
     blurred: &RgbaImage,
     mask_size: f32,
+) -> RgbaImage {
+    background_blur_from_rgba_at(sharp, blurred, mask_size, (0.5, 0.5))
+}
+
+pub(super) fn background_blur_from_rgba_at(
+    sharp: &RgbaImage,
+    blurred: &RgbaImage,
+    mask_size: f32,
+    center: (f32, f32),
 ) -> RgbaImage {
     let (w, h) = sharp.dimensions();
     if blurred.dimensions() != (w, h) {
@@ -45,8 +77,8 @@ pub(super) fn background_blur_from_rgba(
         return sharp.clone();
     }
 
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.5;
+    let cx = w as f32 * center.0.clamp(0.0, 1.0);
+    let cy = h as f32 * center.1.clamp(0.0, 1.0);
     let mask_size = mask_size.clamp(0.3, 1.0);
     let rx = (w as f32 * 0.5) * mask_size;
     let ry = (h as f32 * 0.5) * mask_size;

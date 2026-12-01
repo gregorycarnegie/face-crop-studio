@@ -9,6 +9,7 @@ use std::{
 };
 
 use image::RgbaImage;
+use thiserror::Error;
 
 #[allow(warnings, clippy::all, clippy::pedantic, unsafe_op_in_unsafe_fn)]
 mod ffi {
@@ -20,6 +21,36 @@ mod select;
 use ffi::*;
 use geometry::{MAX_PIXELS, Orientation, orient, seconds};
 pub use select::{Selection, parse_time};
+
+/// Errors produced while opening, seeking, decoding, or parsing times for a video.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum VideoError {
+    #[error("FFmpeg: {0}")]
+    Ffmpeg(String),
+    #[error("FFmpeg allocation failed")]
+    AllocationFailed,
+    #[error("FFmpeg decoder allocation failed")]
+    DecoderAllocationFailed,
+    #[error("video path contains a NUL")]
+    InteriorNul,
+    #[error("video path is not valid UTF-8")]
+    InvalidPath,
+    #[error("FFmpeg requested input after end of stream")]
+    UnexpectedAgainAfterEof,
+    #[error("invalid video dimensions")]
+    InvalidDimensions,
+    #[error("video frame is too large")]
+    FrameTooLarge,
+    #[error("video frame size mismatch")]
+    FrameSizeMismatch,
+    #[error("no frame at {0:.3} s")]
+    NoFrameAt(f64),
+    #[error("not a time: {0:?} (use seconds like 83.5, or a time like 1:23.5)")]
+    InvalidTime(String),
+}
+
+/// Alias for results returned by `fcs-video`.
+pub type Result<T> = std::result::Result<T, VideoError>;
 
 /// File extensions offered as videos. FFmpeg probes the content, so this only decides
 /// which inputs are treated as video rather than as images.
@@ -83,17 +114,53 @@ pub struct Video {
 // one thread at a time; `&mut self` on every call keeps it to one.
 unsafe impl Send for Video {}
 
-fn check(code: c_int) -> Result<c_int, String> {
+fn check(code: c_int) -> Result<c_int> {
     if code >= 0 {
         return Ok(code);
     }
     let mut message = [0; 256];
     unsafe {
         av_strerror(code, message.as_mut_ptr(), message.len());
-        Err(format!(
-            "FFmpeg: {}",
-            CStr::from_ptr(message.as_ptr()).to_string_lossy()
+        Err(VideoError::Ffmpeg(
+            CStr::from_ptr(message.as_ptr())
+                .to_string_lossy()
+                .into_owned(),
         ))
+    }
+}
+
+/// Encode `path` as an explicit `file:` URL for FFmpeg so colons in file names are never
+/// mistaken for a protocol scheme.
+///
+/// On Unix, raw `OsStr` bytes are preserved without requiring valid UTF-8. On Windows,
+/// FFmpeg's `win32_open` converts UTF-8 to UTF-16 internally, and extended-length `\\?\`
+/// prefixes from `std::path::absolute` are stripped so `file:` opens local and UNC paths.
+fn encode_file_url(path: &Path) -> Result<CString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = path.as_os_str().as_bytes();
+        let mut url = Vec::with_capacity(b"file:".len() + raw.len());
+        url.extend_from_slice(b"file:");
+        url.extend_from_slice(raw);
+        CString::new(url).map_err(|_| VideoError::InteriorNul)
+    }
+    #[cfg(not(unix))]
+    {
+        let text = path.to_str().ok_or(VideoError::InvalidPath)?;
+        let normalized = strip_windows_verbatim(text);
+        CString::new(format!("file:{normalized}")).map_err(|_| VideoError::InteriorNul)
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn strip_windows_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else if let Some(local) = path.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(local)
+    } else {
+        std::borrow::Cow::Borrowed(path)
     }
 }
 
@@ -114,12 +181,8 @@ const MIN_SEEK_GAP: f64 = 2.0;
 impl Video {
     /// Open the video file at `path`. Only the local file is read: no other protocol, and
     /// no playlist inside it reaching for the network.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let path = path.to_str().ok_or("video path is not valid UTF-8")?;
-        // FFmpeg takes anything before a colon for a protocol name, so a file called
-        // `take:2.mp4` would open something other than the file named. `file:` says which.
-        let input =
-            CString::new(format!("file:{path}")).map_err(|_| "video path contains a NUL")?;
+    pub fn open(path: &Path) -> Result<Self> {
+        let input = encode_file_url(path)?;
         // All pointers are either null or owned, including on partial failure.
         let mut video = Self {
             format: unsafe { avformat_alloc_context() },
@@ -142,7 +205,7 @@ impl Video {
             || video.scaled.is_null()
             || video.scaler.is_null()
         {
-            return Err("FFmpeg allocation failed".into());
+            return Err(VideoError::AllocationFailed);
         }
         let mut options = Options(ptr::null_mut());
         // Inherited by every nested open, so a playlist cannot point FFmpeg at the network.
@@ -176,7 +239,7 @@ impl Video {
             let stream = *(*video.format).streams.add(video.stream as usize);
             video.codec = avcodec_alloc_context3(decoder);
             if video.codec.is_null() {
-                return Err("FFmpeg decoder allocation failed".into());
+                return Err(VideoError::DecoderAllocationFailed);
             }
             check(avcodec_parameters_to_context(
                 video.codec,
@@ -222,7 +285,7 @@ impl Video {
 
     /// Decode the next presentation frame into `self.frame` and return its time, or None
     /// once the decoder is fully drained, including delayed B-frames.
-    fn decode(&mut self) -> Result<Option<f64>, String> {
+    fn decode(&mut self) -> Result<Option<f64>> {
         unsafe {
             loop {
                 let received = avcodec_receive_frame(self.codec, self.frame);
@@ -254,7 +317,7 @@ impl Video {
                     check(received)?;
                 }
                 if self.draining {
-                    return Err("FFmpeg requested input after end of stream".into());
+                    return Err(VideoError::UnexpectedAgainAfterEof);
                 }
                 loop {
                     let read = av_read_frame(self.format, self.packet);
@@ -277,7 +340,7 @@ impl Video {
     }
 
     /// Move to the keyframe at or before `time` seconds; the next decode starts there.
-    fn seek(&mut self, time: f64) -> Result<(), String> {
+    fn seek(&mut self, time: f64) -> Result<()> {
         let base = self.time_base();
         let ticks = self.start + (time * f64::from(base.den) / f64::from(base.num.max(1))) as i64;
         unsafe {
@@ -299,14 +362,14 @@ impl Video {
     }
 
     /// The frame `decode` last returned, as upright RGBA at full resolution.
-    fn picture(&mut self) -> Result<RgbaImage, String> {
+    fn picture(&mut self) -> Result<RgbaImage> {
         // Frame planes/strides come from FFmpeg, and remain alive throughout
         // scaling/copying. Output is an FFmpeg allocation too: its SIMD paths
         // require alignment/padding that a tightly packed Vec does not promise.
         unsafe {
             let frame = &*self.frame;
             if frame.width <= 0 || frame.height <= 0 {
-                return Err("invalid video dimensions".into());
+                return Err(VideoError::InvalidDimensions);
             }
             let stream = *(*self.format).streams.add(self.stream as usize);
             // A phone's MOV/MP4 carries its display matrix as stream side
@@ -334,7 +397,7 @@ impl Video {
             };
             let (width, height) = (frame.width, frame.height);
             if i64::from(width) * i64::from(height) > MAX_PIXELS {
-                return Err("video frame is too large".into());
+                return Err(VideoError::FrameTooLarge);
             }
             if (*self.scaled).width != width || (*self.scaled).height != height {
                 av_frame_unref(self.scaled);
@@ -362,8 +425,43 @@ impl Video {
                 (width, height)
             };
             RgbaImage::from_raw(out_width as u32, out_height as u32, rgba)
-                .ok_or_else(|| "video frame size mismatch".into())
+                .ok_or(VideoError::FrameSizeMismatch)
         }
+    }
+
+    /// Decode and return the upright RGBA frame showing at `time` seconds, reusing this open
+    /// decoder. Calling this in ascending `time` order decodes forward without reopening the
+    /// container or seeking within a keyframe interval.
+    pub fn frame_at(&mut self, time: f64) -> Result<Frame> {
+        if !time.is_finite() || time < 0.0 {
+            return Err(VideoError::NoFrameAt(time));
+        }
+        if self.duration().is_some_and(|d| time > d) {
+            return Err(VideoError::NoFrameAt(time));
+        }
+        let half = 0.5 / self.rate;
+        match self.current {
+            Some(from) if time < from - half => {
+                self.seek(time)?;
+            }
+            _ => {
+                let from = self.current.unwrap_or(0.0);
+                if time - from > MIN_SEEK_GAP.max(self.key_gap) {
+                    let _ = self.seek(time);
+                }
+            }
+        }
+        while self.current.is_none_or(|t| t < time - half) {
+            if self.decode()?.is_none() {
+                return Err(VideoError::NoFrameAt(time));
+            }
+        }
+        let actual = self.current.unwrap_or(time);
+        Ok(Frame {
+            image: self.picture()?,
+            time: actual,
+            index: self.index_at(actual),
+        })
     }
 
     /// The frames `selection` picks, in time order. Decoding stops at the first error.
@@ -380,11 +478,8 @@ impl Video {
 
 /// The frame showing at `time` seconds into the video at `path`: one frame decoded again
 /// later, from a seek to the keyframe before it.
-pub fn frame_at(path: &Path, time: f64) -> Result<Frame, String> {
-    Video::open(path)?
-        .frames(Selection::Times(vec![time]))
-        .next()
-        .unwrap_or_else(|| Err(format!("no frame at {time:.3} s")))
+pub fn frame_at(path: &Path, time: f64) -> Result<Frame> {
+    Video::open(path)?.frame_at(time)
 }
 
 impl Drop for Video {
@@ -411,7 +506,7 @@ pub struct Frames {
 }
 
 impl Frames {
-    fn advance(&mut self) -> Result<Option<Frame>, String> {
+    fn advance(&mut self) -> Result<Option<Frame>> {
         let video = &mut self.video;
         loop {
             let Some(target) = self.targets.get(self.next) else {
@@ -463,7 +558,7 @@ impl Frames {
 }
 
 impl Iterator for Frames {
-    type Item = Result<Frame, String>;
+    type Item = Result<Frame>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
@@ -644,7 +739,67 @@ mod tests {
         let junk = write(&dir, "junk.mp4", b"not a video at all");
         for path in [missing, junk] {
             let error = Video::open(&path).map(drop).unwrap_err();
-            assert!(error.starts_with("FFmpeg: "), "{error}");
+            assert!(matches!(error, VideoError::Ffmpeg(_)), "{error:?}");
+            assert!(error.to_string().starts_with("FFmpeg: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn decoder_frame_at_steps_forward_repeats_and_seeks_backward() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut video = numbered(&dir, 40, 10);
+        let f3 = video.frame_at(0.3).unwrap();
+        assert_eq!((f3.index, which(&f3)), (3, 3));
+        // Asking for the same timestamp again reuses the current frame without advancing.
+        let f3_again = video.frame_at(0.3).unwrap();
+        assert_eq!((f3_again.index, which(&f3_again)), (3, 3));
+        // Advancing forward within a GOP decodes forward without reopening.
+        let f7 = video.frame_at(0.7).unwrap();
+        assert_eq!((f7.index, which(&f7)), (7, 7));
+        // Stepping backward seeks and still lands on the right frame.
+        let f1 = video.frame_at(0.1).unwrap();
+        assert_eq!((f1.index, which(&f1)), (1, 1));
+        assert_eq!(
+            video.frame_at(-0.5).err(),
+            Some(VideoError::NoFrameAt(-0.5))
+        );
+        assert!(matches!(
+            video.frame_at(f64::NAN),
+            Err(VideoError::NoFrameAt(_))
+        ));
+        assert_eq!(
+            video.frame_at(99.0).err(),
+            Some(VideoError::NoFrameAt(99.0))
+        );
+    }
+
+    #[test]
+    fn file_urls_strip_windows_verbatim_prefixes_and_reject_interior_nuls() {
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\C:\Videos\clip.mp4").as_ref(),
+            r"C:\Videos\clip.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\nas\share\clip.mp4").as_ref(),
+            r"\\nas\share\clip.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\nas\share\clip.mp4").as_ref(),
+            r"\\nas\share\clip.mp4"
+        );
+        assert_eq!(
+            encode_file_url(Path::new("a\0b.mp4")),
+            Err(VideoError::InteriorNul)
+        );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw = Path::new(OsStr::from_bytes(b"/tmp/clip-\xff.mp4"));
+            assert_eq!(
+                encode_file_url(raw).unwrap().as_bytes(),
+                b"file:/tmp/clip-\xff.mp4"
+            );
         }
     }
 

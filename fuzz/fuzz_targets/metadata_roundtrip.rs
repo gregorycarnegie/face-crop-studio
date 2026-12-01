@@ -19,7 +19,9 @@ const NOT_TIFF: &[u8] = b"XX";
 /// The largest body a JPEG segment length (u16, counting itself) can describe.
 const MAX_SEGMENT_BODY: usize = u16::MAX as usize - 2;
 
-fuzz_target!(|input: (u8, Vec<(u8, Vec<u8>)>, Vec<u8>)| {
+type RoundtripInput = (u8, Vec<(u8, Vec<u8>)>, Vec<u8>);
+
+fuzz_target!(|input: RoundtripInput| {
     let (fill, others, payload) = input;
     jpeg_round_trip(usize::from(fill % 8), &others, &payload);
     png_round_trip(&others, &payload);

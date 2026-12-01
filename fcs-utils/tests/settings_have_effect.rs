@@ -17,10 +17,10 @@
 //! failure that actually kept happening -- a control wired to nothing at all.
 
 use fcs_base::PositioningMode;
-use fcs_core::{CropFraming, Detection, crop_face_from_image};
+use fcs_core::{CropFraming, Detection, crop_face_center, crop_face_from_image};
 use fcs_utils::{
     CropShape, ImageFormatHint, MetadataContext, OutputOptions, PngCompression, QualityFilter,
-    apply_enhancements, apply_shape_mask_dynamic,
+    apply_enhancements_with_focus, apply_shape_mask_dynamic,
     config::{AppSettings, MetadataMode},
     quality::Quality,
     save_dynamic_image,
@@ -77,7 +77,10 @@ fn baseline() -> AppSettings {
 /// Render a crop the way the front-ends do: geometry, then the shape mask, then enhancement.
 fn render(settings: &AppSettings) -> Vec<u8> {
     let core: CropFraming = (&settings.crop).into();
-    let mut shaped = crop_face_from_image(&source(), &detection(), &core);
+    let src = source();
+    let det = detection();
+    let focus = crop_face_center(&det, src.width(), src.height(), &core);
+    let mut shaped = crop_face_from_image(&src, &det, &core);
     apply_shape_mask_dynamic(
         &mut shaped,
         &settings.crop.shape,
@@ -85,7 +88,7 @@ fn render(settings: &AppSettings) -> Vec<u8> {
         settings.crop.vignette_intensity,
         settings.crop.vignette_color,
     );
-    apply_enhancements(&shaped, &(&settings.enhance).into(), None)
+    apply_enhancements_with_focus(&shaped, &(&settings.enhance).into(), None, focus)
         .to_rgba8()
         .into_raw()
 }

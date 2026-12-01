@@ -47,12 +47,13 @@ mod video;
 
 use camera::frame_faces;
 use engine::gpu_key;
-use export::{encode_report, write_report};
+use export::{encode_report, run_export_batch, write_report};
 use mapping::is_mapping_file;
 use preview::{Canvases, Renders, outline};
 use publish::{faces, file_name, photos, thumb_key};
 use queue::{History, clamped_box};
 use settings::merge;
+use video::Videos;
 
 enum Status {
     Queued,
@@ -232,12 +233,10 @@ pub struct Studio {
     /// Photos and videos together, the open dialog's first choice.
     media_filter: String,
     mapping_filter: String,
-    /// Videos dropped or opened, waiting for the user to say which frames to take.
-    pending_videos: Vec<PathBuf>,
+    /// Videos dropped or opened, plus the stop flag for videos currently being read.
+    videos: Videos,
     /// Videos whose frames are still arriving: the queue is not ready while any are.
     reading: i32,
-    /// Set to stop the videos being read now; clearing the queue replaces it.
-    video_stop: Arc<AtomicBool>,
     /// When frames last refreshed the whole queue: thousands arrive faster than QML can
     /// rebuild its list for each.
     queue_published: Instant,
@@ -340,9 +339,8 @@ impl Default for Studio {
                 DIALOGS_MATCH_CASE,
             ),
             mapping_filter: name_filter("Mapping files", MAPPING_EXTENSIONS, DIALOGS_MATCH_CASE),
-            pending_videos: Vec::new(),
+            videos: Videos::default(),
             reading: 0,
-            video_stop: Arc::new(AtomicBool::new(false)),
             queue_published: Instant::now(),
             shapes: fcs_utils::shape_catalogue()
                 .into_iter()
@@ -394,7 +392,7 @@ impl Drop for Studio {
     /// and camera threads hold the engine too, so joining the workers would not be enough (and
     /// would hang a close mid-export). The OS reclaims the device.
     fn drop(&mut self) {
-        self.video_stop.store(true, Ordering::Relaxed);
+        self.videos.stop_all();
         drop(self.gpu_work.write().unwrap_or_else(|e| e.into_inner()));
         if let Some(engine) = self.engine.take() {
             std::mem::forget(engine);
@@ -625,7 +623,7 @@ impl Studio {
     fn take_frames(&mut self, mode: String, value: String) -> String {
         match video::selection(&mode, &value) {
             Ok(selection) => {
-                for path in std::mem::take(&mut self.pending_videos) {
+                for path in self.videos.take_pending() {
                     self.read_video(path, selection.clone());
                 }
                 String::new()
@@ -637,15 +635,14 @@ impl Studio {
     /// Forget the waiting videos.
     #[qslot(qml_name = "cancelVideos")]
     fn cancel_videos(&mut self) {
-        self.pending_videos.clear();
+        self.videos.clear_pending();
     }
 
     /// Empty the queue.
     #[qslot(qml_name = "clearQueue")]
     fn clear_queue(&mut self) {
         // Frames still on their way would refill it.
-        self.video_stop.store(true, Ordering::Relaxed);
-        self.video_stop = Arc::new(AtomicBool::new(false));
+        self.videos.stop_all();
         let removed = std::mem::take(&mut self.entries);
         for entry in &removed {
             self.forget(entry);
@@ -851,77 +848,26 @@ impl Studio {
         let settings = self.settings.clone();
         let current = self.image.clone();
         let handle = self.get_thread_handle();
-        let workers = settings.resolved_batch_parallelism();
         thread::spawn(move || {
             let claims = OutputClaims::new(overwrite);
-            // What one photo's export did, and why it failed if it could not be read.
-            type Outcome = (PhotoExport, Option<String>);
-            let export_one = |job: &ExportJob| -> Outcome {
-                let image = match &current {
-                    Some((uid, image)) if *uid == job.uid => Ok(image.clone()),
-                    _ => pipeline::load(&job.source, settings.crop.auto_orient_exif, job.turn)
-                        .map(Arc::new),
-                };
-                match image {
-                    Ok(image) => (
-                        pipeline::export_photo(
-                            &engine,
-                            &image,
-                            &job.source,
-                            &job.faces,
-                            job.mapped.as_deref(),
-                            &settings,
-                            &out_dir,
-                            &claims,
-                        ),
-                        None,
-                    ),
-                    Err(err) => {
-                        warn!("{err:#}");
-                        let failed = PhotoExport {
-                            failed: job.faces.len(),
-                            ..PhotoExport::default()
-                        };
-                        (failed, Some(format!("{err:#}")))
-                    }
-                }
-            };
-            // As fcs-gui's batch: `workers` photos at a time, each taking the next unclaimed one.
-            let next = AtomicUsize::new(0);
-            let done = AtomicUsize::new(0);
-            let results: Vec<Mutex<Option<Outcome>>> =
-                jobs.iter().map(|_| Mutex::new(None)).collect();
-            thread::scope(|scope| {
-                for _ in 0..workers.min(jobs.len()) {
-                    scope.spawn(|| {
-                        loop {
-                            let ticket = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(i) = fcs_utils::claim::claim(ticket, jobs.len()) else {
-                                break;
-                            };
-                            let job = &jobs[i];
-                            let result = export_one(job);
-                            *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-                            let finished = done.fetch_add(job.faces.len(), Ordering::Relaxed)
-                                + job.faces.len();
-                            let progress = finished as f64 / total as f64;
-                            handle.invoke_mut(move |studio| {
-                                studio.export_progress = progress;
-                                studio.export_changed();
-                            });
-                        }
+            let outcomes = run_export_batch(
+                &engine,
+                &jobs,
+                &settings,
+                current.as_ref(),
+                &out_dir,
+                &claims,
+                |finished| {
+                    let progress = finished as f64 / total as f64;
+                    handle.invoke_mut(move |studio| {
+                        studio.export_progress = progress;
+                        studio.export_changed();
                     });
-                }
-            });
+                },
+            );
             let mut totals = PhotoExport::default();
             let mut rows = Vec::with_capacity(jobs.len());
-            for (job, result) in jobs.iter().zip(results) {
-                // Every job was claimed exactly once (tools/verification: ClaimProofs), and a
-                // worker that panicked has already re-raised it out of the scope.
-                let (result, error) = result
-                    .into_inner()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .expect("every export job is claimed and finished");
+            for (job, (result, error)) in jobs.iter().zip(outcomes) {
                 rows.push(ReportRow {
                     image: job.source.name().display().to_string(),
                     outcome: if result.failed > 0 {

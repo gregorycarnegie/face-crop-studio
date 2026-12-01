@@ -12,7 +12,7 @@ use fcs_core::RedEye;
 
 use super::{
     detail::{
-        apply_background_blur, apply_background_blur_with_preblur, apply_unsharp_mask,
+        apply_background_blur_at, apply_background_blur_with_preblur_at, apply_unsharp_mask,
         apply_unsharp_with_preblur,
     },
     red_eye::apply_red_eye_removal,
@@ -69,6 +69,18 @@ impl WgpuEnhancer {
         settings: &EnhancementSettings,
         eyes: Option<&[RedEye]>,
     ) -> Result<DynamicImage> {
+        self.apply_with_focus(img, settings, eyes, (0.5, 0.5))
+    }
+
+    /// Apply the configured enhancements on the GPU, anchoring portrait background blur at
+    /// normalized `focus` (`0.0..=1.0` in crop coordinates).
+    pub fn apply_with_focus(
+        &self,
+        img: &DynamicImage,
+        settings: &EnhancementSettings,
+        eyes: Option<&[RedEye]>,
+        focus: (f32, f32),
+    ) -> Result<DynamicImage> {
         let mut out = img.clone();
 
         if settings.auto_color {
@@ -122,21 +134,23 @@ impl WgpuEnhancer {
         }
 
         if settings.background_blur {
-            if let Some(result) = self.try_gpu_background_blur(&out, settings)? {
+            if let Some(result) = self.try_gpu_background_blur(&out, settings, focus)? {
                 out = result;
             } else if let Some(blurred) =
                 self.try_gpu_blur(&out, settings.background_blur_radius)?
             {
-                out = apply_background_blur_with_preblur(
+                out = apply_background_blur_with_preblur_at(
                     &out,
                     &blurred,
                     settings.background_blur_mask_size,
+                    focus,
                 );
             } else {
-                out = apply_background_blur(
+                out = apply_background_blur_at(
                     &out,
                     settings.background_blur_radius,
                     settings.background_blur_mask_size,
+                    focus,
                 );
             }
         }
@@ -185,16 +199,19 @@ impl WgpuEnhancer {
         &self,
         image: &DynamicImage,
         settings: &EnhancementSettings,
+        focus: (f32, f32),
     ) -> Result<Option<DynamicImage>> {
         // A zero radius comes back from `try_gpu_blur` as None, which falls through to the CPU.
         let blurred = match self.try_gpu_blur(image, settings.background_blur_radius)? {
             Some(b) => b,
             None => return Ok(None),
         };
-        match self
-            .background_blur
-            .blend(image, &blurred, settings.background_blur_mask_size)
-        {
+        match self.background_blur.blend_at(
+            image,
+            &blurred,
+            settings.background_blur_mask_size,
+            focus,
+        ) {
             Ok(result) => Ok(Some(result)),
             Err(err) => {
                 log::warn!("GPU background blur failed: {err}");
@@ -473,7 +490,7 @@ mod tests {
             Some((16, 16))
         );
         assert_eq!(
-            dims(enhancer.try_gpu_background_blur(&image, &s)),
+            dims(enhancer.try_gpu_background_blur(&image, &s, (0.5, 0.5))),
             Some((16, 16))
         );
     }

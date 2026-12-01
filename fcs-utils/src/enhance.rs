@@ -21,7 +21,7 @@ mod benches;
 mod tests;
 
 pub use gpu::WgpuEnhancer;
-pub use pipeline::apply_enhancements;
+pub use pipeline::{apply_enhancements, apply_enhancements_with_focus};
 pub use runtime::{EnhancementRuntime, FinishedCrop};
 pub use settings::EnhancementSettings;
 

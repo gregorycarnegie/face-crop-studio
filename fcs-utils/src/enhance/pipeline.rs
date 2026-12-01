@@ -4,7 +4,7 @@ use fcs_core::RedEye;
 
 use super::{
     EPSILON,
-    detail::{background_blur_from_rgba, unsharp_with_preblur_rgba},
+    detail::{background_blur_from_rgba_at, unsharp_with_preblur_rgba},
     red_eye::red_eye_in_place,
     settings::EnhancementSettings,
     skin::skin_smooth_rgba,
@@ -14,13 +14,27 @@ use image::DynamicImage;
 
 /// Apply the configured enhancements to the input image and return the result.
 ///
-/// Converts to RGBA8 once up front; every stage then mutates that buffer in
-/// place (or swaps it for filters that can't run in place), avoiding the
-/// full-image copy per stage that chaining the `DynamicImage` helpers incurs.
+/// Uses `(0.5, 0.5)` as the portrait background-blur focus; callers with a detected face
+/// should prefer [`apply_enhancements_with_focus`] so off-center framing stays sharp on the face.
 pub fn apply_enhancements(
     img: &DynamicImage,
     settings: &EnhancementSettings,
     eyes: Option<&[RedEye]>,
+) -> DynamicImage {
+    apply_enhancements_with_focus(img, settings, eyes, (0.5, 0.5))
+}
+
+/// Apply the configured enhancements, anchoring portrait background blur at normalized `focus`
+/// (`0.0..=1.0` in crop coordinates).
+///
+/// Converts to RGBA8 once up front; every stage then mutates that buffer in
+/// place (or swaps it for filters that can't run in place), avoiding the
+/// full-image copy per stage that chaining the `DynamicImage` helpers incurs.
+pub fn apply_enhancements_with_focus(
+    img: &DynamicImage,
+    settings: &EnhancementSettings,
+    eyes: Option<&[RedEye]>,
+    focus: (f32, f32),
 ) -> DynamicImage {
     let mut buf = img.to_rgba8();
 
@@ -57,7 +71,8 @@ pub fn apply_enhancements(
 
     if settings.background_blur && settings.background_blur_radius > 0.0 {
         let blurred = image::imageops::fast_blur(&buf, settings.background_blur_radius);
-        buf = background_blur_from_rgba(&buf, &blurred, settings.background_blur_mask_size);
+        buf =
+            background_blur_from_rgba_at(&buf, &blurred, settings.background_blur_mask_size, focus);
     }
 
     DynamicImage::ImageRgba8(buf)
@@ -97,5 +112,24 @@ mod tests {
         mutate(&mut settings);
         let out = apply_enhancements(&noisy(24, 18), &settings, None).to_rgba8();
         assert_eq!(out, untouched, "{name} at radius 0 changed the image");
+    }
+
+    #[test]
+    fn background_blur_focus_keeps_an_off_centre_face_sharp() {
+        let img = noisy(40, 40);
+        let orig = img.to_rgba8();
+        let settings = EnhancementSettings {
+            unsharp_amount: 0.0,
+            sharpness: 0.0,
+            background_blur: true,
+            background_blur_radius: 6.0,
+            background_blur_mask_size: 0.35,
+            ..EnhancementSettings::default()
+        };
+        let focused = apply_enhancements_with_focus(&img, &settings, None, (0.2, 0.8)).to_rgba8();
+        // Subject at (8, 32) lies well inside the focused ellipse and stays untouched;
+        // image centre (20, 20) lies outside it and gets blurred.
+        assert_eq!(focused.get_pixel(8, 32), orig.get_pixel(8, 32));
+        assert_ne!(focused.get_pixel(20, 20), orig.get_pixel(20, 20));
     }
 }

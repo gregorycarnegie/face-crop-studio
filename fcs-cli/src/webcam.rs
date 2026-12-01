@@ -168,11 +168,14 @@ pub fn run_webcam_mode(
                 let crop_img = crop_face_from_image(&frame, det, &core_settings);
                 let eyes =
                     fcs_core::eye_positions(det, frame.width(), frame.height(), &core_settings);
-                let finished = gpu_runtime.finish_crop(
+                let focus =
+                    fcs_core::crop_face_center(det, frame.width(), frame.height(), &core_settings);
+                let finished = gpu_runtime.finish_crop_focused(
                     crop_img,
                     &settings.crop,
                     enhancement_settings.as_deref(),
                     (!eyes.is_empty()).then_some(&eyes[..]),
+                    focus,
                 );
                 let (crop_img, quality, quality_score) =
                     (finished.image, finished.quality, finished.quality_score);

@@ -19,7 +19,9 @@ use std::sync::Arc;
 use image::DynamicImage;
 use log::warn;
 
-use super::{EnhancementSettings, WgpuEnhancer, apply_enhancements};
+#[cfg(test)]
+use super::apply_enhancements;
+use super::{EnhancementSettings, WgpuEnhancer, apply_enhancements_with_focus};
 use crate::{
     config::CropSettings,
     quality::{Quality, estimate_sharpness},
@@ -118,7 +120,7 @@ impl EnhancementRuntime {
             .map(|e| e.context().adapter_info().name.clone())
     }
 
-    /// Enhance `image`, on the GPU when available.
+    /// Enhance `image`, on the GPU when available, using `(0.5, 0.5)` as the portrait blur focus.
     ///
     /// `eyes` are the red-eye targets in `image`'s own coordinates. Passing `None` means
     /// "nowhere in particular", which is weaker, not faster — so callers that know where the
@@ -129,22 +131,33 @@ impl EnhancementRuntime {
         settings: &EnhancementSettings,
         eyes: Option<&[RedEye]>,
     ) -> DynamicImage {
+        self.enhance_with_focus(image, settings, eyes, (0.5, 0.5))
+    }
+
+    /// Enhance `image`, anchoring portrait background blur at normalized `focus` (`0.0..=1.0`).
+    pub fn enhance_with_focus(
+        &self,
+        image: &DynamicImage,
+        settings: &EnhancementSettings,
+        eyes: Option<&[RedEye]>,
+        focus: (f32, f32),
+    ) -> DynamicImage {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(cuda) = &self.cuda {
-            match cuda.apply(image, settings, eyes) {
+            match cuda.apply_with_focus(image, settings, eyes, focus) {
                 Ok(output) => return output,
                 Err(err) => warn!("CUDA enhancement failed: {err}; falling back to the CPU"),
             }
         }
         if let Some(enhancer) = &self.enhancer {
-            match enhancer.apply(image, settings, eyes) {
+            match enhancer.apply_with_focus(image, settings, eyes, focus) {
                 Ok(output) => return output,
                 // A GPU failure mid-batch must not lose the crop: the CPU pipeline computes the
                 // same thing, so the fallback is a slowdown rather than a different result.
                 Err(err) => warn!("GPU enhancement failed: {err}; falling back to the CPU"),
             }
         }
-        apply_enhancements(image, settings, eyes)
+        apply_enhancements_with_focus(image, settings, eyes, focus)
     }
 
     /// Apply a crop shape and its vignette, on the GPU when available.
@@ -199,10 +212,8 @@ impl EnhancementRuntime {
     /// Everything after the geometric crop, in the one order every export path uses: enhance,
     /// score sharpness, then shape and fill.
     ///
-    /// The GUI used to shape before enhancing and score last, the CLI the other way round and
-    /// without the fill, so the same face could pass the quality rules in one front-end and fail
-    /// them in the other. Scoring comes before the shape because the mask edge and the fill are
-    /// not detail in the subject.
+    /// Uses `(0.5, 0.5)` as the portrait background-blur focus; callers with a detected face
+    /// should prefer [`Self::finish_crop_focused`].
     pub fn finish_crop(
         &self,
         crop: DynamicImage,
@@ -210,8 +221,21 @@ impl EnhancementRuntime {
         enhancement: Option<&EnhancementSettings>,
         eyes: Option<&[RedEye]>,
     ) -> FinishedCrop {
+        self.finish_crop_focused(crop, crop_settings, enhancement, eyes, (0.5, 0.5))
+    }
+
+    /// [`Self::finish_crop`] with portrait background blur anchored at normalized `focus`
+    /// (`0.0..=1.0` in crop coordinates).
+    pub fn finish_crop_focused(
+        &self,
+        crop: DynamicImage,
+        crop_settings: &CropSettings,
+        enhancement: Option<&EnhancementSettings>,
+        eyes: Option<&[RedEye]>,
+        focus: (f32, f32),
+    ) -> FinishedCrop {
         let enhanced = match enhancement {
-            Some(settings) => self.enhance(&crop, settings, eyes),
+            Some(settings) => self.enhance_with_focus(&crop, settings, eyes, focus),
             None => crop,
         };
         let (quality_score, quality) = estimate_sharpness(&enhanced);

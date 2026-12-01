@@ -373,16 +373,17 @@ fn build_processed_crop(
     settings: &AppSettings,
     enhancement_settings: Option<&Arc<fcs_utils::EnhancementSettings>>,
     runtime: &gpu::CliGpuRuntime,
-    eyes: &[fcs_core::RedEye],
+    (eyes, focus): (&[fcs_core::RedEye], (f32, f32)),
 ) -> ProcessedCrop {
     // Red-eye removal needs to know where the eyes are. This used to pass `None`, so in
     // the CLI it had nothing to aim at while the GUI aimed properly.
     let eyes = (!eyes.is_empty()).then_some(eyes);
-    let finished = runtime.finish_crop(
+    let finished = runtime.finish_crop_focused(
         crop_img,
         &settings.crop,
         enhancement_settings.map(Arc::as_ref),
         eyes,
+        focus,
     );
 
     ProcessedCrop {
@@ -436,6 +437,7 @@ fn generate_processed_crops(
         let det = &detections[idx];
         let crop_img = crop_face_from_image(img, det, core_settings);
         let eyes = fcs_core::eye_positions(det, img_w, img_h, core_settings);
+        let focus = fcs_core::crop_face_center(det, img_w, img_h, core_settings);
         processed.push(build_processed_crop(
             idx,
             det,
@@ -443,7 +445,7 @@ fn generate_processed_crops(
             settings,
             enhancement_settings,
             runtime,
-            &eyes,
+            (&eyes, focus),
         ));
     }
 
@@ -1337,7 +1339,7 @@ pub(crate) mod tests {
                 &settings,
                 Some(&enhancement),
                 &runtime,
-                eyes,
+                (eyes, (0.5, 0.5)),
             )
             .image
             .to_rgba8()

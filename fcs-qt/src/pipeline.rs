@@ -54,28 +54,35 @@ impl Engine {
             (detector, enhancement, device)
         } else {
             let options: GpuContextOptions = (&settings.gpu).into();
-            let context = match GpuContext::init_with_fallback(&options) {
+            let context = match GpuContext::init_preferring_vulkan(&options) {
                 GpuAvailability::Available(context) if settings.gpu.enabled => Some(context),
                 _ => None,
             };
             let adapter = context.as_ref().map(|c| c.adapter_info().name.clone());
-            let detector = FaceDetector::load_from_with_gpu(&model, &options)
+            let detector = FaceDetector::load_from_with_context(&model, context.clone())
                 .with_context(|| format!("no detector model at {}", model.display()))?;
             (detector, EnhancementRuntime::new(context), adapter)
         };
         let detector = detector.with_settings(&settings.detection);
         let refiner = EyeRefiner::load();
         let backend = detector.inference_backend();
-        let label = match adapter {
-            Some(name) => format!("{backend} · {name}"),
-            None => backend.to_string(),
-        };
+        let label = format_engine_label(backend, adapter.as_deref());
         Ok(Self {
             detector,
             refiner,
             enhancement,
             label,
         })
+    }
+}
+
+/// Format the engine status pill label. When the detector selected `"cpu-graph"` (either because
+/// GPU is disabled or because the CPU graph beat an integrated GPU in the load-time probe), omit
+/// the GPU adapter name so the pill never claims `"cpu-graph · <GPU>"`.
+pub(crate) fn format_engine_label(backend: &str, adapter: Option<&str>) -> String {
+    match adapter.filter(|_| backend != "cpu-graph") {
+        Some(name) => format!("{backend} · {name}"),
+        None => backend.to_string(),
     }
 }
 
@@ -168,16 +175,21 @@ pub fn load(source: &Source, orient: bool, turn: Turn) -> Result<DynamicImage> {
         Source::Memory { image, .. } => Ok((**image).clone()),
         Source::Frame { video, time, .. } => fcs_video::frame_at(video, *time)
             .map(|frame| DynamicImage::ImageRgba8(frame.image))
-            .map_err(anyhow::Error::msg),
+            .map_err(anyhow::Error::new),
     }
     .with_context(|| format!("failed to load {}", source.name().display()))?;
+    Ok(apply_turn(image, turn))
+}
+
+/// Apply whole clockwise quarter-turns and straightening tilt to `image`.
+pub fn apply_turn(image: DynamicImage, turn: Turn) -> DynamicImage {
     let image = match turn.quarters % 4 {
         1 => image.rotate90(),
         2 => image.rotate180(),
         3 => image.rotate270(),
         _ => image,
     };
-    Ok(fcs_core::rotate_photo(&image, turn.tilt_deg).unwrap_or(image))
+    fcs_core::rotate_photo(&image, turn.tilt_deg).unwrap_or(image)
 }
 
 /// Load `path`, find and refine its faces with `settings` (the confidence floor and the rest),
@@ -256,11 +268,13 @@ pub fn finish(
     let core: fcs_core::CropFraming = (&settings.crop).into();
     let raw = fcs_core::crop_face_from_image(image, detection, &core);
     let eyes = fcs_core::eye_positions(detection, image.width(), image.height(), &core);
-    engine.enhancement.finish_crop(
+    let focus = fcs_core::crop_face_center(detection, image.width(), image.height(), &core);
+    engine.enhancement.finish_crop_focused(
         raw,
         &settings.crop,
         Some(&(&settings.enhance).into()),
         (!eyes.is_empty()).then_some(&eyes[..]),
+        focus,
     )
 }
 
@@ -584,6 +598,24 @@ mod tests {
             let image = load_image(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!((image.width(), image.height()), (512, 512), "{name}");
         }
+    }
+
+    #[test]
+    fn engine_label_names_the_gpu_only_for_gpu_backends() {
+        assert_eq!(
+            format_engine_label("wgsl-gpu", Some("NVIDIA RTX 4090")),
+            "wgsl-gpu · NVIDIA RTX 4090"
+        );
+        assert_eq!(
+            format_engine_label("cuda-rust", Some("NVIDIA RTX 4090")),
+            "cuda-rust · NVIDIA RTX 4090"
+        );
+        // Integrated GPU where cpu-graph won the load-time probe: never claim the GPU runs it.
+        assert_eq!(
+            format_engine_label("cpu-graph", Some("Intel Iris Xe Graphics")),
+            "cpu-graph"
+        );
+        assert_eq!(format_engine_label("cpu-graph", None), "cpu-graph");
     }
 
     #[test]

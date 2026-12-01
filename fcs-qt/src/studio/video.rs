@@ -4,13 +4,52 @@
 use super::*;
 use fcs_video::Selection;
 
+/// Videos waiting for frame selection and the stop flag shared by active video reader threads.
+#[derive(Default)]
+pub(super) struct Videos {
+    pending: Vec<PathBuf>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Videos {
+    pub(super) fn push(&mut self, videos: Vec<PathBuf>) -> Option<(usize, String)> {
+        if videos.is_empty() {
+            return None;
+        }
+        self.pending.extend(videos);
+        Some((self.pending.len(), file_name(&self.pending[0])))
+    }
+
+    pub(super) fn take_pending(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn stop_token(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    /// Signal every running video reader thread to stop, and issue a fresh flag for future reads.
+    pub(super) fn stop_all(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop = Arc::new(AtomicBool::new(false));
+    }
+}
+
 /// The frames a `takeFrames` call asks for, or why its value will not do.
 pub(super) fn selection(mode: &str, value: &str) -> Result<Selection, String> {
     let list = || value.split([',', ' ']).filter(|s| !s.is_empty());
     match mode {
         "all" => Ok(Selection::All),
         "every" => {
-            let step = fcs_video::parse_time(value)?;
+            let step = fcs_video::parse_time(value).map_err(|e| e.to_string())?;
             if step <= 0.0 {
                 return Err("Use a step of more than 0 seconds".into());
             }
@@ -18,7 +57,7 @@ pub(super) fn selection(mode: &str, value: &str) -> Result<Selection, String> {
         }
         "at" => {
             let times = list()
-                .map(fcs_video::parse_time)
+                .map(|t| fcs_video::parse_time(t).map_err(|e| e.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
             if times.is_empty() {
                 return Err("List at least one time, like 1:23.5 or 83.5".into());
@@ -41,12 +80,9 @@ pub(super) fn selection(mode: &str, value: &str) -> Result<Selection, String> {
 impl Studio {
     /// Hold videos from a drop or the open dialog until the user picks frames.
     pub(super) fn queue_videos(&mut self, videos: Vec<PathBuf>) {
-        if videos.is_empty() {
-            return;
+        if let Some((count, first)) = self.videos.push(videos) {
+            self.videos_waiting(count as i32, first);
         }
-        self.pending_videos.extend(videos);
-        let first = file_name(&self.pending_videos[0]);
-        self.videos_waiting(self.pending_videos.len() as i32, first);
     }
 
     /// Decode `path` on its own thread, finding faces in each frame `selection` picks as it
@@ -60,17 +96,18 @@ impl Studio {
         let handle = self.get_thread_handle();
         let slot = self.engine_slot.clone();
         let detection = self.settings.detection.clone();
-        let stop = self.video_stop.clone();
+        let stop = self.videos.stop_token();
         thread::spawn(move || {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             let ext = path.extension().unwrap_or_default().to_string_lossy();
             let mut taken = 0;
             let read = (|| -> Result<(), String> {
-                for frame in fcs_video::Video::open(&path)?.frames(selection) {
+                let video = fcs_video::Video::open(&path).map_err(|e| e.to_string())?;
+                for frame in video.frames(selection) {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let frame = frame?;
+                    let frame = frame.map_err(|e| e.to_string())?;
                     let name = path.with_file_name(format!("{stem}_{}.{ext}", frame.label()));
                     let time = frame.time;
                     let image = Arc::new(DynamicImage::ImageRgba8(frame.image));
@@ -206,5 +243,29 @@ mod tests {
         ] {
             assert!(selection(mode, value).is_err(), "{mode} {value}");
         }
+    }
+
+    #[test]
+    fn videos_tracks_pending_files_and_replaces_the_stop_flag() {
+        let mut videos = Videos::default();
+        assert!(!videos.has_pending());
+        assert_eq!(videos.push(Vec::new()), None);
+        assert_eq!(
+            videos.push(vec![PathBuf::from("a/first.mp4"), PathBuf::from("b.mkv")]),
+            Some((2, "first.mp4".into()))
+        );
+        assert!(videos.has_pending());
+        videos.clear_pending();
+        assert!(!videos.has_pending());
+
+        videos.push(vec![PathBuf::from("clip.mp4")]);
+        assert_eq!(videos.take_pending(), vec![PathBuf::from("clip.mp4")]);
+        assert!(!videos.has_pending());
+
+        let old_stop = videos.stop_token();
+        assert!(!old_stop.load(Ordering::Relaxed));
+        videos.stop_all();
+        assert!(old_stop.load(Ordering::Relaxed));
+        assert!(!videos.stop_token().load(Ordering::Relaxed));
     }
 }
