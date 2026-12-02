@@ -60,6 +60,7 @@ QtObject {
     signal imageChanged()
     signal toast(string message, string url)
     signal videosWaiting(int count, string name)
+    signal videoPreview(real time, real duration, string url, string error)
 
     // Every method call, oldest first, as { name, args }.
     property var calls: []
@@ -76,6 +77,8 @@ QtObject {
     // Tests set this to the error the next takeFrames returns.
     property string takeFramesError: ""
     function takeFrames() { record("takeFrames", arguments); return takeFramesError }
+    function previewVideoAt() { record("previewVideoAt", arguments); return true }
+    function skipVideo() { record("skipVideo", arguments) }
     function clearMapping() { record("clearMapping", arguments) }
     function clearQueue() { record("clearQueue", arguments) }
     function closeCamera() { record("closeCamera", arguments) }

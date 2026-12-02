@@ -89,6 +89,14 @@ Module {
             Parameter { name: "name"; type: "QString" }
         }
 
+        Signal {
+            name: "videoPreview"
+            Parameter { name: "time"; type: "double" }
+            Parameter { name: "duration"; type: "double" }
+            Parameter { name: "url"; type: "QString" }
+            Parameter { name: "error"; type: "QString" }
+        }
+
         Method { name: "start" }
         Method {
             name: "addFiles"
@@ -97,9 +105,16 @@ Module {
         Method {
             name: "takeFrames"
             type: "QString"
-            Parameter { name: "mode"; type: "QString" }
-            Parameter { name: "value"; type: "QString" }
+            Parameter { name: "start"; type: "double" }
+            Parameter { name: "end"; type: "double" }
+            Parameter { name: "interval"; type: "double" }
         }
+        Method {
+            name: "previewVideoAt"
+            type: "bool"
+            Parameter { name: "time"; type: "double" }
+        }
+        Method { name: "skipVideo" }
         Method { name: "cancelVideos" }
         Method {
             name: "select"

@@ -94,7 +94,7 @@ pub(super) fn run_export_batch(
 
     type DecodedFrameJob = (usize, Result<Arc<DynamicImage>, String>);
     let (tx, rx) = mpsc::sync_channel::<DecodedFrameJob>(worker_count * 2);
-    let rx = Mutex::new(rx);
+    let rx = Arc::new(Mutex::new(rx));
 
     let record_outcome = |idx: usize, outcome: ExportOutcome| {
         let face_count = jobs[idx].faces.len();
@@ -103,38 +103,45 @@ pub(super) fn run_export_batch(
         on_progress(finished);
     };
 
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                // First, drain every non-video job via the verified lock-free claim counter.
-                loop {
-                    let ticket = next_direct.fetch_add(1, Ordering::Relaxed);
-                    let Some(slot) = fcs_utils::claim::claim(ticket, direct_indices.len()) else {
-                        break;
-                    };
-                    let idx = direct_indices[slot];
-                    let job = &jobs[idx];
-                    record_outcome(idx, finish_loaded(job, load_direct(job)));
-                }
-                // Next, finish video frames streamed by the single-pass decoder below.
-                loop {
-                    let next_frame = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok((idx, loaded)) = next_frame else {
-                        break;
-                    };
-                    record_outcome(idx, finish_loaded(&jobs[idx], loaded));
-                }
-            });
+    let worker = |rx: Arc<Mutex<mpsc::Receiver<DecodedFrameJob>>>| {
+        // First, drain every non-video job via the lock-free claim counter.
+        loop {
+            let ticket = next_direct.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = fcs_utils::claim::claim(ticket, direct_indices.len()) else {
+                break;
+            };
+            let idx = direct_indices[slot];
+            let job = &jobs[idx];
+            record_outcome(idx, finish_loaded(job, load_direct(job)));
         }
+        // Next, finish video frames streamed by the single-pass decoder below.
+        loop {
+            let next_frame = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok((idx, loaded)) = next_frame else {
+                break;
+            };
+            record_outcome(idx, finish_loaded(&jobs[idx], loaded));
+        }
+    };
 
-        for (video_path, mut frame_jobs) in video_groups {
+    thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let rx = rx.clone();
+            let worker = &worker;
+            workers.push(scope.spawn(move || worker(rx)));
+        }
+        // Disconnect the sender if every worker unwinds while the channel is full.
+        drop(rx);
+
+        'videos: for (video_path, mut frame_jobs) in video_groups {
             frame_jobs.sort_by(|a, b| a.0.total_cmp(&b.0));
             match fcs_video::Video::open(&video_path) {
                 Ok(mut video) => {
                     for (time, idx) in frame_jobs {
                         let job = &jobs[idx];
                         let loaded = video
-                            .frame_at(time)
+                            .frame_at_timestamp(time)
                             .map(|frame| {
                                 let img = DynamicImage::ImageRgba8(frame.image);
                                 Arc::new(pipeline::apply_turn(img, job.turn))
@@ -143,7 +150,7 @@ pub(super) fn run_export_batch(
                                 format!("failed to load {}: {err}", job.source.name().display())
                             });
                         if tx.send((idx, loaded)).is_err() {
-                            break;
+                            break 'videos;
                         }
                     }
                 }
@@ -154,21 +161,32 @@ pub(super) fn run_export_batch(
                             jobs[idx].source.name().display()
                         );
                         if tx.send((idx, Err(message))).is_err() {
-                            break;
+                            break 'videos;
                         }
                     }
                 }
             }
         }
         drop(tx);
+        for worker in workers {
+            if worker.join().is_err() {
+                warn!("an export worker stopped unexpectedly");
+            }
+        }
     });
 
     results
         .into_iter()
-        .map(|slot| {
+        .zip(jobs)
+        .map(|(slot, job)| {
             slot.into_inner()
                 .unwrap_or_else(|e| e.into_inner())
-                .expect("every export job is claimed and finished")
+                .unwrap_or_else(|| {
+                    finish_loaded(
+                        job,
+                        Err("Export worker stopped before finishing this photo".into()),
+                    )
+                })
         })
         .collect()
 }
@@ -326,8 +344,7 @@ mod tests {
         let _ = fs::remove_dir_all(&out);
     }
 
-    #[test]
-    fn batch_export_streams_multiple_video_frames_in_report_order() {
+    fn export_test_engine() -> (AppSettings, Engine) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut settings = AppSettings {
             model_path: Some(
@@ -339,6 +356,12 @@ mod tests {
         };
         settings.gpu.enabled = false;
         let engine = Engine::load(&settings).expect("engine");
+        (settings, engine)
+    }
+
+    #[test]
+    fn batch_export_streams_multiple_video_frames_in_report_order() {
+        let (mut settings, engine) = export_test_engine();
 
         let dir = std::env::temp_dir().join(format!("fcs-qt-video-export-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -405,7 +428,7 @@ mod tests {
         settings.batch_parallelism = Some(2);
         let outcomes =
             run_export_batch(&engine, &jobs, &settings, None, &out_dir, &claims, |done| {
-                progress.store(done, Ordering::Relaxed);
+                progress.fetch_max(done, Ordering::Relaxed);
             });
         assert_eq!(progress.load(Ordering::Relaxed), 3);
         assert_eq!(outcomes.len(), 3);
@@ -415,5 +438,52 @@ mod tests {
         assert!(out_dir.join("clip_f04_face_01.png").is_file());
         assert!(out_dir.join("clip_f01_face_01.png").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_worker_disconnects_the_producer_and_reports_unfinished_jobs() {
+        let (mut settings, engine) = export_test_engine();
+        settings.batch_parallelism = Some(1);
+        let out_dir = std::env::temp_dir();
+        let missing = out_dir.join(format!("missing-export-{}.mp4", std::process::id()));
+        let face = Face::manual(BoundingBox {
+            x: 0.0,
+            y: 0.0,
+            width: 12.0,
+            height: 12.0,
+        });
+        let jobs: Vec<_> = (0..6)
+            .map(|uid| ExportJob {
+                uid,
+                source: Source::Frame {
+                    video: missing.clone(),
+                    time: uid as f64,
+                    name: PathBuf::from(format!("frame-{uid}.mp4")),
+                },
+                turn: Turn::default(),
+                detected: 1,
+                faces: vec![(0, face.clone())],
+                mapped: None,
+            })
+            .collect();
+        let (finished, outcome) = mpsc::channel();
+        let export = thread::spawn(move || {
+            let claims = OutputClaims::new(OverwritePolicy::KeepBoth);
+            let results =
+                run_export_batch(&engine, &jobs, &settings, None, &out_dir, &claims, |_| {
+                    panic!("interrupt the only export worker")
+                });
+            finished.send(results).unwrap();
+        });
+        let results = outcome
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the producer should stop waiting for a worker that exited");
+        export.join().unwrap();
+        assert_eq!(results.len(), 6);
+        assert!(results.iter().all(|(result, _)| result.failed == 1));
+        assert_eq!(
+            results[1].1.as_deref(),
+            Some("Export worker stopped before finishing this photo")
+        );
     }
 }

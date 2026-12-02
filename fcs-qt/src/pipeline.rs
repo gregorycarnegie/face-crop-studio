@@ -173,7 +173,8 @@ pub fn load(source: &Source, orient: bool, turn: Turn) -> Result<DynamicImage> {
         Source::File(path) if orient => load_image(path),
         Source::File(path) => load_image_raw(path),
         Source::Memory { image, .. } => Ok((**image).clone()),
-        Source::Frame { video, time, .. } => fcs_video::frame_at(video, *time)
+        Source::Frame { video, time, .. } => fcs_video::Video::open(video)
+            .and_then(|mut video| video.frame_at_timestamp(*time))
             .map(|frame| DynamicImage::ImageRgba8(frame.image))
             .map_err(anyhow::Error::new),
     }

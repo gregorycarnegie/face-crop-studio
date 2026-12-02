@@ -96,6 +96,7 @@ pub struct Video {
     codec: *mut AVCodecContext,
     packet: *mut AVPacket,
     frame: *mut AVFrame,
+    next_frame: *mut AVFrame,
     scaled: *mut AVFrame,
     scaler: *mut SwsContext,
     stream: c_int,
@@ -189,6 +190,7 @@ impl Video {
             codec: ptr::null_mut(),
             packet: unsafe { av_packet_alloc() },
             frame: unsafe { av_frame_alloc() },
+            next_frame: unsafe { av_frame_alloc() },
             scaled: unsafe { av_frame_alloc() },
             scaler: unsafe { sws_alloc_context() },
             stream: 0,
@@ -202,6 +204,7 @@ impl Video {
         if video.format.is_null()
             || video.packet.is_null()
             || video.frame.is_null()
+            || video.next_frame.is_null()
             || video.scaled.is_null()
             || video.scaler.is_null()
         {
@@ -288,8 +291,12 @@ impl Video {
     fn decode(&mut self) -> Result<Option<f64>> {
         unsafe {
             loop {
-                let received = avcodec_receive_frame(self.codec, self.frame);
+                // FFmpeg clears the destination even when it returns EOF or an error.
+                // Keep the last decoded frame and its timestamp together until a new one arrives.
+                let received = avcodec_receive_frame(self.codec, self.next_frame);
                 if received == 0 {
+                    std::mem::swap(&mut self.frame, &mut self.next_frame);
+                    av_frame_unref(self.next_frame);
                     let frame = &*self.frame;
                     let base = self.time_base();
                     let time = if frame.best_effort_timestamp == FCS_NOPTS {
@@ -342,7 +349,8 @@ impl Video {
     /// Move to the keyframe at or before `time` seconds; the next decode starts there.
     fn seek(&mut self, time: f64) -> Result<()> {
         let base = self.time_base();
-        let ticks = self.start + (time * f64::from(base.den) / f64::from(base.num.max(1))) as i64;
+        let offset = (time * f64::from(base.den) / f64::from(base.num.max(1))) as i64;
+        let ticks = self.start.saturating_add(offset);
         unsafe {
             check(av_seek_frame(
                 self.format,
@@ -439,7 +447,31 @@ impl Video {
         if self.duration().is_some_and(|d| time > d) {
             return Err(VideoError::NoFrameAt(time));
         }
-        let half = 0.5 / self.rate;
+        self.lookup_frame(time, 0.5 / self.rate)
+    }
+
+    /// Read a frame by its decoded presentation time, as returned by [`Video::frames`].
+    /// A nearby frame is never substituted when the original time is missing.
+    pub fn frame_at_timestamp(&mut self, time: f64) -> Result<Frame> {
+        if !time.is_finite() {
+            return Err(VideoError::NoFrameAt(time));
+        }
+        self.lookup_frame(time, 0.0)
+    }
+
+    /// Read a preview, holding the last picture at the end of the video.
+    pub fn preview_at(&mut self, time: f64) -> Result<Frame> {
+        match self.frame_at(time) {
+            Err(VideoError::NoFrameAt(_))
+                if time.is_finite() && time >= 0.0 && self.draining && self.current.is_some() =>
+            {
+                self.current_picture(time)
+            }
+            result => result,
+        }
+    }
+
+    fn lookup_frame(&mut self, time: f64, half: f64) -> Result<Frame> {
         match self.current {
             Some(from) if time < from - half => {
                 self.seek(time)?;
@@ -456,7 +488,14 @@ impl Video {
                 return Err(VideoError::NoFrameAt(time));
             }
         }
-        let actual = self.current.unwrap_or(time);
+        if half == 0.0 && self.current != Some(time) {
+            return Err(VideoError::NoFrameAt(time));
+        }
+        self.current_picture(time)
+    }
+
+    fn current_picture(&mut self, time: f64) -> Result<Frame> {
+        let actual = self.current.ok_or(VideoError::NoFrameAt(time))?;
         Ok(Frame {
             image: self.picture()?,
             time: actual,
@@ -470,9 +509,28 @@ impl Video {
             targets: selection.targets(self.rate),
             video: self,
             next: 0,
-            last_index: None,
+            last_time: None,
+            range: None,
             done: false,
         }
+    }
+
+    /// Decode frames within an inclusive playback range. Sampling starts at the first frame
+    /// in the range, then picks the first frame at or after each interval from `start`.
+    /// Use an interval of zero for every frame, and an infinite `end` for the rest of the video.
+    pub fn frames_in_range(mut self, start: f64, end: f64, interval: f64) -> Frames {
+        let valid = start.is_finite()
+            && start >= 0.0
+            && end >= start
+            && interval.is_finite()
+            && interval >= 0.0;
+        if valid && start > MIN_SEEK_GAP {
+            let _ = self.seek(start);
+        }
+        let mut frames = self.frames(Selection::Every(interval));
+        frames.range = Some(start..=end);
+        frames.done = !valid;
+        frames
     }
 }
 
@@ -487,6 +545,7 @@ impl Drop for Video {
         unsafe {
             sws_free_context(&mut self.scaler);
             av_frame_free(&mut self.scaled);
+            av_frame_free(&mut self.next_frame);
             av_frame_free(&mut self.frame);
             av_packet_free(&mut self.packet);
             avcodec_free_context(&mut self.codec);
@@ -501,30 +560,40 @@ pub struct Frames {
     targets: select::Targets,
     /// Which target comes next.
     next: usize,
-    last_index: Option<u64>,
+    last_time: Option<f64>,
+    range: Option<std::ops::RangeInclusive<f64>>,
     done: bool,
 }
 
 impl Frames {
     fn advance(&mut self) -> Result<Option<Frame>> {
         let video = &mut self.video;
+        let (start, end) = self
+            .range
+            .as_ref()
+            .map_or((f64::NEG_INFINITY, f64::INFINITY), |range| {
+                (*range.start(), *range.end())
+            });
         loop {
             let Some(target) = self.targets.get(self.next) else {
-                // All frames: every decoded one is a target.
-                if self.targets.is_all() {
-                    return match video.decode()? {
-                        Some(time) => Ok(Some(Frame {
-                            index: video.index_at(time),
-                            time,
-                            image: video.picture()?,
-                        })),
-                        None => Ok(None),
-                    };
+                if !self.targets.is_all() {
+                    return Ok(None);
                 }
-                return Ok(None);
+                let Some(time) = video.decode()? else {
+                    return Ok(None);
+                };
+                if time < start {
+                    continue;
+                }
+                return if time <= end {
+                    video.current_picture(time).map(Some)
+                } else {
+                    Ok(None)
+                };
             };
+            let target = target + start.max(0.0);
             self.next += 1;
-            if video.duration().is_some_and(|d| target > d) {
+            if target > end + 1e-9 || video.duration().is_some_and(|d| target > d) {
                 return Ok(None);
             }
             // Jump only when decoding forward would cost more than seeking: past a
@@ -534,25 +603,33 @@ impl Frames {
             if target - from > MIN_SEEK_GAP.max(video.key_gap) {
                 let _ = video.seek(target);
             }
-            // The frame showing at `target`: the first within half a frame of it.
-            let half = 0.5 / video.rate;
-            while video.current.is_none_or(|t| t < target - half) {
+            let tolerance = if self.range.is_some() {
+                1e-9
+            } else {
+                0.5 / video.rate
+            };
+            let earliest = (target - tolerance).max(start);
+            while video.current.is_none_or(|t| t < earliest) {
                 if video.decode()?.is_none() {
                     return Ok(None);
                 }
             }
             let time = video.current.unwrap_or(target);
-            let index = video.index_at(time);
-            // Targets closer together than a frame land on the same one.
-            if self.last_index == Some(index) {
+            if time > end {
+                return Ok(None);
+            }
+            // Two targets can land on the same frame. In a range, use its actual timestamp.
+            if self.last_time.is_some_and(|last| {
+                if self.range.is_some() {
+                    last == time
+                } else {
+                    video.index_at(last) == video.index_at(time)
+                }
+            }) {
                 continue;
             }
-            self.last_index = Some(index);
-            return Ok(Some(Frame {
-                image: video.picture()?,
-                time,
-                index,
-            }));
+            self.last_time = Some(time);
+            return video.current_picture(time).map(Some);
         }
     }
 }
@@ -771,6 +848,50 @@ mod tests {
             video.frame_at(99.0).err(),
             Some(VideoError::NoFrameAt(99.0))
         );
+    }
+
+    #[test]
+    fn exact_lookups_keep_frames_closer_than_half_the_guessed_period_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut video = numbered(&dir, 10, 10);
+        // A nominal rate can be much lower than the actual spacing of neighboring frames.
+        video.rate = 2.0;
+        let first = video.frame_at_timestamp(0.4).unwrap();
+        let second = video.frame_at_timestamp(0.5).unwrap();
+        assert_eq!((first.time, which(&first)), (0.4, 4));
+        assert_eq!((second.time, which(&second)), (0.5, 5));
+        assert_eq!(
+            video.frame_at_timestamp(0.45).err(),
+            Some(VideoError::NoFrameAt(0.45))
+        );
+    }
+
+    #[test]
+    fn reaching_eof_keeps_the_last_picture_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut video = numbered(&dir, 5, 10);
+        let last = video.frame_at(0.4).unwrap().image;
+        assert_eq!(
+            video.frame_at(0.49).err(),
+            Some(VideoError::NoFrameAt(0.49))
+        );
+        assert_eq!(video.frame_at(0.4).unwrap().image, last);
+        assert_eq!(video.preview_at(0.5).unwrap().image, last);
+    }
+
+    #[test]
+    fn ranges_include_only_the_selected_frames_and_start_sampling_at_the_in_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |start, end, interval| {
+            numbered(&dir, 10, 10)
+                .frames_in_range(start, end, interval)
+                .map(|frame| which(&frame.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(0.23, 0.7, 0.0), [3, 4, 5, 6, 7]);
+        assert_eq!(read(0.23, 0.7, 0.2), [3, 5, 7]);
+        assert_eq!(read(0.4, 0.4, 0.0), [4]);
+        assert!(read(0.7, 0.2, 0.0).is_empty());
     }
 
     #[test]

@@ -2,13 +2,28 @@
 //! again from the video when it is shown or exported.
 
 use super::*;
-use fcs_video::Selection;
 
 /// Videos waiting for frame selection and the stop flag shared by active video reader threads.
 #[derive(Default)]
 pub(super) struct Videos {
-    pending: Vec<PathBuf>,
+    pending: VecDeque<PathBuf>,
     stop: Arc<AtomicBool>,
+    preview: Option<VideoPreview>,
+    preview_serial: u64,
+}
+
+struct VideoPreview {
+    requests: mpsc::SyncSender<f64>,
+    token: Arc<()>,
+    picture: Option<String>,
+}
+
+impl Drop for VideoPreview {
+    fn drop(&mut self) {
+        if let Some(picture) = self.picture.as_deref() {
+            images::remove(picture);
+        }
+    }
 }
 
 impl Videos {
@@ -20,12 +35,22 @@ impl Videos {
         Some((self.pending.len(), file_name(&self.pending[0])))
     }
 
-    pub(super) fn take_pending(&mut self) -> Vec<PathBuf> {
-        std::mem::take(&mut self.pending)
+    pub(super) fn take_next(&mut self) -> Option<PathBuf> {
+        self.pending.pop_front()
     }
 
     pub(super) fn clear_pending(&mut self) {
         self.pending.clear();
+        self.preview = None;
+    }
+
+    pub(super) fn preview_at(&self, time: f64) -> bool {
+        time.is_finite()
+            && time >= 0.0
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.requests.try_send(time).is_ok())
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -43,52 +68,96 @@ impl Videos {
     }
 }
 
-/// The frames a `takeFrames` call asks for, or why its value will not do.
-pub(super) fn selection(mode: &str, value: &str) -> Result<Selection, String> {
-    let list = || value.split([',', ' ']).filter(|s| !s.is_empty());
-    match mode {
-        "all" => Ok(Selection::All),
-        "every" => {
-            let step = fcs_video::parse_time(value).map_err(|e| e.to_string())?;
-            if step <= 0.0 {
-                return Err("Use a step of more than 0 seconds".into());
-            }
-            Ok(Selection::Every(step))
-        }
-        "at" => {
-            let times = list()
-                .map(|t| fcs_video::parse_time(t).map_err(|e| e.to_string()))
-                .collect::<Result<Vec<_>, _>>()?;
-            if times.is_empty() {
-                return Err("List at least one time, like 1:23.5 or 83.5".into());
-            }
-            Ok(Selection::Times(times))
-        }
-        "frames" => {
-            let frames = list()
-                .map(|n| n.parse().map_err(|_| format!("not a frame number: {n:?}")))
-                .collect::<Result<Vec<u64>, _>>()?;
-            if frames.is_empty() {
-                return Err("List at least one frame number, like 120".into());
-            }
-            Ok(Selection::Frames(frames))
-        }
-        _ => Err(format!("unknown frame choice {mode:?}")),
-    }
-}
-
 impl Studio {
     /// Hold videos from a drop or the open dialog until the user picks frames.
     pub(super) fn queue_videos(&mut self, videos: Vec<PathBuf>) {
-        if let Some((count, first)) = self.videos.push(videos) {
-            self.videos_waiting(count as i32, first);
+        if self.videos.push(videos).is_some() {
+            self.show_pending_video();
         }
     }
 
-    /// Decode `path` on its own thread, finding faces in each frame `selection` picks as it
-    /// comes. Detecting there, one frame at a time, keeps decoding from running ahead: only
-    /// frames already searched reach the queue, and they arrive in time order.
-    pub(super) fn read_video(&mut self, path: PathBuf, selection: Selection) {
+    pub(super) fn show_pending_video(&mut self) {
+        self.videos.preview = None;
+        let Some(path) = self.videos.pending.front().cloned() else {
+            self.videos_waiting(0, String::new());
+            return;
+        };
+        let (requests, seek) = mpsc::sync_channel(1);
+        let token = Arc::new(());
+        self.videos.preview = Some(VideoPreview {
+            requests,
+            token: token.clone(),
+            picture: None,
+        });
+        self.videos_waiting(self.videos.pending.len() as i32, file_name(&path));
+        let handle = self.get_thread_handle();
+        thread::spawn(move || {
+            let mut video = match fcs_video::Video::open(&path) {
+                Ok(video) => video,
+                Err(err) => {
+                    handle.invoke_mut(move |studio| {
+                        studio.video_preview_ready(&token, 0.0, Err(err.to_string()));
+                    });
+                    return;
+                }
+            };
+            let duration = video.duration().unwrap_or(0.0);
+            let mut position = 0.0;
+            loop {
+                let frame = video.preview_at(position).map(|frame| {
+                    let picture = if frame.image.width() > 640 || frame.image.height() > 360 {
+                        DynamicImage::ImageRgba8(frame.image)
+                            .thumbnail(640, 360)
+                            .into_rgba8()
+                    } else {
+                        frame.image
+                    };
+                    (frame.time, picture)
+                });
+                let request = token.clone();
+                handle.invoke_mut(move |studio| {
+                    studio.video_preview_ready(
+                        &request,
+                        duration,
+                        frame.map_err(|err| err.to_string()),
+                    );
+                });
+                let Ok(next) = seek.recv() else { break };
+                position = next;
+            }
+        });
+    }
+
+    fn video_preview_ready(
+        &mut self,
+        token: &Arc<()>,
+        duration: f64,
+        frame: Result<(f64, RgbaImage), String>,
+    ) {
+        let Some(preview) = self
+            .videos
+            .preview
+            .as_mut()
+            .filter(|p| Arc::ptr_eq(&p.token, token))
+        else {
+            return;
+        };
+        match frame {
+            Ok((time, picture)) => {
+                self.videos.preview_serial += 1;
+                let key = format!("video-picker/{}", self.videos.preview_serial);
+                let url = images::put(&key, Pixels::Rgba(picture));
+                if let Some(previous) = preview.picture.replace(key) {
+                    images::remove(&previous);
+                }
+                self.video_preview(time, duration, url, String::new());
+            }
+            Err(error) => self.video_preview(0.0, duration, String::new(), error),
+        }
+    }
+
+    /// Decode the chosen range on its own thread, finding faces as each frame arrives.
+    pub(super) fn read_video(&mut self, path: PathBuf, start: f64, end: f64, interval: f64) {
         let label = file_name(&path);
         self.note("info", format!("Reading frames from {label}"));
         self.reading += 1;
@@ -103,7 +172,7 @@ impl Studio {
             let mut taken = 0;
             let read = (|| -> Result<(), String> {
                 let video = fcs_video::Video::open(&path).map_err(|e| e.to_string())?;
-                for frame in video.frames(selection) {
+                for frame in video.frames_in_range(start, end, interval) {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -217,35 +286,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_mode_reads_its_value() {
-        assert_eq!(selection("all", "ignored"), Ok(Selection::All));
-        assert_eq!(selection("every", "2.5"), Ok(Selection::Every(2.5)));
-        assert_eq!(
-            selection("at", "1:23.5, 7"),
-            Ok(Selection::Times(vec![83.5, 7.0]))
-        );
-        assert_eq!(
-            selection("frames", "120 3600"),
-            Ok(Selection::Frames(vec![120, 3600]))
-        );
-    }
-
-    #[test]
-    fn a_value_that_will_not_do_says_why() {
-        for (mode, value) in [
-            ("every", "0"),
-            ("every", "soon"),
-            ("at", ""),
-            ("at", "1:xx"),
-            ("frames", ""),
-            ("frames", "-3"),
-            ("sometimes", "1"),
-        ] {
-            assert!(selection(mode, value).is_err(), "{mode} {value}");
-        }
-    }
-
-    #[test]
     fn videos_tracks_pending_files_and_replaces_the_stop_flag() {
         let mut videos = Videos::default();
         assert!(!videos.has_pending());
@@ -258,8 +298,9 @@ mod tests {
         videos.clear_pending();
         assert!(!videos.has_pending());
 
-        videos.push(vec![PathBuf::from("clip.mp4")]);
-        assert_eq!(videos.take_pending(), vec![PathBuf::from("clip.mp4")]);
+        videos.push(vec![PathBuf::from("clip.mp4"), PathBuf::from("second.mkv")]);
+        assert_eq!(videos.take_next(), Some(PathBuf::from("clip.mp4")));
+        assert_eq!(videos.take_next(), Some(PathBuf::from("second.mkv")));
         assert!(!videos.has_pending());
 
         let old_stop = videos.stop_token();

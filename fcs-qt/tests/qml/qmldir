@@ -4,3 +4,4 @@ ChoiceDialog ../../src/fcs_qt/ChoiceDialog.qml
 Inspector ../../src/fcs_qt/Inspector.qml
 Main ../../src/fcs_qt/Main.qml
 Sidebar ../../src/fcs_qt/Sidebar.qml
+VideoDialog ../../src/fcs_qt/VideoDialog.qml

@@ -528,9 +528,11 @@ impl Studio {
     /// A transient message; `url` is a folder to offer opening, or empty.
     #[qsignal]
     fn toast(&mut self, message: String, url: String);
-    /// Videos are waiting for `takeFrames` or `cancelVideos`: `count` of them, the first `name`.
+    /// The next video to trim, or zero when the picker is finished.
     #[qsignal(qml_name = "videosWaiting")]
     fn videos_waiting(&mut self, count: i32, name: String);
+    #[qsignal(qml_name = "videoPreview")]
+    fn video_preview(&mut self, time: f64, duration: f64, url: String, error: String);
 
     /// Load the models off the UI thread. Called once the window is up, so the user looks at
     /// the app rather than at nothing while shaders compile.
@@ -616,20 +618,31 @@ impl Studio {
         }
     }
 
-    /// Take frames from the waiting videos: `mode` is "every" (seconds in `value`), "at"
-    /// (times), "frames" (frame numbers) or "all". Returns why `value` will not do, or empty
-    /// once the videos are being read.
+    /// Import a time range from the video currently in the picker.
     #[qslot(qml_name = "takeFrames")]
-    fn take_frames(&mut self, mode: String, value: String) -> String {
-        match video::selection(&mode, &value) {
-            Ok(selection) => {
-                for path in self.videos.take_pending() {
-                    self.read_video(path, selection.clone());
-                }
-                String::new()
-            }
-            Err(err) => err,
+    fn take_frames(&mut self, start: f64, end: f64, interval: f64) -> String {
+        if !start.is_finite() || start < 0.0 || end.is_nan() || end < start {
+            return "Choose a valid start and end on the timeline".into();
         }
+        if !interval.is_finite() || interval < 0.0 {
+            return "Choose a positive interval or take all frames".into();
+        }
+        if let Some(path) = self.videos.take_next() {
+            self.read_video(path, start, end, interval);
+            self.show_pending_video();
+        }
+        String::new()
+    }
+
+    #[qslot(qml_name = "previewVideoAt")]
+    fn preview_video_at(&mut self, time: f64) -> bool {
+        self.videos.preview_at(time)
+    }
+
+    #[qslot(qml_name = "skipVideo")]
+    fn skip_video(&mut self) {
+        let _ = self.videos.take_next();
+        self.show_pending_video();
     }
 
     /// Forget the waiting videos.
@@ -860,8 +873,10 @@ impl Studio {
                 |finished| {
                     let progress = finished as f64 / total as f64;
                     handle.invoke_mut(move |studio| {
-                        studio.export_progress = progress;
-                        studio.export_changed();
+                        if progress > studio.export_progress {
+                            studio.export_progress = progress;
+                            studio.export_changed();
+                        }
                     });
                 },
             );
