@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import QtQuick.Shapes
 
 Dialog {
     id: root
@@ -177,6 +178,10 @@ Dialog {
                 fillMode: Image.PreserveAspectFit
                 cache: false
             }
+            TapHandler {
+                enabled: root.hasTimeline
+                onTapped: root.togglePlayback()
+            }
             Text {
                 anchors.centerIn: parent
                 visible: root.picture === ""
@@ -185,56 +190,436 @@ Dialog {
                 font.pixelSize: Theme.body
             }
         }
-        RowLayout {
+        ColumnLayout {
+            id: timelineBox
             Layout.fillWidth: true
-            AppButton {
-                Layout.preferredWidth: 72
-                variant: "ghost"
-                text: root.playing ? qsTr("Pause") : qsTr("Play")
-                enabled: root.hasTimeline
-                onClicked: root.togglePlayback()
-            }
-            Slider {
+            spacing: 6
+
+            RowLayout {
                 Layout.fillWidth: true
-                enabled: root.hasTimeline
-                to: root.duration
-                value: root.position
-                palette.highlight: Theme.accent
-                Accessible.name: qsTr("Playback position")
-                onMoved: root.scrub(value)
+                spacing: 8
+
+                AbstractButton {
+                    id: playButton
+                    Layout.preferredWidth: 32
+                    Layout.preferredHeight: 32
+                    implicitWidth: 32
+                    implicitHeight: 32
+                    enabled: root.hasTimeline
+                    hoverEnabled: true
+                    focusPolicy: Qt.TabFocus
+                    opacity: enabled ? 1 : 0.4
+                    Accessible.role: Accessible.Button
+                    Accessible.name: root.playing ? qsTr("Pause") : qsTr("Play")
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 400
+                    ToolTip.text: root.playing ? qsTr("Pause") : qsTr("Play")
+                    onClicked: root.togglePlayback()
+
+                    background: Rectangle {
+                        radius: width / 2
+                        color: playButton.down ? Theme.rule
+                             : playButton.hovered ? Theme.rule : Theme.surface2
+                        border.width: playButton.visualFocus ? 2 : 1
+                        border.color: playButton.visualFocus ? Theme.focus
+                                    : playButton.hovered ? Theme.rule2 : Theme.rule
+
+                        Behavior on color { ColorAnimation { duration: Theme.fast } }
+                    }
+
+                    contentItem: Item {
+                        Icon {
+                            anchors.centerIn: parent
+                            path: root.playing ? Icons.pause : Icons.play
+                            filled: true
+                            color: Theme.ink
+                            size: 16
+                        }
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "<font color=\"%1\">%2</font> / %3"
+                        .arg(Theme.ink)
+                        .arg(root.clock(root.position))
+                        .arg(root.clock(root.duration))
+                    textFormat: Text.StyledText
+                    Accessible.name: root.clock(root.position) + " / " + root.clock(root.duration)
+                    color: Theme.ink3
+                    font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
+                    elide: Text.ElideRight
+                }
             }
-            Text {
-                text: root.clock(root.position) + " / " + root.clock(root.duration)
-                color: Theme.ink2
-                font.pixelSize: Theme.caption
-                font.features: ({ "tnum": 1 })
-            }
-        }
-        RowLayout {
-            Layout.fillWidth: true
-            visible: root.hasTimeline && root.mode !== "current"
-            AppButton {
-                variant: "ghost"
-                text: qsTr("Start %1").arg(root.clock(range.first.value))
-                Accessible.name: qsTr("Set start to the previewed frame")
-                enabled: !root.busy && root.frameTime >= 0 && root.frameTime <= range.second.value
-                onClicked: range.first.value = root.frameTime
-            }
-            RangeSlider {
-                id: range
+
+            // Both tracks map [0..duration] onto [12 .. width - 12] so the playhead needle
+            // and the inner edges of the [Start and End] brackets line up to the pixel.
+            ColumnLayout {
                 Layout.fillWidth: true
-                to: root.duration
-                palette.highlight: Theme.accent
-                Accessible.name: qsTr("Start and end of frame selection")
-                first.onMoved: root.scrub(first.value)
-                second.onMoved: root.scrub(second.value)
+                spacing: 1
+
+                Slider {
+                    id: scrubber
+                    Layout.fillWidth: true
+                    implicitHeight: 22
+                    leftPadding: 4
+                    rightPadding: 4
+                    topPadding: 0
+                    bottomPadding: 0
+                    hoverEnabled: true
+                    enabled: root.hasTimeline
+                    opacity: enabled ? 1 : 0.4
+                    to: root.duration
+                    Accessible.name: qsTr("Playback position")
+                    ToolTip.visible: (hovered || pressed) && root.hasTimeline
+                    ToolTip.delay: 0
+                    ToolTip.text: root.clock(value)
+                    onMoved: root.scrub(value)
+                    Keys.onSpacePressed: root.togglePlayback()
+
+                    background: Item {
+                        x: 12
+                        y: 0
+                        width: Math.max(0, scrubber.width - 24)
+                        height: scrubber.height
+
+                        Rectangle {
+                            y: 11
+                            width: parent.width
+                            height: 6
+                            radius: 3
+                            color: Theme.surface2
+
+                            Rectangle {
+                                visible: root.hasTimeline && root.mode !== "current"
+                                x: range.first.visualPosition * parent.width
+                                width: Math.max(0, (range.second.visualPosition - range.first.visualPosition) * parent.width)
+                                height: parent.height
+                                radius: 3
+                                color: Qt.alpha(Theme.accent, 0.28)
+                            }
+                            Rectangle {
+                                width: scrubber.visualPosition * parent.width
+                                height: parent.height
+                                radius: 3
+                                color: root.mode === "current" ? Theme.accent : Qt.alpha(Theme.ink, 0.45)
+                            }
+                        }
+                    }
+
+                    handle: Item {
+                        x: scrubber.leftPadding + scrubber.visualPosition * (scrubber.availableWidth - width)
+                        y: 0
+                        width: 16
+                        height: scrubber.height
+
+                        Rectangle {
+                            x: 6
+                            y: 8
+                            width: 4
+                            height: 14
+                            radius: 2
+                            color: Qt.alpha(Theme.bg, 0.75)
+                        }
+                        Rectangle {
+                            x: 7
+                            y: 8
+                            width: 2
+                            height: 14
+                            radius: 1
+                            color: Theme.ink
+                        }
+                        Shape {
+                            width: 16
+                            height: 11
+                            preferredRendererType: Shape.CurveRenderer
+                            scale: scrubber.pressed ? 1.12 : scrubber.hovered ? 1.06 : 1
+                            Behavior on scale { ScaleAnimator { duration: Theme.fast; easing.type: Easing.OutCubic } }
+
+                            ShapePath {
+                                strokeColor: scrubber.visualFocus ? Theme.focus
+                                           : (scrubber.pressed || scrubber.hovered) ? Theme.accent : Theme.bg
+                                strokeWidth: scrubber.visualFocus ? 1.8 : 1.3
+                                fillColor: Theme.ink
+                                joinStyle: ShapePath.RoundJoin
+                                PathSvg { path: "M3 2.5A1.5 1.5 0 0 1 4.5 1h7A1.5 1.5 0 0 1 13 2.5v3.8L8 10.5L3 6.3z" }
+                            }
+                        }
+                    }
+                }
+
+                Binding {
+                    target: scrubber
+                    property: "value"
+                    value: root.position
+                    when: !scrubber.pressed
+                    restoreMode: Binding.RestoreNone
+                }
+
+                RangeSlider {
+                    id: range
+                    Layout.fillWidth: true
+                    visible: root.mode !== "current" && (root.picture === "" || root.duration > 0)
+                    enabled: root.hasTimeline
+                    opacity: enabled ? 1 : 0.4
+                    implicitHeight: 24
+                    leftPadding: 2
+                    rightPadding: 2
+                    topPadding: 0
+                    bottomPadding: 0
+                    hoverEnabled: true
+                    to: root.duration
+                    Accessible.name: qsTr("Start and end of frame selection")
+                    first.onMoved: root.scrub(first.value)
+                    second.onMoved: root.scrub(second.value)
+
+                    background: Item {
+                        id: trimBg
+                        x: 12
+                        y: 0
+                        width: Math.max(0, range.width - 24)
+                        height: range.height
+
+                        readonly property real selX: range.first.visualPosition * width
+                        readonly property real selW: Math.max(0, (range.second.visualPosition - range.first.visualPosition) * width)
+
+                        Rectangle {
+                            y: 2
+                            width: parent.width
+                            height: 20
+                            radius: 3
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Theme.rule
+                            clip: true
+
+                            Repeater {
+                                model: 21
+                                delegate: Rectangle {
+                                    required property int index
+                                    readonly property bool major: index % 5 === 0
+                                    x: (parent.width - 1) * index / 20
+                                    anchors.bottom: parent.bottom
+                                    anchors.bottomMargin: 1
+                                    width: 1
+                                    height: major ? 6 : 3
+                                    color: Qt.alpha(Theme.rule2, major ? 0.42 : 0.24)
+                                }
+                            }
+                        }
+
+                        Item {
+                            x: trimBg.selX
+                            y: 1
+                            width: trimBg.selW
+                            height: 22
+
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.topMargin: 2
+                                anchors.bottomMargin: 2
+                                color: Qt.alpha(Theme.accent, 0.2)
+                            }
+                            Rectangle {
+                                anchors.top: parent.top
+                                width: parent.width
+                                height: 2
+                                color: Theme.accent
+                            }
+                            Rectangle {
+                                anchors.bottom: parent.bottom
+                                width: parent.width
+                                height: 2
+                                color: Theme.accent
+                            }
+                            Text {
+                                visible: parent.width >= 92
+                                anchors.left: parent.left
+                                anchors.leftMargin: 5
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("START")
+                                color: Theme.peach
+                                font.pixelSize: 10
+                                font.weight: Font.Bold
+                                font.letterSpacing: 0.4
+                                Accessible.ignored: true
+                            }
+                            Text {
+                                visible: parent.width >= 92
+                                anchors.right: parent.right
+                                anchors.rightMargin: 5
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("END")
+                                color: Theme.peach
+                                font.pixelSize: 10
+                                font.weight: Font.Bold
+                                font.letterSpacing: 0.4
+                                Accessible.ignored: true
+                            }
+                        }
+
+                        Text {
+                            visible: trimBg.selW < 92 && trimBg.selX > 48
+                            x: trimBg.selX - width - 13
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("START")
+                            color: Theme.peach
+                            font.pixelSize: 10
+                            font.weight: Font.Bold
+                            font.letterSpacing: 0.4
+                            Accessible.ignored: true
+                        }
+                        Text {
+                            visible: trimBg.selW < 92 && (trimBg.width - trimBg.selX - trimBg.selW) > 40
+                            x: trimBg.selX + trimBg.selW + 13
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("END")
+                            color: Theme.peach
+                            font.pixelSize: 10
+                            font.weight: Font.Bold
+                            font.letterSpacing: 0.4
+                            Accessible.ignored: true
+                        }
+
+                        Rectangle {
+                            x: scrubber.visualPosition * parent.width - 1
+                            y: 1
+                            width: 2
+                            height: 22
+                            radius: 1
+                            color: Qt.alpha(Theme.ink, 0.78)
+                        }
+                    }
+
+                    first.handle: Item {
+                        id: firstHandle
+                        x: range.leftPadding + range.first.visualPosition * (range.availableWidth - width)
+                        y: 1
+                        width: 20
+                        height: 22
+                        ToolTip.visible: range.first.hovered || range.first.pressed
+                        ToolTip.delay: 0
+                        ToolTip.text: qsTr("Start %1").arg(root.clock(range.first.value))
+
+                        Rectangle {
+                            x: 0
+                            width: 10
+                            height: 22
+                            topLeftRadius: 4
+                            bottomLeftRadius: 4
+                            topRightRadius: 0
+                            bottomRightRadius: 0
+                            color: range.first.pressed ? Theme.accentDown
+                                 : range.first.hovered ? Theme.accentHover : Theme.accent
+                            border.width: firstHandle.activeFocus ? 2 : 0
+                            border.color: Theme.focus
+
+                            Shape {
+                                anchors.fill: parent
+                                preferredRendererType: Shape.CurveRenderer
+                                ShapePath {
+                                    strokeColor: Theme.textOnAccent
+                                    strokeWidth: 1.8
+                                    fillColor: "transparent"
+                                    capStyle: ShapePath.RoundCap
+                                    joinStyle: ShapePath.RoundJoin
+                                    PathSvg { path: "M3.5 7.5L6.8 11l-3.3 3.5" }
+                                }
+                            }
+                        }
+                    }
+
+                    second.handle: Item {
+                        id: secondHandle
+                        x: range.leftPadding + range.second.visualPosition * (range.availableWidth - width)
+                        y: 1
+                        width: 20
+                        height: 22
+                        ToolTip.visible: range.second.hovered || range.second.pressed
+                        ToolTip.delay: 0
+                        ToolTip.text: qsTr("End %1").arg(root.clock(range.second.value))
+
+                        Rectangle {
+                            x: 10
+                            width: 10
+                            height: 22
+                            topLeftRadius: 0
+                            bottomLeftRadius: 0
+                            topRightRadius: 4
+                            bottomRightRadius: 4
+                            color: range.second.pressed ? Theme.accentDown
+                                 : range.second.hovered ? Theme.accentHover : Theme.accent
+                            border.width: secondHandle.activeFocus ? 2 : 0
+                            border.color: Theme.focus
+
+                            Shape {
+                                anchors.fill: parent
+                                preferredRendererType: Shape.CurveRenderer
+                                ShapePath {
+                                    strokeColor: Theme.textOnAccent
+                                    strokeWidth: 1.8
+                                    fillColor: "transparent"
+                                    capStyle: ShapePath.RoundCap
+                                    joinStyle: ShapePath.RoundJoin
+                                    PathSvg { path: "M6.5 7.5L3.2 11l3.3 3.5" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            AppButton {
-                variant: "ghost"
-                text: qsTr("End %1").arg(root.clock(range.second.value))
-                Accessible.name: qsTr("Set end to the previewed frame")
-                enabled: !root.busy && root.frameTime >= range.first.value
-                onClicked: range.second.value = root.frameTime
+
+            GridLayout {
+                id: trimButtons
+                Layout.fillWidth: true
+                visible: root.mode !== "current" && (root.picture === "" || root.duration > 0)
+                columns: width < startButton.implicitWidth + endButton.implicitWidth + 12 ? 1 : 3
+                rowSpacing: 4
+                columnSpacing: 8
+
+                AppButton {
+                    id: startButton
+                    Layout.fillWidth: trimButtons.columns === 1
+                    implicitHeight: 30
+                    leftPadding: 10
+                    rightPadding: 10
+                    variant: "secondary"
+                    iconPath: Icons.trimStart
+                    font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
+                    text: qsTr("Start %1").arg(root.clock(range.first.value))
+                    Accessible.name: qsTr("Set start to the previewed frame")
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Set start to the previewed frame")
+                    enabled: !root.busy && root.frameTime >= 0 && root.frameTime <= range.second.value
+                    onClicked: range.first.value = root.frameTime
+                }
+
+                Item {
+                    visible: trimButtons.columns === 3
+                    Layout.fillWidth: true
+                }
+
+                AppButton {
+                    id: endButton
+                    Layout.fillWidth: trimButtons.columns === 1
+                    implicitHeight: 30
+                    leftPadding: 10
+                    rightPadding: 10
+                    variant: "secondary"
+                    iconPath: Icons.trimEnd
+                    font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
+                    text: qsTr("End %1").arg(root.clock(range.second.value))
+                    Accessible.name: qsTr("Set end to the previewed frame")
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Set end to the previewed frame")
+                    enabled: !root.busy && root.frameTime >= range.first.value
+                    onClicked: range.second.value = root.frameTime
+                }
             }
         }
         Text {

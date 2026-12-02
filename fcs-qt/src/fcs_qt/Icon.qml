@@ -7,6 +7,7 @@ Item {
     property string path
     property color color: Theme.ink
     property real size: 18
+    property bool filled: false
 
     implicitWidth: size
     implicitHeight: size
@@ -21,8 +22,8 @@ Item {
 
         ShapePath {
             strokeColor: root.color
-            strokeWidth: 1.8
-            fillColor: "transparent"
+            strokeWidth: root.filled ? 1.4 : 1.8
+            fillColor: root.filled ? root.color : "transparent"
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
             PathSvg { path: root.path }

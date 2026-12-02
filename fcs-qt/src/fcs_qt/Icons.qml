@@ -24,4 +24,8 @@ QtObject {
     readonly property string close: "M6 6l12 12M18 6L6 18"
     readonly property string camera: "M4 8.5A2.5 2.5 0 0 1 6.5 6H8l1.5-2h5L16 6h1.5A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5zM12 16a3.5 3.5 0 1 0 0-7a3.5 3.5 0 0 0 0 7z"
     readonly property string faceScan: "M4 8.5V6.5A2.5 2.5 0 0 1 6.5 4H8.5M15.5 4h2A2.5 2.5 0 0 1 20 6.5v2M20 15.5v2a2.5 2.5 0 0 1-2.5 2.5h-2M8.5 20h-2A2.5 2.5 0 0 1 4 17.5v-2M9.5 10v.5M14.5 10v.5M9.5 15a3.5 3.5 0 0 0 5 0"
+    readonly property string play: "M8 5.5l11 6.5L8 18.5z"
+    readonly property string pause: "M7 5.5h3v13H7zM14 5.5h3v13h-3z"
+    readonly property string trimStart: "M5 4v16M5 4h4.5M5 20h4.5M13.5 8.5L17 12l-3.5 3.5"
+    readonly property string trimEnd: "M19 4v16M19 4h-4.5M19 20h-4.5M10.5 8.5L7 12l3.5 3.5"
 }

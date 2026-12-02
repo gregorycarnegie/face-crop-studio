@@ -26,7 +26,7 @@ Item {
         }
 
         function control(text) {
-            return H.descendant(dialog.contentItem, i => i.text === text && i.visible)
+            return H.descendant(dialog.contentItem, i => (i.text === text || i.Accessible.name === text) && i.visible)
         }
 
         function showClip(count, name) {
@@ -90,12 +90,42 @@ Item {
 
         function test_playback_requests_later_frames() {
             showClip(1, "clip.mp4")
-            mouseClick(control("Play"))
+            const play = control("Play")
+            verify(play)
+            verify(!play.text)
+            verify(H.descendant(play, i => i.path === Icons.play && i.filled))
+            mouseClick(play)
             verify(dialog.playing)
             Studio.videoPreview(0, 6, preview, "")
             tryVerify(() => Studio.called("previewVideoAt").some(call => call.args[0] > 0))
-            mouseClick(control("Pause"))
+            const pause = control("Pause")
+            verify(pause)
+            verify(H.descendant(pause, i => i.path === Icons.pause && i.filled))
+            mouseClick(pause)
             verify(!dialog.playing)
+        }
+
+        function test_timeline_playhead_and_trim_brackets_stay_aligned_and_distinct() {
+            showClip(1, "clip.mp4")
+            const scrubber = control("Playback position")
+            const range = control("Start and end of frame selection")
+            verify(scrubber)
+            verify(range)
+            compare(scrubber.width, range.width)
+
+            // Dragging or scrubbing updates the playhead without breaking subsequent binding updates.
+            dialog.scrub(3)
+            Studio.videoPreview(3, 6, preview, "")
+            compare(scrubber.value, 3)
+
+            // Even when Start and End meet at the same timestamp, the left [ bracket stays left of
+            // the right ] bracket so the two markers never overlap.
+            range.setValues(3, 3)
+            const startBracket = range.first.handle.children[0]
+            const endBracket = range.second.handle.children[0]
+            const startRight = range.first.handle.x + startBracket.x + startBracket.width
+            const endLeft = range.second.handle.x + endBracket.x
+            compare(startRight, endLeft)
         }
 
         function test_an_error_keeps_the_dialog_open_and_shows_why() {
