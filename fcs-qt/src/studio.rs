@@ -625,7 +625,8 @@ impl Studio {
             return "Choose a valid start and end on the timeline".into();
         }
         if !interval.is_finite() || interval < 0.0 {
-            return "Choose a positive interval or take all frames".into();
+            // Zero takes every frame in the range.
+            return "Choose an interval of zero or more seconds".into();
         }
         if let Some(path) = self.videos.take_next() {
             self.read_video(path, start, end, interval);

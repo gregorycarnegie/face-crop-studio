@@ -29,6 +29,11 @@ Dialog {
             close()
             return
         }
+        // More videos queued behind the one on screen: keep its preview and trim.
+        if (visible && videos > count && first === name) {
+            count = videos
+            return
+        }
         count = videos
         name = first
         error = ""

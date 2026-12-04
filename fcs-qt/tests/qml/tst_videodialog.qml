@@ -64,6 +64,18 @@ Item {
             tryVerify(() => !dialog.visible)
         }
 
+        function test_queuing_more_videos_keeps_the_current_preview_and_trim() {
+            showClip(1, "clip.mp4")
+            dialog.scrub(2)
+            Studio.videoPreview(2, 6, preview, "")
+            mouseClick(control("Start 0:00.000"))
+            Studio.videosWaiting(3, "clip.mp4")
+            verify(control("clip.mp4 · 3 videos remaining"))
+            compare(dialog.picture, preview)
+            compare(dialog.position, 2)
+            verify(control("Start 0:02.000"))
+        }
+
         function test_the_next_video_starts_with_its_own_range() {
             showClip(2, "a.mp4")
             verify(control("a.mp4 · 2 videos remaining"))

@@ -109,6 +109,10 @@ pub struct Video {
     last_key: Option<f64>,
     /// Longest keyframe interval seen: seeking closer than this redecodes what was decoded.
     key_gap: f64,
+    /// The last seek landed past the start, so a frame without a timestamp has nothing to count from.
+    mid_stream: bool,
+    /// Frames without timestamps were seen: their times count from the start, so seeks rewind there.
+    untimed: bool,
 }
 
 // SAFETY: the contexts belong to this value alone and FFmpeg allows them to be used from any
@@ -200,6 +204,8 @@ impl Video {
             current: None,
             last_key: None,
             key_gap: 0.0,
+            mid_stream: false,
+            untimed: false,
         };
         if video.format.is_null()
             || video.packet.is_null()
@@ -300,6 +306,13 @@ impl Video {
                     let frame = &*self.frame;
                     let base = self.time_base();
                     let time = if frame.best_effort_timestamp == FCS_NOPTS {
+                        // Counting from a keyframe mid-stream would give times a linear read
+                        // never gave; rewind so exact lookups find the frames they named.
+                        if self.current.is_none() && self.mid_stream {
+                            self.untimed = true;
+                            self.seek(0.0)?;
+                            continue;
+                        }
                         None
                     } else {
                         seconds(frame.best_effort_timestamp - self.start, base.num, base.den)
@@ -348,6 +361,15 @@ impl Video {
 
     /// Move to the keyframe at or before `time` seconds; the next decode starts there.
     fn seek(&mut self, time: f64) -> Result<()> {
+        let time = if self.untimed {
+            // Estimated times only hold when counted from the start: decode forward, or rewind.
+            if self.current.is_some_and(|current| time >= current) {
+                return Ok(());
+            }
+            0.0
+        } else {
+            time
+        };
         let base = self.time_base();
         let offset = (time * f64::from(base.den) / f64::from(base.num.max(1))) as i64;
         let ticks = self.start.saturating_add(offset);
@@ -363,6 +385,7 @@ impl Video {
             av_frame_unref(self.frame);
         }
         self.draining = false;
+        self.mid_stream = ticks > self.start;
         self.current = None;
         // The next keyframe follows a jump, not the last one decoded.
         self.last_key = None;
@@ -848,6 +871,21 @@ mod tests {
             video.frame_at(99.0).err(),
             Some(VideoError::NoFrameAt(99.0))
         );
+    }
+
+    #[test]
+    fn untimed_videos_rewind_instead_of_seeking_so_exact_lookups_still_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut video = numbered(&dir, 120, 10);
+        video.untimed = true;
+        let late = video.frame_at_timestamp(9.0).unwrap();
+        assert_eq!(which(&late), 90);
+        // Backward: rewinds to the start rather than to a keyframe mid-stream.
+        let early = video.frame_at_timestamp(0.2).unwrap();
+        assert_eq!((early.time, which(&early)), (0.2, 2));
+        assert!(!video.mid_stream);
+        let again = video.frame_at_timestamp(9.0).unwrap();
+        assert_eq!(which(&again), 90);
     }
 
     #[test]

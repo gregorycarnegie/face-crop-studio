@@ -71,8 +71,14 @@ impl Videos {
 impl Studio {
     /// Hold videos from a drop or the open dialog until the user picks frames.
     pub(super) fn queue_videos(&mut self, videos: Vec<PathBuf>) {
-        if self.videos.push(videos).is_some() {
-            self.show_pending_video();
+        let showing = self.videos.has_pending();
+        if let Some((count, first)) = self.videos.push(videos) {
+            if showing {
+                // The front video is unchanged: keep its preview and trim, update the count.
+                self.videos_waiting(count as i32, first);
+            } else {
+                self.show_pending_video();
+            }
         }
     }
 
