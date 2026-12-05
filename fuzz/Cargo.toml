@@ -15,7 +15,7 @@ unsafe_op_in_unsafe_fn = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 
 [lints.clippy]
-all = { level = "warn", priority = -1 }
+all = "warn"
 
 [dependencies]
 # Not workspace-inherited (see above); keep in step with the root [workspace.dependencies].

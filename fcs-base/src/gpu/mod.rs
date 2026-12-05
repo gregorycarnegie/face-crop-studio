@@ -588,6 +588,7 @@ impl GpuContext {
             label: options.label.as_deref(),
             required_features: features,
             required_limits: limits.clone(),
+            default_queue: Default::default(),
             experimental_features: ExperimentalFeatures::default(),
             memory_hints: options.memory_hints.clone().unwrap_or_default(),
             trace: Trace::default(),
@@ -745,10 +746,11 @@ impl GpuContext {
         self.adapter.as_ref()
     }
 
-    /// Generates a report of global internal counters.
+    /// Generates a report of the device's internal counters.
     pub fn generate_report(&self) -> Option<GpuReport> {
-        self.instance.as_ref().map(|i| {
-            let report = i.generate_report();
+        // wgpu 31 dropped `Instance::generate_report`; the device counters are what remains.
+        self.instance.as_ref().map(|_| {
+            let report = self.device.get_internal_counters();
             GpuReport {
                 summary: format!("{:#?}", report),
             }

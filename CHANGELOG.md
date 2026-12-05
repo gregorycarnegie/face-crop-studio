@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-05
+
 ### Added
 
 - Faces from video. The CLI takes a video file as `--input` and crops the frames
@@ -19,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Experimental CUDA: NVIDIA CUDA Rust (cuda-oxide 0.5.0) now compiles the kernels for Windows as
+  well as Linux, so one embedded PTX module serves both and the nightly NVPTX build is gone.
+  Driver requirements are unchanged.
 - Building from source now needs FFmpeg built once first: `zig run tools/build-ffmpeg.zig`
   (LLVM's clang-cl on Windows, nasm on Linux and macOS). Release archives carry FFmpeg's
   licences, and each release has its exact native sources as a `-native-sources.tar.gz` asset.
@@ -2830,7 +2835,8 @@ First public release. Windows release binaries (`fcs-cli.exe`, `fcs-gui.exe`).
 
 [#4]: https://github.com/gregorycarnegie/face-crop-studio/issues/4
 
-[Unreleased]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v2.4.0...v3.0.0
 [2.4.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v2.3.4...v2.4.0

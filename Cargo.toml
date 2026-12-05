@@ -38,7 +38,7 @@ edition = "2024"
 # in a version that needs a newer rustc than the workflows install.
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
-version = "3.1.0"
+version = "3.2.0"
 
 # Lint policy lives here rather than only in `clippy -- -D warnings` in CI, so a
 # local `cargo clippy` sees exactly what the pipeline sees. Members opt in with
@@ -122,9 +122,9 @@ vstd = "=0.0.0-2026-11-22-0344"
 # nvrtc supplies the PTX container; kernels are precompiled, so no runtime compiler is loaded.
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
 metal = "0.33.0"
-naga = { version = "30.0.2", features = ["wgsl-in", "spv-out", "msl-out"] }
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out", "msl-out"] }
 pollster = "1.0.3"
-wgpu = "30.0.2"
+wgpu = "31.0.1"
 wesl = "0.6.0"
 
 # Camera and platform integration
