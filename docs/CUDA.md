@@ -23,13 +23,13 @@ Uncheck the option to return to automatic WESL/CPU selection.
 
 ## Platforms and requirements
 
-| Platform | Kernel compiler | Runtime requirements |
-| --- | --- | --- |
-| Windows | Rust's built-in NVPTX target, pinned nightly 2026-08-24 | NVIDIA compute capability 8.0+, CUDA driver API 12.0+ and successful PTX loading |
-| Linux (x86_64 / aarch64) | NVIDIA CUDA Rust `cuda-oxide`, pinned revision in `tools/cuda/linux/Cargo.toml` | NVIDIA compute capability 8.0+, CUDA driver API 12.0+ and successful PTX loading |
-| macOS and other platforms | Standard WESL/CPU engines | CUDA option unavailable |
+| Platform | Runtime requirements |
+| --- | --- |
+| Windows, Linux (x86_64 / aarch64) | NVIDIA compute capability 8.0+, CUDA driver API 12.0+ and successful PTX loading |
+| macOS and other platforms | Standard WESL/CPU engines; CUDA option unavailable |
 
-Both compilers use the same Rust bodies for general/grouped convolution, dedicated
+One PTX module, compiled by NVIDIA CUDA Rust (`cuda-oxide`, pinned in
+`tools/cuda/oxide/Cargo.toml`), serves both platforms. Its kernels cover general/grouped convolution, dedicated
 pointwise/depthwise convolution, fused bias/ReLU, add and nearest-neighbour upsampling.
 Each level's class, box and keypoint heads run as one merged convolution, split over input
 channels into partial sums that a second kernel adds in a fixed order (no atomics), so the
@@ -61,25 +61,19 @@ variants, not separate product features; they stay as benchmark/reference shader
 Normal builds use the checked-in PTX and stay on the workspace's stable Rust toolchain.
 CI checks source fingerprints so a Rust kernel change cannot leave stale embedded PTX.
 
-Windows kernel regeneration (Python and rustup required):
-
-```powershell
-rustup toolchain install nightly-2026-08-24 --profile minimal --component rust-src
-zig run tools/cuda/build_kernels.zig -- --platform windows
-```
-
-Linux regeneration uses NVIDIA's compiler and its pinned nightly:
+Regenerating the PTX uses cuda-oxide v0.5.0 and its pinned toolchain, on Windows or Linux:
 
 ```bash
-rustup toolchain install nightly-2026-10-11 --profile minimal --component rust-src,rustc-dev,llvm-tools
-cargo +nightly-2026-10-11 install --git https://github.com/NVIDIA/cuda-rust.git --rev e027ac324f663e8408c13c116d7dddd58d5e8daf --locked cargo-oxide
-zig run tools/cuda/build_kernels.zig -- --platform linux
+rustup toolchain install 1.99.1 --profile minimal --component rust-src,rustc-dev,llvm-tools
+cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git --rev 32b93c104dc6e6445a9884f8e16f4862f2da951f --locked cargo-oxide
+zig run tools/cuda/build_kernels.zig
 ```
 
-The current kernels need no toolkit math libraries during compilation. See
-[NVIDIA's compiler setup](https://nvidia.github.io/cuda-rust/cuda-oxide/getting-started/installation.html)
-for the complete upstream prerequisites when adding such operations. Windows uses
-[Rust's NVPTX target](https://doc.rust-lang.org/rustc/platform-support/nvptx64-nvidia-cuda.html).
+The current kernels need no toolkit math libraries, but cargo-oxide still checks its upstream
+prerequisites: [Linux](https://nvidia.github.io/cuda-rust/cuda-oxide/getting-started/installation.html)
+(LLVM 21+) and [Windows](https://nvidia.github.io/cuda-rust/cuda-oxide/getting-started/windows.html)
+(CUDA Toolkit 13+, `LIBCLANG_PATH`, vcpkg `libffi:x64-windows`). `cargo oxide doctor` reports
+what is missing. Windows and Linux hosts emit the same kernels in a different function order.
 
 Run the hardware test explicitly on a compatible NVIDIA machine:
 
@@ -92,7 +86,7 @@ zig run tools/cuda/build_kernels.zig -- --check
 ```
 
 The hardware test compares all nine network output maps against the built-in CPU graph
-and checks simultaneous inferences using both the Windows and NVIDIA Linux compiler outputs.
+and checks simultaneous inferences.
 It fails on missing models/drivers/hardware. Ordinary CI deliberately ignores this hardware
 test; it still tests legacy configuration, opt-in policy, CLI conflicts and GUI confirmation.
 The second hardware test compares CUDA and CPU face counts, scores and boxes on all the

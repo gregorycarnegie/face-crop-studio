@@ -635,7 +635,7 @@ mod tests {
     fn cuda_matches_cpu_and_is_safe_for_concurrent_inference() -> Result<()> {
         let path =
             fcs_base::model_path("models/scrfd80k_500m_640.onnx")?.context("model required")?;
-        let mut cuda = CudaDetector::load(&path)?;
+        let cuda = CudaDetector::load(&path)?;
         let cpu = crate::scrfd::plan::ScrfdWeights::load(&path)?;
         let side = INPUT_SIZE as usize;
         // Landscape pads below the image and portrait to its right, as letterboxes do.
@@ -673,21 +673,12 @@ mod tests {
             }
             Ok(())
         };
-        for ptx in [
-            include_str!("../../../fcs-base/src/cuda/windows.ptx"),
-            include_str!("../../../fcs-base/src/cuda/linux.ptx"),
-        ] {
-            cuda.kernels = Arc::new(Kernels::from_ptx(ptx)?);
-            // Executors captured the previous module's kernels.
-            cuda.idle.get_mut().unwrap().clear();
-            check(&cuda)?;
-            std::thread::scope(|scope| -> Result<()> {
-                let first = scope.spawn(|| check(&cuda));
-                let second = scope.spawn(|| check(&cuda));
-                first.join().expect("CUDA worker panic")?;
-                second.join().expect("CUDA worker panic")
-            })?;
-        }
-        Ok(())
+        check(&cuda)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let first = scope.spawn(|| check(&cuda));
+            let second = scope.spawn(|| check(&cuda));
+            first.join().expect("CUDA worker panic")?;
+            second.join().expect("CUDA worker panic")
+        })
     }
 }

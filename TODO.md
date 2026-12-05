@@ -52,9 +52,8 @@ next to decoding and encoding, on a backend that is opt-in.
   dev machine). Last breakdown: pointwise convolutions ~0.41 ms, merged heads ~0.15 ms,
   depthwise ~0.13 ms, other 3x3 convolutions ~0.13 ms.
 - [ ] Tile the pointwise (1x1) convolutions, which are matrix multiplies, through shared memory
-  or registers. Both compilers have to accept the same `tools/cuda/kernels.rs` -- Rust's NVPTX
-  target on Windows and cuda-oxide on Linux -- so check how each declares shared memory and
-  block barriers before designing around them.
+  or registers. cuda-oxide now compiles the kernels for both platforms, so its shared-memory
+  and barrier APIs (`cuda_device`) are the only ones to design around.
 - [ ] Re-measure against WESL with `cargo run --release -p fcs-utils --example cuda_comparison`
   (it uses mimalloc, like the application; the system allocator adds ~0.6 ms of page faults).
 

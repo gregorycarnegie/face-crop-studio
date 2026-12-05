@@ -392,89 +392,86 @@ mod tests {
             CropShape::Rectangle,
             CropShape::KochRectangle { iterations: 4 },
         ];
-        for ptx in [
-            include_str!("../../../fcs-base/src/cuda/windows.ptx"),
-            include_str!("../../../fcs-base/src/cuda/linux.ptx"),
-        ] {
-            let cuda = CudaEnhancer::new(Arc::new(Kernels::from_ptx(ptx)?));
-            let sixteen = DynamicImage::ImageLuma16(image::ImageBuffer::from_pixel(
-                3,
-                2,
-                image::Luma([40000u16]),
-            ));
-            let unchanged = cuda.apply(&sixteen, &neutral, None)?;
-            assert_eq!(unchanged.color(), sixteen.color());
-            assert_eq!(unchanged.as_bytes(), sixteen.as_bytes());
-            for (width, height) in [(1, 1), (1, 7), (17, 13), (96, 65)] {
-                let image = DynamicImage::ImageRgba8(RgbaImage::from_fn(width, height, |x, y| {
-                    image::Rgba([
-                        ((x * 17 + y * 7) % 256) as u8,
-                        ((x * 3 + y * 23) % 256) as u8,
-                        ((x * 11 + y * 13) % 256) as u8,
-                        ((x * 31 + y * 19) % 256) as u8,
-                    ])
-                }));
-                for (label, settings) in &cases {
-                    let expected = wesl.apply(&image, settings, None)?;
-                    let actual = cuda.apply(&image, settings, None)?;
-                    compare(
-                        &actual,
-                        &expected,
-                        if *label == "combined" { 4 } else { 1 },
-                        label,
-                    );
-                }
-                for shape in &shapes {
-                    for (softness, intensity) in [(0.0, 0.0), (0.3, 0.7)] {
-                        let expected = wesl.apply_shape_mask_gpu(
-                            &image,
-                            shape,
-                            softness,
-                            intensity,
-                            RgbaColor::opaque(20, 50, 90),
-                        )?;
-                        let actual = cuda.apply_shape(
-                            &image,
-                            shape,
-                            softness,
-                            intensity,
-                            RgbaColor::opaque(20, 50, 90),
-                        )?;
-                        match (actual, expected) {
-                            (Some(a), Some(b)) => compare(
-                                &a,
-                                &b,
-                                1,
-                                &format!(
-                                    "shape {shape:?}, {width}x{height}, softness={softness}, intensity={intensity}"
-                                ),
+        let cuda = CudaEnhancer::new(Arc::new(Kernels::from_ptx(include_str!(
+            "../../../fcs-base/src/cuda/kernels.ptx"
+        ))?));
+        let sixteen = DynamicImage::ImageLuma16(image::ImageBuffer::from_pixel(
+            3,
+            2,
+            image::Luma([40000u16]),
+        ));
+        let unchanged = cuda.apply(&sixteen, &neutral, None)?;
+        assert_eq!(unchanged.color(), sixteen.color());
+        assert_eq!(unchanged.as_bytes(), sixteen.as_bytes());
+        for (width, height) in [(1, 1), (1, 7), (17, 13), (96, 65)] {
+            let image = DynamicImage::ImageRgba8(RgbaImage::from_fn(width, height, |x, y| {
+                image::Rgba([
+                    ((x * 17 + y * 7) % 256) as u8,
+                    ((x * 3 + y * 23) % 256) as u8,
+                    ((x * 11 + y * 13) % 256) as u8,
+                    ((x * 31 + y * 19) % 256) as u8,
+                ])
+            }));
+            for (label, settings) in &cases {
+                let expected = wesl.apply(&image, settings, None)?;
+                let actual = cuda.apply(&image, settings, None)?;
+                compare(
+                    &actual,
+                    &expected,
+                    if *label == "combined" { 4 } else { 1 },
+                    label,
+                );
+            }
+            for shape in &shapes {
+                for (softness, intensity) in [(0.0, 0.0), (0.3, 0.7)] {
+                    let expected = wesl.apply_shape_mask_gpu(
+                        &image,
+                        shape,
+                        softness,
+                        intensity,
+                        RgbaColor::opaque(20, 50, 90),
+                    )?;
+                    let actual = cuda.apply_shape(
+                        &image,
+                        shape,
+                        softness,
+                        intensity,
+                        RgbaColor::opaque(20, 50, 90),
+                    )?;
+                    match (actual, expected) {
+                        (Some(a), Some(b)) => compare(
+                            &a,
+                            &b,
+                            1,
+                            &format!(
+                                "shape {shape:?}, {width}x{height}, softness={softness}, intensity={intensity}"
                             ),
-                            (None, None) => {}
-                            _ => panic!("CUDA/WESL shape fallback differs"),
-                        }
+                        ),
+                        (None, None) => {}
+                        _ => panic!("CUDA/WESL shape fallback differs"),
                     }
                 }
             }
-            let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
-                33,
-                19,
-                image::Rgba([230, 30, 40, 128]),
-            ));
-            let settings = &cases.last().unwrap().1;
-            let expected = cuda.apply(&image, settings, None)?;
-            std::thread::scope(|scope| -> Result<()> {
-                let first = scope.spawn(|| cuda.apply(&image, settings, None));
-                let second = scope.spawn(|| cuda.apply(&image, settings, None));
-                compare(&first.join().unwrap()?, &expected, 0, "concurrent export");
-                compare(&second.join().unwrap()?, &expected, 0, "concurrent export");
-                Ok(())
-            })?;
-            assert_eq!(
-                cuda.apply(&DynamicImage::new_rgba8(0, 0), &neutral, None)?
-                    .width(),
-                0
-            );
         }
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            33,
+            19,
+            image::Rgba([230, 30, 40, 128]),
+        ));
+        let settings = &cases.last().unwrap().1;
+        let expected = cuda.apply(&image, settings, None)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let first = scope.spawn(|| cuda.apply(&image, settings, None));
+            let second = scope.spawn(|| cuda.apply(&image, settings, None));
+            compare(&first.join().unwrap()?, &expected, 0, "concurrent export");
+            compare(&second.join().unwrap()?, &expected, 0, "concurrent export");
+            Ok(())
+        })?;
+        assert_eq!(
+            cuda.apply(&DynamicImage::new_rgba8(0, 0), &neutral, None)?
+                .width(),
+            0
+        );
         Ok(())
     }
 }

@@ -5,10 +5,7 @@ use cudarc::{
 };
 use std::sync::Arc;
 
-#[cfg(target_os = "windows")]
-pub(crate) const PTX: &str = include_str!("windows.ptx");
-#[cfg(target_os = "linux")]
-pub(crate) const PTX: &str = include_str!("linux.ptx");
+pub(crate) const PTX: &str = include_str!("kernels.ptx");
 
 /// Every kernel in the embedded PTX, resolved once on the first capable device; loading them
 /// all is also the module's validation.

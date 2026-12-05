@@ -1,10 +1,12 @@
-//! Regenerate the embedded PTX using NVIDIA CUDA Rust on Linux or rustc NVPTX on Windows.
+//! Regenerate the embedded PTX with NVIDIA CUDA Rust (cuda-oxide), on Windows or Linux.
 //!
-//! Run from the repository root: zig run tools/cuda/build_kernels.zig -- [--platform windows|linux] [--check]
+//! Run from the repository root: zig run tools/cuda/build_kernels.zig -- [--check]
 const std = @import("std");
 const Io = std.Io;
 
 const kernels_path = "tools/cuda/kernels.rs";
+const project = "tools/cuda/oxide";
+const output = "fcs-base/src/cuda/kernels.ptx";
 
 fn isWord(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
@@ -14,9 +16,8 @@ fn readFile(gpa: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
     return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
 }
 
-fn fingerprint(gpa: std.mem.Allocator, io: Io, platform: []const u8) ![64]u8 {
+fn fingerprint(gpa: std.mem.Allocator, io: Io) ![64]u8 {
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    const project = try std.fmt.allocPrint(gpa, "tools/cuda/{s}", .{platform});
     var paths: std.ArrayList([]const u8) = .empty;
     try paths.append(gpa, kernels_path);
     for ([_][]const u8{ "Cargo.toml", "Cargo.lock", "rust-toolchain.toml" }) |name|
@@ -106,67 +107,32 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
 
-    var platform: []const u8 = if (@import("builtin").os.tag == .windows) "windows" else "linux";
     var check = false;
     const args = try init.minimal.args.toSlice(gpa);
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--check")) {
-            check = true;
-        } else if (std.mem.eql(u8, args[i], "--platform") and i + 1 < args.len) {
-            i += 1;
-            platform = args[i];
-        } else return error.BadArguments;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--check")) check = true else return error.BadArguments;
     }
-    if (!std.mem.eql(u8, platform, "windows") and !std.mem.eql(u8, platform, "linux")) return error.BadArguments;
 
     var out_buf: [512]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &out_buf);
     const w = &stdout.interface;
 
     if (check) {
-        for ([_][]const u8{ "windows", "linux" }) |p| {
-            const artifact = try readFile(gpa, io, try std.fmt.allocPrint(gpa, "fcs-base/src/cuda/{s}.ptx", .{p}));
-            const want = try std.fmt.allocPrint(gpa, "// Source SHA256: {s}", .{try fingerprint(gpa, io, p)});
-            if (std.mem.indexOf(u8, artifact, want) == null) {
-                std.debug.print("Regenerate {s} PTX with zig run tools/cuda/build_kernels.zig -- --platform {s}\n", .{ p, p });
-                std.process.exit(1);
-            }
+        const artifact = try readFile(gpa, io, output);
+        const want = try std.fmt.allocPrint(gpa, "// Source SHA256: {s}", .{try fingerprint(gpa, io)});
+        if (std.mem.indexOf(u8, artifact, want) == null) {
+            std.debug.print("Regenerate the PTX with zig run tools/cuda/build_kernels.zig\n", .{});
+            std.process.exit(1);
         }
         try w.writeAll("Embedded CUDA artifacts match their Rust sources\n");
         try w.flush();
         return;
     }
 
-    const project = try std.fmt.allocPrint(gpa, "tools/cuda/{s}", .{platform});
-    var raw: []u8 = undefined;
-    if (std.mem.eql(u8, platform, "windows")) {
-        try run(gpa, io, &.{
-            "cargo",               "+nightly-2026-08-24",                                  "rustc",
-            "--manifest-path",     try std.fs.path.join(gpa, &.{ project, "Cargo.toml" }), "--target-dir",
-            "target/cuda-kernels", "--target",                                             "nvptx64-nvidia-cuda",
-            "-Z",                  "build-std=core",                                       "--release",
-            "--",                  "--emit=asm",
-        }, ".");
-        const dir_path = "target/cuda-kernels/nvptx64-nvidia-cuda/release";
-        var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
-        defer dir.close(io);
-        var walker = try dir.walk(gpa);
-        var found: ?[]const u8 = null;
-        while (try walker.next(io)) |entry| {
-            const base = std.fs.path.basename(entry.path);
-            if (std.mem.startsWith(u8, base, "fcs_cuda_kernels") and std.mem.endsWith(u8, base, ".s")) {
-                if (found != null) return error.AmbiguousPtx;
-                found = try std.fs.path.join(gpa, &.{ dir_path, entry.path });
-            }
-        }
-        raw = try readFile(gpa, io, found orelse return error.NoPtx);
-    } else {
-        try run(gpa, io, &.{ "cargo", "oxide", "build", "--arch", "sm_80" }, project);
-        raw = try readFile(gpa, io, try std.fs.path.join(gpa, &.{ project, "fcs_cuda_kernels.ptx" }));
-    }
-
-    var ptx: []u8 = raw;
+    try run(gpa, io, &.{ "cargo", "oxide", "build", "--arch", "sm_80" }, project);
+    const raw = try readFile(gpa, io, project ++ "/fcs_cuda_kernels.ptx");
+    // LLVM on Windows writes CRLF. Linux builds order the functions differently; the code is the same.
+    var ptx: []u8 = try std.mem.replaceOwned(u8, gpa, raw, "\r\n", "\n");
     if (std.mem.indexOf(u8, ptx, ".extern .func") != null) {
         std.debug.print("PTX must be self-contained; found an unresolved device function\n", .{});
         std.process.exit(1);
@@ -184,12 +150,11 @@ pub fn main(init: std.process.Init) !void {
         ptx = try replaceWord(gpa, ptx, matched orelse return error.MissingEntry, name);
     }
 
-    const output = try std.fmt.allocPrint(gpa, "fcs-base/src/cuda/{s}.ptx", .{platform});
     try Io.Dir.cwd().createDirPath(io, "fcs-base/src/cuda");
     const text = try std.fmt.allocPrint(
         gpa,
         "// Generated by tools/cuda/build_kernels.zig; edit tools/cuda/kernels.rs.\n// Source SHA256: {s}\n{s}",
-        .{ try fingerprint(gpa, io, platform), ptx },
+        .{ try fingerprint(gpa, io), ptx },
     );
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = text });
     try w.print("{s}\n", .{output});

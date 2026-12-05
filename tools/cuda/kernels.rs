@@ -1,4 +1,4 @@
-// Both compilers use these NCHW kernels. The host validates all shapes and buffer lengths.
+// NCHW kernels, compiled by cuda-oxide through tools/cuda/oxide. The host validates all shapes and buffer lengths.
 device_fn! {
     fn byte(value: f32) -> u32 {
         let v = value.max(0.0).min(255.0);
