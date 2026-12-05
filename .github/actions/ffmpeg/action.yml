@@ -3,12 +3,15 @@ description: Pinned static FFmpeg libraries and their corresponding sources
 runs:
   using: composite
   steps:
-    - uses: actions/cache@v6
+    # Restore and save are split because rust-cache's post step empties every
+    # unknown folder under target/ before a combined cache's post step saves it,
+    # which stored a 2 KB entry that later runs restored as a "hit". v2 skips those.
+    - uses: actions/cache/restore@v6
       with:
         path: |
           target/ffmpeg
           target/ffmpeg-sources.tar.gz
-        key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('fcs-video/vcpkg.json', 'tools/build-ffmpeg.zig') }}
+        key: ffmpeg-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('fcs-video/vcpkg.json', 'tools/build-ffmpeg.zig') }}
       id: native
     # dav1d's assembly needs nasm; vcpkg fetches its own only on Windows.
     - if: steps.native.outputs.cache-hit != 'true' && runner.os == 'Linux'
@@ -24,6 +27,13 @@ runs:
     - if: steps.native.outputs.cache-hit != 'true'
       shell: bash
       run: zig run tools/build-ffmpeg.zig
+    - if: steps.native.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          target/ffmpeg
+          target/ffmpeg-sources.tar.gz
+        key: ${{ steps.native.outputs.cache-primary-key }}
     # Only target/ffmpeg and the sources archive are used after the build. The
     # vcpkg checkout and build tree are gigabytes that rust-cache would save,
     # and its cleanup logs an ENOENT error for every `tests` folder inside.
