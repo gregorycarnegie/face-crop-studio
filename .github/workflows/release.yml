@@ -42,6 +42,9 @@ jobs:
 
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
+        with:
+          # Restore only: a cache saved under a release tag is never reused.
+          save-if: false
 
       - name: Validate WESL shaders
         run: cargo test -p fcs-utils wesl_validation_tests
@@ -139,6 +142,9 @@ jobs:
 
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
+        with:
+          # Restore only: a cache saved under a release tag is never reused.
+          save-if: false
 
       - name: Install NSIS
         # Guard kept for when arm64 returns: NSIS ships an x86 makensis and

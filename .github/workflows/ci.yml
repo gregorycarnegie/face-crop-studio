@@ -322,6 +322,9 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
+          # Pull requests and release tags restore master's cache; their own copies would
+          # never be reused and push the repo past its 10 GB cache limit.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install cargo-nextest and cargo-llvm-cov
         uses: taiki-e/install-action@v2

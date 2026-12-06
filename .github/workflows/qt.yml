@@ -164,14 +164,15 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy, rustfmt
 
-      # Both: the packages build fcs-cli from the root workspace.
+      # fcs-qt only: the root workspace's target holds just the packages' release fcs-cli
+      # build, and caching it on every leg helped push the repo past its 10 GB cache limit.
+      # Saved from master only; pull requests and release tags restore master's.
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: |
-            fcs-qt
-            .
+          workspaces: fcs-qt
           key: ${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # ── Checks ───────────────────────────────────────────────────────────
       - name: Format

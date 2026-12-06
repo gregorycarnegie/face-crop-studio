@@ -49,13 +49,21 @@ runs:
       id: cache-native
       uses: actions/cache@v6
       with:
+        # Only what the three builds install: the runner image preinstalls gigabytes under
+        # /usr/local/lib (Android SDK, node modules), and caching the whole folder made each
+        # entry ~4 GB, pushing the repo past its 10 GB cache limit. v2 drops those entries.
         path: |
-          /usr/local/lib
-          /usr/local/include
+          /usr/local/lib/libdav1d*
+          /usr/local/lib/libde265*
+          /usr/local/lib/libheif*
+          /usr/local/lib/pkgconfig
+          /usr/local/include/dav1d
+          /usr/local/include/libde265
+          /usr/local/include/libheif
         # runner.arch is part of the key because x64 and arm64 runners share the
         # same runner.os ("Linux"); without it an arm64 job restores x86_64 .so
         # files and fails at link time.
-        key: linux-native-deps-${{ runner.os }}${{ steps.distro.outputs.release }}-${{ runner.arch }}-nosharpyuv-dav1d${{ inputs.dav1d-version }}-de265${{ inputs.de265-version }}-heif${{ inputs.libheif-version }}
+        key: linux-native-deps-v2-${{ runner.os }}${{ steps.distro.outputs.release }}-${{ runner.arch }}-nosharpyuv-dav1d${{ inputs.dav1d-version }}-de265${{ inputs.de265-version }}-heif${{ inputs.libheif-version }}
 
     - name: Build dav1d from source
       if: steps.cache-native.outputs.cache-hit != 'true'
