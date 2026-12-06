@@ -79,7 +79,7 @@ fn queue_row(e: &Entry) -> Value {
         Status::Failed(err) => ("failed", err.as_str()),
     };
     json!({
-        "name": file_name(e.source.name()),
+        "name": row_name(&e.source),
         "thumb": if matches!(e.status, Status::Done) { images::url(&thumb_key(e.uid, e.rev)) } else { String::new() },
         "status": status,
         "error": error,
@@ -87,6 +87,21 @@ fn queue_row(e: &Entry) -> Value {
         "selected": e.selected.iter().filter(|s| **s).count(),
         "mapped": e.mapped.clone().unwrap_or_default(),
     })
+}
+
+/// A video frame's stand-in name (`clip_t00-01-23.500_f002505.mp4`) puts the time mid-string,
+/// where the list's middle elision hid it; the row shows `clip.mp4 · 1:23.500` instead.
+fn row_name(source: &Source) -> String {
+    match source {
+        Source::Frame { video, time, .. } => format!("{} · {}", file_name(video), clock(*time)),
+        other => file_name(other.name()),
+    }
+}
+
+/// `m:ss.mmm`, as the video dialog's `clock()` shows it.
+fn clock(seconds: f64) -> String {
+    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
 }
 
 pub(super) fn thumb_key(uid: u64, rev: u32) -> String {
@@ -112,5 +127,23 @@ pub(super) fn photos(n: usize) -> String {
         "1 photo".into()
     } else {
         format!("{n} photos")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_video_frame_row_names_its_video_and_time_and_a_photo_its_file() {
+        let frame = |time| Source::Frame {
+            video: PathBuf::from("dir/clip.mp4"),
+            time,
+            name: PathBuf::from("dir/clip_t00-01-23.500_f002505.mp4"),
+        };
+        assert_eq!(row_name(&frame(83.5)), "clip.mp4 · 1:23.500");
+        assert_eq!(row_name(&frame(3723.0004)), "clip.mp4 · 62:03.000");
+        assert_eq!(row_name(&frame(-1.0)), "clip.mp4 · 0:00.000");
+        assert_eq!(row_name(&Source::File(PathBuf::from("dir/a.jpg"))), "a.jpg");
     }
 }
