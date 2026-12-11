@@ -31,8 +31,8 @@ fcs-video = { path = "../fcs-video" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico"] }
 log = "0.4.35"
 qtbridge = { version = "0.4.1", features = ["serde_json"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # Compile cpp/image_provider.cpp against Qt; both already come in through cxx-qt.
 [build-dependencies]
