@@ -332,8 +332,29 @@ pub fn resizeLinear(gpa: Allocator, src: Image, width: usize, height: usize) !Im
 /// `cv2.resize` of a float32 3-channel HWC image, INTER_LINEAR: OpenCV's float path, whose
 /// weights stay floating point (no 11-bit quantisation).
 pub fn resizeLinearF32(gpa: Allocator, src: []const f32, sw: usize, sh: usize, dw: usize, dh: usize) ![]f32 {
-    if (sw == 0 or sh == 0 or dw == 0 or dh == 0 or src.len != sw * sh * 3) return error.EmptyImage;
-    if (sw == dw and sh == dh) return gpa.dupe(f32, src);
+    if (src.len != sw * sh * 3) return error.EmptyImage;
+    return resizeLinearTexels(gpa, F32Texels{ .pixels = src, .width = sw }, sw, sh, dw, dh);
+}
+
+const F32Texels = struct {
+    pixels: []const f32,
+    width: usize,
+    fn texel(self: F32Texels, x: usize, y: usize) [3]f32 {
+        return self.pixels[(y * self.width + x) * 3 ..][0..3].*;
+    }
+};
+
+/// `resizeLinearF32` reading an `sw` x `sh` source through `src.texel(x, y) [3]f32`, so the
+/// source need not exist as a buffer (a padded crop of a u8 image, say).
+pub fn resizeLinearTexels(gpa: Allocator, src: anytype, sw: usize, sh: usize, dw: usize, dh: usize) ![]f32 {
+    if (sw == 0 or sh == 0 or dw == 0 or dh == 0) return error.EmptyImage;
+    if (sw == dw and sh == dh) {
+        const out = try gpa.alloc(f32, dw * dh * 3);
+        for (0..dh) |y| for (0..dw) |x| {
+            out[(y * dw + x) * 3 ..][0..3].* = src.texel(x, y);
+        };
+        return out;
+    }
     const scale_x = 1 / (@as(f64, @floatFromInt(dw)) / @as(f64, @floatFromInt(sw)));
     const scale_y = 1 / (@as(f64, @floatFromInt(dh)) / @as(f64, @floatFromInt(sh)));
     const Weights = struct { first: usize, second: usize, a0: f32, a1: f32 };
@@ -370,11 +391,10 @@ pub fn resizeLinearF32(gpa: Allocator, src: []const f32, sw: usize, sh: usize, d
     var row1 = try gpa.alloc(f32, row_len);
     defer gpa.free(row1);
     const HResampleF32 = struct {
-        fn run(src_pixels: []const f32, src_w: usize, x_taps: []const Weights, sy: usize, dst_row: []f32) void {
-            const line = src_pixels[sy * src_w * 3 ..][0 .. src_w * 3];
+        fn run(s: @TypeOf(src), x_taps: []const Weights, sy: usize, dst_row: []f32) void {
             for (x_taps, 0..) |tx, x| {
-                const p0 = line[tx.first * 3 ..][0..3];
-                const p1 = line[tx.second * 3 ..][0..3];
+                const p0 = s.texel(tx.first, sy);
+                const p1 = s.texel(tx.second, sy);
                 const d = dst_row[x * 3 ..][0..3];
                 d[0] = p0[0] * tx.a0 + p1[0] * tx.a1;
                 d[1] = p0[1] * tx.a0 + p1[1] * tx.a1;
@@ -393,18 +413,18 @@ pub fn resizeLinearF32(gpa: Allocator, src: []const f32, sw: usize, sh: usize, d
             if (ty.second == ty.first) {
                 @memcpy(row1, row0);
             } else {
-                HResampleF32.run(src, sw, xs, ty.second, row1);
+                HResampleF32.run(src, xs, ty.second, row1);
             }
             prev_y1 = ty.second;
         } else {
             if (ty.first != prev_y0) {
-                HResampleF32.run(src, sw, xs, ty.first, row0);
+                HResampleF32.run(src, xs, ty.first, row0);
                 prev_y0 = ty.first;
             }
             if (ty.second == ty.first) {
                 @memcpy(row1, row0);
             } else if (ty.second != prev_y1) {
-                HResampleF32.run(src, sw, xs, ty.second, row1);
+                HResampleF32.run(src, xs, ty.second, row1);
             }
             prev_y1 = ty.second;
         }

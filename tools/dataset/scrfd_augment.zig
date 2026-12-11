@@ -175,36 +175,39 @@ pub fn crop(gpa: Allocator, src: Image, ann: Annotation, p: Patch) !struct { Ima
     return .{ .{ .width = side, .height = side, .pixels = pixels }, try cropAnnotation(gpa, ann, p) };
 }
 
-/// Same as `crop`, converting only the cropped rectangle from RGB u8 to f32 (avoids converting
-/// the entire decoded image to float32 before cropping).
-pub fn cropRgb8(gpa: Allocator, src: img.Image, ann: Annotation, p: Patch) !struct { Image, Annotation } {
-    const side: usize = @intCast(p.side);
-    const pixels = try gpa.alloc(f32, side * side * 3);
-    @memset(pixels, 128);
-    const w: i64 = @intCast(src.width);
-    const h: i64 = @intCast(src.height);
-    const x0 = @max(0, p.left);
-    const y0 = @max(0, p.top);
-    const x1 = @min(w, p.left + p.side);
-    const y1 = @min(h, p.top + p.side);
-    if (x1 > x0) {
-        const span: usize = @intCast((x1 - x0) * 3);
-        var y = y0;
-        while (y < y1) : (y += 1) {
-            const from = src.pixels[@intCast((y * w + x0) * 3)..][0..span];
-            const dst = pixels[@intCast(((y - p.top) * p.side + (x0 - p.left)) * 3)..][0..span];
-            for (dst, from) |*d, s| d.* = @floatFromInt(s);
-        }
+/// The patch of a u8 RGB image as `crop` would hold it in float (grey 128 outside the image),
+/// read pixel by pixel so `cropResizeRgb8` never builds the crop.
+const PatchTexels = struct {
+    src: img.Image,
+    p: Patch,
+    pub fn texel(self: PatchTexels, x: usize, y: usize) [3]f32 {
+        const sx = self.p.left + @as(i64, @intCast(x));
+        const sy = self.p.top + @as(i64, @intCast(y));
+        if (sx < 0 or sy < 0 or sx >= @as(i64, @intCast(self.src.width)) or sy >= @as(i64, @intCast(self.src.height))) return @splat(128);
+        const px = self.src.pixels[(@as(usize, @intCast(sy)) * self.src.width + @as(usize, @intCast(sx))) * 3 ..][0..3];
+        return .{ @floatFromInt(px[0]), @floatFromInt(px[1]), @floatFromInt(px[2]) };
     }
-    return .{ .{ .width = side, .height = side, .pixels = pixels }, try cropAnnotation(gpa, ann, p) };
+};
+
+/// `crop` then `resize`, from a decoded RGB u8 image. The bilinear taps read the values the
+/// float crop would hold, so the result is identical without the crop's full-size buffer
+/// (up to 2x the short side, mostly grey: journal:TRAIN-PERF:0006).
+pub fn cropResizeRgb8(gpa: Allocator, src: img.Image, ann: Annotation, p: Patch) !struct { Image, Annotation } {
+    const side: usize = @intCast(p.side);
+    const out = try img.resizeLinearTexels(gpa, PatchTexels{ .src = src, .p = p }, side, side, t.size, t.size);
+    return .{ .{ .width = t.size, .height = t.size, .pixels = out }, try resizeAnnotation(gpa, try cropAnnotation(gpa, ann, p), side, side) };
 }
 
 /// `Resize((640, 640), keep_ratio=False)`: bilinear, boxes and points scaled by float32
 /// factors and clipped to the image.
 pub fn resize(gpa: Allocator, src: Image, ann: Annotation) !struct { Image, Annotation } {
     const out = try img.resizeLinearF32(gpa, src.pixels, src.width, src.height, t.size, t.size);
-    const sx: f32 = @floatCast(@as(f64, t.size) / @as(f64, @floatFromInt(src.width)));
-    const sy: f32 = @floatCast(@as(f64, t.size) / @as(f64, @floatFromInt(src.height)));
+    return .{ .{ .width = t.size, .height = t.size, .pixels = out }, try resizeAnnotation(gpa, ann, src.width, src.height) };
+}
+
+fn resizeAnnotation(gpa: Allocator, ann: Annotation, width: usize, height: usize) !Annotation {
+    const sx: f32 = @floatCast(@as(f64, t.size) / @as(f64, @floatFromInt(width)));
+    const sy: f32 = @floatCast(@as(f64, t.size) / @as(f64, @floatFromInt(height)));
     const limit: f32 = t.size;
     const faces = try gpa.dupe(t.Face, ann.faces);
     for (faces) |*f| {
@@ -213,7 +216,7 @@ pub fn resize(gpa: Allocator, src: Image, ann: Annotation) !struct { Image, Anno
     }
     const ignores = try gpa.dupe(t.Box, ann.ignores);
     for (ignores) |*b| b.* = .{ std.math.clamp(b[0] * sx, 0, limit), std.math.clamp(b[1] * sy, 0, limit), std.math.clamp(b[2] * sx, 0, limit), std.math.clamp(b[3] * sy, 0, limit) };
-    return .{ .{ .width = t.size, .height = t.size, .pixels = out }, .{ .faces = faces, .ignores = ignores } };
+    return .{ .faces = faces, .ignores = ignores };
 }
 
 /// `RandomFlip` horizontally, in place: mirrored pixels and boxes, keypoints re-ordered
@@ -401,12 +404,37 @@ pub fn apply(gpa: Allocator, src: Image, ann: Annotation, d: Draws) !struct { Im
 
 /// Same as `apply`, starting directly from a decoded RGB u8 image.
 pub fn applyRgb8(gpa: Allocator, src: img.Image, ann: Annotation, d: Draws) !struct { Image, Annotation } {
-    const cropped, const a1 = try cropRgb8(gpa, src, ann, d.patch);
-    defer gpa.free(cropped.pixels);
-    const sized, const a2 = try resize(gpa, cropped, a1);
+    const sized, const a2 = try cropResizeRgb8(gpa, src, ann, d.patch);
     if (d.flip) flip(sized, a2);
     photometric(sized, d.photo);
     return .{ sized, a2 };
+}
+
+test "cropResizeRgb8 matches crop then resize exactly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const g = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    const w = 53;
+    const h = 37;
+    const bytes = try g.alloc(u8, w * h * 3);
+    r.bytes(bytes);
+    const floats = try g.alloc(f32, bytes.len);
+    for (floats, bytes) |*f, b| f.* = @floatFromInt(b);
+    var faces = [_]t.Face{.{ .box = .{ 5, 6, 30, 33 }, .kps = @splat(.{ 12, 14, 1 }) }};
+    var ignores = [_]t.Box{.{ 20, 2, 50, 20 }};
+    const ann: Annotation = .{ .faces = &faces, .ignores = &ignores };
+    // Inside, overhanging every edge, larger than the image, and sides below, at and above 640.
+    const patches = [_]Patch{ .{ .left = 3, .top = 2, .side = 30 }, .{ .left = -20, .top = -9, .side = 90 }, .{ .left = 40, .top = 25, .side = 17 }, .{ .left = -300, .top = -301, .side = 640 }, .{ .left = -350, .top = -200, .side = 700 }, .{ .left = 10, .top = -5, .side = 1 } };
+    for (patches) |p| {
+        const cropped, const a1 = try crop(g, .{ .width = w, .height = h, .pixels = floats }, ann, p);
+        const want, const want_ann = try resize(g, cropped, a1);
+        const got, const got_ann = try cropResizeRgb8(g, .{ .width = w, .height = h, .pixels = bytes }, ann, p);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.pixels), std.mem.sliceAsBytes(got.pixels));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_ann.faces), std.mem.sliceAsBytes(got_ann.faces));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_ann.ignores), std.mem.sliceAsBytes(got_ann.ignores));
+    }
 }
 
 test "labelv2 parsing: keypoint weights, ignore regions, empty images dropped" {
