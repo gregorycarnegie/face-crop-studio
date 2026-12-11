@@ -532,49 +532,6 @@ export fn conv_bwd_weight(c: Conv, rows: u32, bands: u32, x: [*]const f32, dy: [
 // 16x16 shared-memory tiles as the 1x1 kernels. `kk` indexes a weight row, (ci, ky, kx); its
 // image-side operand is gathered from x (im2col) or dy (col2im) as it is loaded, never stored.
 
-/// y = W * im2col(x) + bias. Launch with grid (ceil(oh*ow/16), ceil(cout/16), n), block (16, 16, 1).
-export fn conv_gemm_fwd(c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
-    const S = struct {
-        var sw: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
-        var sx: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
-    };
-    const tx = @workItemId(0);
-    const ty = @workItemId(1);
-    const ohw = c.oh * c.ow;
-    const p = @workGroupId(0) * tile_dim + tx;
-    const co = @workGroupId(1) * tile_dim + ty;
-    const b = @workGroupId(2);
-    if (b >= c.n) return;
-    const k2 = c.k * c.k;
-    const kk_total = c.cin * k2;
-    // Column tx of the im2col tile is always output pixel p.
-    const iy0 = @as(i32, @intCast((p / c.ow) * c.stride)) - @as(i32, @intCast(c.pad));
-    const ix0 = @as(i32, @intCast((p % c.ow) * c.stride)) - @as(i32, @intCast(c.pad));
-    var sum: f32 = 0;
-    var t: u32 = 0;
-    while (t < kk_total) : (t += tile_dim) {
-        S.sw[ty][tx] = if (co < c.cout and t + tx < kk_total) wt[co * kk_total + t + tx] else 0;
-        const kk = t + ty;
-        var v: f32 = 0;
-        if (kk < kk_total and p < ohw) {
-            const r = kk % k2;
-            const iy = iy0 + @as(i32, @intCast(r / c.k));
-            const ix = ix0 + @as(i32, @intCast(r % c.k));
-            if (iy >= 0 and iy < c.h and ix >= 0 and ix < c.w)
-                v = x[(b * c.cin + kk / k2) * c.h * c.w + @as(u32, @intCast(iy)) * c.w + @as(u32, @intCast(ix))];
-        }
-        S.sx[ty][tx] = v;
-        barrier();
-        inline for (0..tile_dim) |k| {
-            sum += S.sw[ty][k] * S.sx[k][tx];
-        }
-        barrier();
-    }
-    if (co < c.cout and p < ohw) {
-        y[(b * c.cout + co) * ohw + p] = sum + (if (bias) |bs| bs[co] else 0);
-    }
-}
-
 /// dx += W^T * col2im(dy). Launch with grid (ceil(h*w/16), ceil(cin/16), n), block (16, 16, 1).
 export fn conv_gemm_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
     const S = struct {
@@ -672,6 +629,260 @@ export fn conv_gemm_bwd_weight(c: Conv, chunk: u32, x: [*]const f32, dy: [*]cons
     const co = co_base + ty;
     const kk = kk_base + tx;
     if (co < c.cout and kk < kk_total) add(&dw[co * kk_total + kk], sum);
+}
+
+// Register-tiled implicit GEMMs for the groups-1 convolutions, which the 16x16 kernels above
+// leave shared-memory bound (~90% L1, ~20% FMA: journal:TRAIN-PERF:0011). These layers have at
+// most 32 output channels, so tiles run along pixels: 16 rows x 256 columns, 256 threads each
+// summing 4 rows x 4 columns in the same kk order as the 16x16 kernels. Each thread gathers one
+// tile column (or row, for the weight gradient), stepping its indices instead of dividing.
+const cg_m = 16;
+pub const cg_n = 256;
+const cg_k = 16;
+
+/// (channel, ky, kx) of a running kk = (channel * k + ky) * k + kx.
+const KernelPos = struct {
+    ch: u32 = 0,
+    ky: u32 = 0,
+    kx: u32 = 0,
+    inline fn next(self: *KernelPos, k: u32) void {
+        self.kx += 1;
+        if (self.kx == k) {
+            self.kx = 0;
+            self.ky += 1;
+            if (self.ky == k) {
+                self.ky = 0;
+                self.ch += 1;
+            }
+        }
+    }
+};
+
+const CgA = [cg_k][cg_m + 1]f32;
+const CgB = [cg_k][cg_n]f32;
+
+/// Stage one k-tile from registers into shared memory: thread tid's A element is (row tid / 16,
+/// k tid % 16), its B elements column tid.
+inline fn cgStore(as: *addrspace(.shared) CgA, bs: *addrspace(.shared) CgB, tid: u32, ra: f32, rb: [cg_k]f32) void {
+    as[tid % cg_k][tid / cg_k] = ra;
+    inline for (0..cg_k) |r| bs[r][tid] = rb[r];
+}
+
+inline fn cgMultiply(sum: *[4][4]f32, as: *addrspace(.shared) CgA, bs: *addrspace(.shared) CgB, tid: u32) void {
+    const tm = tid / 64;
+    const tn = tid % 64;
+    inline for (0..cg_k) |kk| {
+        var av: [4]f32 = undefined;
+        var bv: [4]f32 = undefined;
+        inline for (0..4) |i| av[i] = as[kk][tm * 4 + i];
+        inline for (0..4) |j| bv[j] = bs[kk][tn + 64 * j];
+        inline for (0..4) |i| inline for (0..4) |j| {
+            sum[i][j] += av[i] * bv[j];
+        };
+    }
+}
+
+/// y = W * im2col(x) + bias. Grid (ceil(oh*ow/256), ceil(cout/16), n), block 256.
+export fn conv_gemm_fwd_tiled(c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var as: CgA addrspace(.shared) = undefined;
+        var bs: CgB addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const b = @workGroupId(2);
+    if (b >= c.n) return;
+    const ohw = c.oh * c.ow;
+    const kk_total = c.cin * c.k * c.k;
+    const co0 = @workGroupId(1) * cg_m;
+    const p0 = @workGroupId(0) * cg_n;
+    const p = p0 + tid; // this thread's im2col column
+    const iy0 = @as(i32, @intCast((p / c.ow) * c.stride)) - @as(i32, @intCast(c.pad));
+    const ix0 = @as(i32, @intCast((p % c.ow) * c.stride)) - @as(i32, @intCast(c.pad));
+    const F = struct {
+        inline fn a(cc: Conv, w: [*]const f32, co: u32, kk: u32, total: u32) f32 {
+            return if (co < cc.cout and kk < total) w[co * total + kk] else 0;
+        }
+        inline fn gather(rb: *[cg_k]f32, pos: *KernelPos, cc: Conv, image: [*]const f32, ok: bool, t: u32, total: u32, y0: i32, x0: i32) void {
+            inline for (0..cg_k) |r| {
+                var v: f32 = 0;
+                if (ok and t + r < total) {
+                    const iy = y0 + @as(i32, @intCast(pos.ky));
+                    const ix = x0 + @as(i32, @intCast(pos.kx));
+                    if (iy >= 0 and iy < cc.h and ix >= 0 and ix < cc.w) v = image[(pos.ch * cc.h + @as(u32, @intCast(iy))) * cc.w + @as(u32, @intCast(ix))];
+                }
+                rb[r] = v;
+                pos.next(cc.k);
+            }
+        }
+    };
+    const image = x + b * c.cin * c.h * c.w;
+    var pos: KernelPos = .{};
+    var ra = F.a(c, wt, co0 + tid / cg_k, tid % cg_k, kk_total);
+    var rb: [cg_k]f32 = undefined;
+    F.gather(&rb, &pos, c, image, p < ohw, 0, kk_total, iy0, ix0);
+    var sum: [4][4]f32 = @splat(@splat(0));
+    var t: u32 = 0;
+    while (t < kk_total) : (t += cg_k) {
+        cgStore(&S.as, &S.bs, tid, ra, rb);
+        barrier();
+        if (t + cg_k < kk_total) {
+            ra = F.a(c, wt, co0 + tid / cg_k, t + cg_k + tid % cg_k, kk_total);
+            F.gather(&rb, &pos, c, image, p < ohw, t + cg_k, kk_total, iy0, ix0);
+        }
+        cgMultiply(&sum, &S.as, &S.bs, tid);
+        barrier();
+    }
+    inline for (0..4) |i| {
+        const co = co0 + (tid / 64) * 4 + i;
+        if (co < c.cout) {
+            const add_bias = if (bias) |bs_| bs_[co] else 0;
+            inline for (0..4) |j| {
+                const q = p0 + tid % 64 + 64 * j;
+                if (q < ohw) y[(b * c.cout + co) * ohw + q] = sum[i][j] + add_bias;
+            }
+        }
+    }
+}
+
+/// `conv_gemm_bwd_data` register-tiled, for stride 1 or 2. Grid (ceil(h*w/256), ceil(cin/16), n),
+/// block 256.
+export fn conv_gemm_bwd_data_tiled(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var as: CgA addrspace(.shared) = undefined;
+        var bs: CgB addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const b = @workGroupId(2);
+    if (b >= c.n) return;
+    const hw = c.h * c.w;
+    const k2 = c.k * c.k;
+    const kk_total = c.cout * k2; // here kk is (co, ky, kx)
+    const ci0 = @workGroupId(1) * cg_m;
+    const q0 = @workGroupId(0) * cg_n;
+    const q = q0 + tid; // this thread's gathered dy column: input pixel q
+    const qy = q / c.w + c.pad;
+    const qx = q % c.w + c.pad;
+    const F = struct {
+        inline fn a(cc: Conv, w: [*]const f32, ci: u32, kk: u32, total: u32) f32 {
+            const kq = cc.k * cc.k;
+            return if (ci < cc.cin and kk < total) w[((kk / kq) * cc.cin + ci) * kq + kk % kq] else 0;
+        }
+        inline fn gather(rb: *[cg_k]f32, pos: *KernelPos, cc: Conv, plane: [*]const f32, ok: bool, t: u32, total: u32, y: u32, x_: u32) void {
+            const shift: u5 = if (cc.stride == 2) 1 else 0;
+            const mask = cc.stride - 1;
+            inline for (0..cg_k) |r| {
+                var v: f32 = 0;
+                if (ok and t + r < total and y >= pos.ky and x_ >= pos.kx) {
+                    const dyy = y - pos.ky;
+                    const dxx = x_ - pos.kx;
+                    if ((dyy | dxx) & mask == 0) {
+                        const oy = dyy >> shift;
+                        const ox = dxx >> shift;
+                        if (oy < cc.oh and ox < cc.ow) v = plane[(pos.ch * cc.oh + oy) * cc.ow + ox];
+                    }
+                }
+                rb[r] = v;
+                pos.next(cc.k);
+            }
+        }
+    };
+    const plane = dy + b * c.cout * c.oh * c.ow;
+    var pos: KernelPos = .{};
+    var ra = F.a(c, wt, ci0 + tid / cg_k, tid % cg_k, kk_total);
+    var rb: [cg_k]f32 = undefined;
+    F.gather(&rb, &pos, c, plane, q < hw, 0, kk_total, qy, qx);
+    var sum: [4][4]f32 = @splat(@splat(0));
+    var t: u32 = 0;
+    while (t < kk_total) : (t += cg_k) {
+        cgStore(&S.as, &S.bs, tid, ra, rb);
+        barrier();
+        if (t + cg_k < kk_total) {
+            ra = F.a(c, wt, ci0 + tid / cg_k, t + cg_k + tid % cg_k, kk_total);
+            F.gather(&rb, &pos, c, plane, q < hw, t + cg_k, kk_total, qy, qx);
+        }
+        cgMultiply(&sum, &S.as, &S.bs, tid);
+        barrier();
+    }
+    inline for (0..4) |i| {
+        const ci = ci0 + (tid / 64) * 4 + i;
+        if (ci < c.cin) {
+            inline for (0..4) |j| {
+                const qq = q0 + tid % 64 + 64 * j;
+                if (qq < hw) dx[(b * c.cin + ci) * hw + qq] += sum[i][j];
+            }
+        }
+    }
+}
+
+/// `conv_gemm_bwd_weight` register-tiled: rows are output channels, columns weight elements kk,
+/// the sum runs over one image's `chunk` pixels and is added atomically. Grid
+/// (ceil(cin*k*k/256), ceil(cout/16), n * ceil(oh*ow/chunk)), block 256; `chunk` a multiple of 16.
+export fn conv_gemm_bwd_weight_tiled(c: Conv, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var as: CgA addrspace(.shared) = undefined;
+        var bs: CgB addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const ohw = c.oh * c.ow;
+    const k2 = c.k * c.k;
+    const kk_total = c.cin * k2;
+    const kk0 = @workGroupId(0) * cg_n;
+    const co0 = @workGroupId(1) * cg_m;
+    const splits = (ohw + chunk - 1) / chunk;
+    const b = @workGroupId(2) / splits;
+    if (b >= c.n) return;
+    const first = (@workGroupId(2) % splits) * chunk;
+    const last = @min(ohw, first + chunk);
+    const kk = kk0 + tid; // this thread's im2col row
+    const r = kk % k2;
+    const ky: i32 = @as(i32, @intCast(r / c.k)) - @as(i32, @intCast(c.pad));
+    const kx: i32 = @as(i32, @intCast(r % c.k)) - @as(i32, @intCast(c.pad));
+    const plane = x + (b * c.cin + @min(kk / k2, c.cin - 1)) * c.h * c.w;
+    const Px = struct { y: u32, x: u32 }; // output pixel of the next column, the same in every thread
+    const F = struct {
+        inline fn a(cc: Conv, g: [*]const f32, bb: u32, co: u32, p: u32, end: u32, o: u32) f32 {
+            return if (co < cc.cout and p < end) g[(bb * cc.cout + co) * o + p] else 0;
+        }
+        inline fn gather(rb: *[cg_k]f32, at: *Px, cc: Conv, img: [*]const f32, ok: bool, t: u32, end: u32, y0: i32, x0: i32) void {
+            inline for (0..cg_k) |j| {
+                var v: f32 = 0;
+                if (ok and t + j < end) {
+                    const iy = @as(i32, @intCast(at.y * cc.stride)) + y0;
+                    const ix = @as(i32, @intCast(at.x * cc.stride)) + x0;
+                    if (iy >= 0 and iy < cc.h and ix >= 0 and ix < cc.w) v = img[@as(u32, @intCast(iy)) * cc.w + @as(u32, @intCast(ix))];
+                }
+                rb[j] = v;
+                at.x += 1;
+                if (at.x == cc.ow) {
+                    at.x = 0;
+                    at.y += 1;
+                }
+            }
+        }
+    };
+    var at: Px = .{ .y = first / c.ow, .x = first % c.ow };
+    var ra = F.a(c, dy, b, co0 + tid / cg_k, first + tid % cg_k, last, ohw);
+    var rb: [cg_k]f32 = undefined;
+    F.gather(&rb, &at, c, plane, kk < kk_total, first, last, ky, kx);
+    var sum: [4][4]f32 = @splat(@splat(0));
+    var t = first;
+    while (t < last) : (t += cg_k) {
+        cgStore(&S.as, &S.bs, tid, ra, rb);
+        barrier();
+        if (t + cg_k < last) {
+            ra = F.a(c, dy, b, co0 + tid / cg_k, t + cg_k + tid % cg_k, last, ohw);
+            F.gather(&rb, &at, c, plane, kk < kk_total, t + cg_k, last, ky, kx);
+        }
+        cgMultiply(&sum, &S.as, &S.bs, tid);
+        barrier();
+    }
+    inline for (0..4) |i| {
+        const co = co0 + (tid / 64) * 4 + i;
+        inline for (0..4) |j| {
+            const col = kk0 + tid % 64 + 64 * j;
+            if (co < c.cout and col < kk_total) add(&dw[co * kk_total + col], sum[i][j]);
+        }
+    }
 }
 
 /// One 256-thread block per channel: reduces bias gradient without global atomics.
