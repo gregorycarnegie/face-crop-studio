@@ -357,6 +357,152 @@ export fn conv_bwd_weight(c: Conv, rows: u32, bands: u32, x: [*]const f32, dy: [
     }
 }
 
+// Groups-1 convolutions of any kernel size, stride and padding as implicit GEMMs, with the same
+// 16x16 shared-memory tiles as the 1x1 kernels. `kk` indexes a weight row, (ci, ky, kx); its
+// image-side operand is gathered from x (im2col) or dy (col2im) as it is loaded, never stored.
+
+/// y = W * im2col(x) + bias. Launch with grid (ceil(oh*ow/16), ceil(cout/16), n), block (16, 16, 1).
+export fn conv_gemm_fwd(c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var sw: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+        var sx: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+    };
+    const tx = @workItemId(0);
+    const ty = @workItemId(1);
+    const ohw = c.oh * c.ow;
+    const p = @workGroupId(0) * tile_dim + tx;
+    const co = @workGroupId(1) * tile_dim + ty;
+    const b = @workGroupId(2);
+    if (b >= c.n) return;
+    const k2 = c.k * c.k;
+    const kk_total = c.cin * k2;
+    // Column tx of the im2col tile is always output pixel p.
+    const iy0 = @as(i32, @intCast((p / c.ow) * c.stride)) - @as(i32, @intCast(c.pad));
+    const ix0 = @as(i32, @intCast((p % c.ow) * c.stride)) - @as(i32, @intCast(c.pad));
+    var sum: f32 = 0;
+    var t: u32 = 0;
+    while (t < kk_total) : (t += tile_dim) {
+        S.sw[ty][tx] = if (co < c.cout and t + tx < kk_total) wt[co * kk_total + t + tx] else 0;
+        const kk = t + ty;
+        var v: f32 = 0;
+        if (kk < kk_total and p < ohw) {
+            const r = kk % k2;
+            const iy = iy0 + @as(i32, @intCast(r / c.k));
+            const ix = ix0 + @as(i32, @intCast(r % c.k));
+            if (iy >= 0 and iy < c.h and ix >= 0 and ix < c.w)
+                v = x[(b * c.cin + kk / k2) * c.h * c.w + @as(u32, @intCast(iy)) * c.w + @as(u32, @intCast(ix))];
+        }
+        S.sx[ty][tx] = v;
+        barrier();
+        inline for (0..tile_dim) |k| {
+            sum += S.sw[ty][k] * S.sx[k][tx];
+        }
+        barrier();
+    }
+    if (co < c.cout and p < ohw) {
+        y[(b * c.cout + co) * ohw + p] = sum + (if (bias) |bs| bs[co] else 0);
+    }
+}
+
+/// dx += W^T * col2im(dy). Launch with grid (ceil(h*w/16), ceil(cin/16), n), block (16, 16, 1).
+export fn conv_gemm_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var sw: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+        var sy: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+    };
+    const tx = @workItemId(0);
+    const ty = @workItemId(1);
+    const hw = c.h * c.w;
+    const q = @workGroupId(0) * tile_dim + tx;
+    const ci_base = @workGroupId(1) * tile_dim;
+    const b = @workGroupId(2);
+    if (b >= c.n) return;
+    const k2 = c.k * c.k;
+    const kk_total = c.cout * k2; // here kk is (co, ky, kx)
+    // Column tx of the gathered dy tile is always input pixel q.
+    const qy = q / c.w + c.pad;
+    const qx = q % c.w + c.pad;
+    var sum: f32 = 0;
+    var t: u32 = 0;
+    while (t < kk_total) : (t += tile_dim) {
+        const kk = t + ty;
+        const co = kk / k2;
+        const r = kk % k2;
+        const w_ci = ci_base + tx;
+        S.sw[ty][tx] = if (kk < kk_total and w_ci < c.cin) wt[(co * c.cin + w_ci) * k2 + r] else 0;
+        var v: f32 = 0;
+        if (kk < kk_total and q < hw) {
+            const ky = r / c.k;
+            const kx = r % c.k;
+            if (qy >= ky and qx >= kx and (qy - ky) % c.stride == 0 and (qx - kx) % c.stride == 0) {
+                const oy = (qy - ky) / c.stride;
+                const ox = (qx - kx) / c.stride;
+                if (oy < c.oh and ox < c.ow) v = dy[(b * c.cout + co) * c.oh * c.ow + oy * c.ow + ox];
+            }
+        }
+        S.sy[ty][tx] = v;
+        barrier();
+        inline for (0..tile_dim) |k| {
+            sum += S.sw[k][ty] * S.sy[k][tx];
+        }
+        barrier();
+    }
+    const ci = ci_base + ty;
+    if (ci < c.cin and q < hw) {
+        dx[(b * c.cin + ci) * hw + q] += sum;
+    }
+}
+
+/// dw += dy * im2col(x)^T, summed over every image and pixel; as `conv1x1_bwd_weight`, each block
+/// takes one image's `chunk` output pixels and adds atomically. Launch with grid
+/// (ceil(cin*k*k/16), ceil(cout/16), n * ceil(oh*ow/chunk)), block (16, 16, 1); `chunk` a multiple of 16.
+export fn conv_gemm_bwd_weight(c: Conv, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var sy: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+        var sx: [tile_dim][tile_dim + 1]f32 addrspace(.shared) = undefined; // padded, read by column
+    };
+    const tx = @workItemId(0);
+    const ty = @workItemId(1);
+    const ohw = c.oh * c.ow;
+    const k2 = c.k * c.k;
+    const kk_total = c.cin * k2;
+    const kk_base = @workGroupId(0) * tile_dim;
+    const co_base = @workGroupId(1) * tile_dim;
+    const splits = (ohw + chunk - 1) / chunk;
+    const b = @workGroupId(2) / splits;
+    if (b >= c.n) return;
+    const first = (@workGroupId(2) % splits) * chunk;
+    const last = @min(ohw, first + chunk);
+    const load_co = co_base + ty;
+    // Row ty of the im2col tile is always weight element load_kk.
+    const load_kk = kk_base + ty;
+    const r = load_kk % k2;
+    const plane = x + (b * c.cin + load_kk / k2) * c.h * c.w;
+    const ky: i32 = @as(i32, @intCast(r / c.k)) - @as(i32, @intCast(c.pad));
+    const kx: i32 = @as(i32, @intCast(r % c.k)) - @as(i32, @intCast(c.pad));
+    var sum: f32 = 0;
+    var t = first;
+    while (t < last) : (t += tile_dim) {
+        const p = t + tx;
+        S.sy[ty][tx] = if (load_co < c.cout and p < last) dy[(b * c.cout + load_co) * ohw + p] else 0;
+        var v: f32 = 0;
+        if (load_kk < kk_total and p < last) {
+            const iy = @as(i32, @intCast((p / c.ow) * c.stride)) + ky;
+            const ix = @as(i32, @intCast((p % c.ow) * c.stride)) + kx;
+            if (iy >= 0 and iy < c.h and ix >= 0 and ix < c.w) v = plane[@as(u32, @intCast(iy)) * c.w + @as(u32, @intCast(ix))];
+        }
+        S.sx[ty][tx] = v;
+        barrier();
+        inline for (0..tile_dim) |k| {
+            sum += S.sy[ty][k] * S.sx[tx][k];
+        }
+        barrier();
+    }
+    const co = co_base + ty;
+    const kk = kk_base + tx;
+    if (co < c.cout and kk < kk_total) add(&dw[co * kk_total + kk], sum);
+}
+
 /// One 256-thread block per channel: reduces bias gradient without global atomics.
 /// Launch with grid (c, 1, 1), block (256, 1, 1).
 export fn bias_bwd(n: u32, c: u32, hw: u32, g: [*]const f32, out: [*]f32) callconv(.kernel) void {
