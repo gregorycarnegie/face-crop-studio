@@ -34,6 +34,7 @@ const Layer = struct {
 const Kernels = struct {
     conv1x1_fwd: cuda.Function,
     conv1x1_bwd_data: cuda.Function,
+    conv1x1_bwd_weight: cuda.Function,
     conv3x3_dw_fwd: cuda.Function,
     conv3x3_dw_bwd_data: cuda.Function,
     conv_fwd: cuda.Function,
@@ -262,10 +263,17 @@ pub const Net = struct {
                         g = self.scratch;
                     }
                     if (l.bias) |b| try d.launchGrid(self.k.bias_bwd, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ n, s.cout, hw, g, b.grad });
-                    const rows: u32 = @max(1, 2048 / s.ow);
-                    const bands = (s.oh + rows - 1) / rows;
-                    const weights = s.cout * (s.cin / s.groups) * s.k * s.k;
-                    try d.launchGrid(self.k.conv_bwd_weight, .{ weights, bands, 1 }, .{ block_size, 1, 1 }, .{ s, rows, bands, self.out[l.input], g, l.weight.grad });
+                    if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
+                        const chunk: u32 = 1024; // pixels per block: 6400 blocks per tile at 640, batch 64
+                        const gx: c_uint = (s.cin + tile_dim - 1) / tile_dim;
+                        const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
+                        try d.launchGrid(self.k.conv1x1_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, self.out[l.input], g, l.weight.grad });
+                    } else {
+                        const rows: u32 = @max(1, 2048 / s.ow);
+                        const bands = (s.oh + rows - 1) / rows;
+                        const weights = s.cout * (s.cin / s.groups) * s.k * s.k;
+                        try d.launchGrid(self.k.conv_bwd_weight, .{ weights, bands, 1 }, .{ block_size, 1, 1 }, .{ s, rows, bands, self.out[l.input], g, l.weight.grad });
+                    }
                     if (l.input != 0) {
                         if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                             const gx: c_uint = (hw + tile_dim - 1) / tile_dim;

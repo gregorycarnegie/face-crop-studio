@@ -125,6 +125,46 @@ export fn conv1x1_bwd_data(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f3
     }
 }
 
+/// 1x1 stride-1 pad-0 groups-1 backward weight: dw += dy * x^T, summed over every image and
+/// pixel, as a 16x16 shared-memory tiled GEMM. The output is only cout x cin while the sum runs
+/// over n * hw, so each block takes one image's `chunk` pixels and atomically adds its partial
+/// sums (summation order therefore varies run to run, as in `conv_bwd_weight`'s banded path).
+/// Launch with grid (ceil(cin/16), ceil(cout/16), n * ceil(hw/chunk)), block (16, 16, 1);
+/// `chunk` must be a multiple of 16.
+export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var sy: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+        // Padded: the inner loop reads it down a column, which would hit 2 banks unpadded.
+        var sx: [tile_dim][tile_dim + 1]f32 addrspace(.shared) = undefined;
+    };
+    const tx = @workItemId(0);
+    const ty = @workItemId(1);
+    const ci_base = @workGroupId(0) * tile_dim;
+    const co_base = @workGroupId(1) * tile_dim;
+    const splits = (hw + chunk - 1) / chunk;
+    const b = @workGroupId(2) / splits;
+    if (b >= n) return;
+    const first = (@workGroupId(2) % splits) * chunk;
+    const last = @min(hw, first + chunk);
+    const load_co = co_base + ty;
+    const load_ci = ci_base + ty;
+    var sum: f32 = 0;
+    var t = first;
+    while (t < last) : (t += tile_dim) {
+        const p = t + tx;
+        S.sy[ty][tx] = if (load_co < cout and p < last) dy[(b * cout + load_co) * hw + p] else 0;
+        S.sx[ty][tx] = if (load_ci < cin and p < last) x[(b * cin + load_ci) * hw + p] else 0;
+        barrier();
+        inline for (0..tile_dim) |k| {
+            sum += S.sy[ty][k] * S.sx[tx][k];
+        }
+        barrier();
+    }
+    const co = co_base + ty;
+    const ci = ci_base + tx;
+    if (co < cout and ci < cin) add(&dw[co * cin + ci], sum);
+}
+
 /// 3x3 pad-1 depthwise convolution (groups == cin == cout), unrolled 3x3 inner loop.
 export fn conv3x3_dw_fwd(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
     const i = index();
