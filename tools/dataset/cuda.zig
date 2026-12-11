@@ -10,6 +10,8 @@ pub const Ptr = u64; // CUdeviceptr
 const Context = *opaque {};
 const Module = *opaque {};
 pub const Function = *opaque {};
+const Stream = *opaque {};
+const Event = *opaque {};
 
 const Api = struct {
     init: *const fn (c_uint) callconv(.c) Result,
@@ -29,6 +31,11 @@ const Api = struct {
     memset32: *const fn (Ptr, c_uint, usize) callconv(.c) Result,
     launch: *const fn (Function, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, ?*anyopaque, [*]const ?*anyopaque, ?*anyopaque) callconv(.c) Result,
     synchronize: *const fn () callconv(.c) Result,
+    stream_create: *const fn (*?Stream, c_uint) callconv(.c) Result,
+    upload_async: *const fn (Ptr, *const anyopaque, usize, ?Stream) callconv(.c) Result,
+    event_create: *const fn (*?Event, c_uint) callconv(.c) Result,
+    event_record: *const fn (Event, ?Stream) callconv(.c) Result,
+    stream_wait_event: *const fn (?Stream, Event, c_uint) callconv(.c) Result,
     error_name: *const fn (Result, *?[*:0]const u8) callconv(.c) Result,
 };
 
@@ -42,7 +49,14 @@ const symbols = .{
     .{ "download", "cuMemcpyDtoH_v2" },         .{ "copy", "cuMemcpyDtoD_v2" },
     .{ "memset32", "cuMemsetD32_v2" },          .{ "launch", "cuLaunchKernel" },
     .{ "synchronize", "cuCtxSynchronize" },     .{ "error_name", "cuGetErrorName" },
+    .{ "stream_create", "cuStreamCreate" },     .{ "upload_async", "cuMemcpyHtoDAsync_v2" },
+    .{ "event_create", "cuEventCreate" },       .{ "event_record", "cuEventRecord" },
+    .{ "stream_wait_event", "cuStreamWaitEvent" },
 };
+
+/// A stream for uploads that overlap compute, and an event marking the end of its work so far.
+/// It does not synchronise with the legacy default stream the kernels run on: `waitFor` orders it.
+pub const CopyQueue = struct { stream: Stream, done: Event };
 
 pub const Device = struct {
     library: Library,
@@ -165,6 +179,28 @@ pub const Device = struct {
 
     pub fn synchronize(self: *const Device) !void {
         try self.check(self.api.synchronize());
+    }
+
+    pub fn copyQueue(self: *const Device) !CopyQueue {
+        var stream: ?Stream = null;
+        try self.check(self.api.stream_create(&stream, 1)); // CU_STREAM_NON_BLOCKING
+        var event: ?Event = null;
+        try self.check(self.api.event_create(&event, 2)); // CU_EVENT_DISABLE_TIMING
+        return .{ .stream = stream orelse return error.CudaFailed, .done = event orelse return error.CudaFailed };
+    }
+
+    /// Start copying page-locked `src` (from `allocHost`) into `dst` on `q`. Nothing orders this
+    /// against the kernels: the caller keeps `dst` unused and `src` unchanged until `waitFor(q)`
+    /// has been issued and the work after it has run.
+    pub fn uploadAsync(self: *const Device, comptime T: type, q: CopyQueue, dst: Buffer(T), src: []const T) !void {
+        if (src.len > dst.len) return error.BufferTooSmall;
+        if (src.len > 0) try self.check(self.api.upload_async(dst.ptr, src.ptr, src.len * @sizeOf(T), q.stream));
+        try self.check(self.api.event_record(q.done, q.stream));
+    }
+
+    /// Make every kernel launched after this wait for the copies issued on `q` so far.
+    pub fn waitFor(self: *const Device, q: CopyQueue) !void {
+        try self.check(self.api.stream_wait_event(null, q.done, 0));
     }
 };
 

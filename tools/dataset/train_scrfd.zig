@@ -497,12 +497,17 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
 
     var batches = [2]Batch{ try allocBatch(gpa, dev, n), try allocBatch(gpa, dev, n) };
     defer {
+        dev.synchronize() catch {}; // an early return may leave a prefetch reading these
         dev.freeHost(batches[0].input);
         dev.freeHost(batches[1].input);
     }
     var pool: PrepPool = .{ .io = io };
     try pool.init(o.workers);
     defer pool.deinit();
+    // The next batch uploads into `spare` on `queue` while this iteration's backward runs, and the
+    // two input buffers swap at the top of the next iteration.
+    var spare = try dev.alloc(f32, m.out[0].len);
+    const queue = try dev.copyQueue();
     const order = try gpa.alloc(usize, per_epoch * n);
     const started = std.Io.Timestamp.now(io, .awake);
     var sums = [3]f64{ 0, 0, 0 };
@@ -524,6 +529,7 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
         jobs[0] = .{ .io = io, .images = images, .entries = entries, .order = order[0..n], .seed = o.seed *% 1000003 +% epoch *% 7919, .ignore_iof = o.recipe.ignore_iof, .zoom = o.zoom, .batch = &batches[0] };
         pool.start(&jobs[0]);
         try pool.wait();
+        var prefetched = false;
         for (0..per_epoch) |k| {
             const cur = k % 2;
             if (k + 1 < per_epoch) {
@@ -540,7 +546,11 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
                 try positives.appendSlice(gpa, p);
                 samples += @floatFromInt(@max(c, 1));
             }
-            try dev.upload(f32, m.out[0], b.input);
+            if (prefetched) {
+                std.mem.swap(cuda.Buffer(f32), &m.out[0], &spare);
+                try dev.waitFor(queue);
+                prefetched = false;
+            } else try dev.upload(f32, m.out[0], b.input);
             try m.forward(@intCast(n), true);
             try m.zeroGrads();
             const l = try gpu.loss(&m, &lb, @intCast(n), b.label_weight, positives.items, samples);
@@ -559,6 +569,11 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
             if (has_pending) {
                 has_pending = false;
                 try pool.wait();
+                // Safe to overwrite: `spare` was the previous iteration's input, and the loss's
+                // download synchronised the host with everything before this iteration's loss.
+                // The host batch stays untouched until the iteration after next reuses it.
+                try dev.uploadAsync(f32, queue, spare, batches[(k + 1) % 2].input);
+                prefetched = true;
             }
             if (iter % 50 == 0 or k + 1 == per_epoch) {
                 const secs = @as(f64, @floatFromInt(started.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / std.time.ns_per_s;
