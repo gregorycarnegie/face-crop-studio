@@ -40,6 +40,11 @@ const Layer = struct {
     /// `bn_scale`: gamma / sqrt(var + eps), set in forward and read by backward's ReLU mask.
     bn: ?struct { gamma: *Param, beta: *Param, running_mean: Buf, running_var: Buf, mean: Buf, variance: Buf, bn_scale: Buf, name: []const u8 },
     z: Buf,
+    /// Training only: this depthwise layer applies its producer's BatchNorm + ReLU to the
+    /// producer's `z` as it loads it (the producer's step index), and the producer...
+    norm_from: ?usize = null,
+    /// ...skips `bn_relu`, its output being read by nothing else.
+    fused_out: bool = false,
 };
 
 const Kernels = struct {
@@ -208,6 +213,25 @@ pub const Net = struct {
             slot.* = layer;
         }
         std.debug.assert(param_offset == total_param_elems);
+        var consumers = try gpa.alloc(u32, model.channels.len);
+        defer gpa.free(consumers);
+        @memset(consumers, 0);
+        for (model.steps) |step| switch (step) {
+            .conv => |s| consumers[s.input] += 1,
+            .add => |pair| for (pair) |v| {
+                consumers[v] += 1;
+            },
+            .upsample => |from| consumers[from] += 1,
+        };
+        for (self.layers) |*slot| if (slot.*) |*l| {
+            const c = l.conv;
+            const depthwise = c.kernel == 3 and c.pad() == 1 and c.in_per_group == 1 and c.groups == c.out;
+            if (!depthwise or l.bn == null or l.input == 0 or consumers[l.input] != 1) continue;
+            if (self.layers[l.input - 1]) |*producer| if (producer.bn != null) {
+                l.norm_from = l.input - 1;
+                producer.fused_out = true;
+            };
+        };
         return self;
     }
 
@@ -260,7 +284,8 @@ pub const Net = struct {
                     try d.launchGrid(self.k.conv1x1_fwd, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, self.out[l.input], l.weight.value, bias_ptr, l.z });
                 } else if (s.k == 3 and s.pad == 1 and s.groups == s.cin and s.groups == s.cout) {
                     if (train and l.bn != null) {
-                        try d.launchGrid(self.k.conv3x3_dw_fwd_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cin, s.h, s.w, s.oh, s.ow, s.stride, @as(u32, bn_chunk), parts, self.out[l.input], l.weight.value, bias_ptr, l.z, self.bn_partial[0], self.bn_partial[1] });
+                        const in = self.dwInput(l);
+                        try d.launchGrid(self.k.conv3x3_dw_fwd_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cin, s.h, s.w, s.oh, s.ow, s.stride, @as(u32, bn_chunk), parts, in.x, in.mean, in.scale, in.beta, l.weight.value, bias_ptr, l.z, self.bn_partial[0], self.bn_partial[1] });
                         stats_done = true;
                     } else {
                         try d.launch(self.k.conv3x3_dw_fwd, total, .{ s.n, s.cin, s.h, s.w, s.oh, s.ow, s.stride, self.out[l.input], l.weight.value, bias_ptr, l.z });
@@ -279,7 +304,7 @@ pub const Net = struct {
                         const m2s = self.bn_partial[1];
                         if (!stats_done) try d.launchGrid(self.k.bn_partial_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, sums, m2s });
                         try d.launchGrid(self.k.bn_stats_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, hw, @as(u32, bn_chunk), m, sums, m2s, bn.gamma.value, bn.mean, bn.variance, bn.running_mean, bn.running_var, bn.bn_scale });
-                        try d.launch(self.k.bn_relu, total, .{ total, s.cout, hw, l.z, bn.mean, bn.bn_scale, bn.beta.value, self.out[id] });
+                        if (!l.fused_out) try d.launch(self.k.bn_relu, total, .{ total, s.cout, hw, l.z, bn.mean, bn.bn_scale, bn.beta.value, self.out[id] });
                     } else {
                         try d.launch(self.k.bn_eval_params, s.cout, .{ s.cout, bn.running_var, bn.gamma.value, bn.bn_scale });
                         try d.launch(self.k.bn_relu, total, .{ total, s.cout, hw, l.z, bn.running_mean, bn.bn_scale, bn.beta.value, self.out[id] });
@@ -305,6 +330,17 @@ pub const Net = struct {
     pub fn zeroGrads(self: *Net) !void {
         try self.dev.zero(self.all_param_grad);
         for (self.model.heads) |level| for (level) |v| try self.dev.zero(self.grad[v]);
+    }
+
+    const DwInput = struct { x: cuda.Ptr, mean: cuda.Ptr, scale: cuda.Ptr, beta: cuda.Ptr };
+
+    /// A depthwise layer's input in training: its producer's raw output and BatchNorm constants
+    /// when it normalises on load (`norm_from`), else the stored value.
+    fn dwInput(self: *const Net, l: Layer) DwInput {
+        const from = l.norm_from orelse return .{ .x = self.out[l.input].ptr, .mean = 0, .scale = 0, .beta = 0 };
+        const p = self.layers[from].?;
+        const bn = p.bn.?;
+        return .{ .x = p.z.ptr, .mean = bn.mean.ptr, .scale = bn.bn_scale.ptr, .beta = bn.beta.value.ptr };
     }
 
     /// 0 when step `i` is the first to write value `v`'s gradient (store), else 1 (add).
@@ -354,7 +390,8 @@ pub const Net = struct {
                     } else if (s.k == 3 and s.pad == 1 and s.groups == s.cin and s.groups == s.cout) {
                         const rows: u32 = @max(1, 4096 / s.ow); // ~16 output pixels per thread
                         const bands = (s.oh + rows - 1) / rows;
-                        try d.launchGrid(self.k.conv3x3_dw_bwd_weight, .{ s.n * bands, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, s.h, s.w, s.oh, s.ow, s.stride, rows, bands, self.out[l.input], g, l.weight.grad });
+                        const in = self.dwInput(l);
+                        try d.launchGrid(self.k.conv3x3_dw_bwd_weight, .{ s.n * bands, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, s.h, s.w, s.oh, s.ow, s.stride, rows, bands, in.x, in.mean, in.scale, in.beta, g, l.weight.grad });
                     } else {
                         const rows: u32 = @max(1, 2048 / s.ow);
                         const bands = (s.oh + rows - 1) / rows;

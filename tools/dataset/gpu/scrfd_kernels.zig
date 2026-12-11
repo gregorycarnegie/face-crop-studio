@@ -356,11 +356,31 @@ export fn conv3x3_dw_fwd(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, strid
     const oy = (i / ow) % oh;
     const ch = (i / (ow * oh)) % c;
     const b = i / (ow * oh * c);
-    y[i] = dw3x3(x + (b * c + ch) * h * w, wt + ch * 9, h, w, oy, ox, stride, if (bias) |bs| bs[ch] else 0);
+    y[i] = dw3x3(false, 0, 1, 0, x + (b * c + ch) * h * w, wt + ch * 9, h, w, oy, ox, stride, if (bias) |bs| bs[ch] else 0);
 }
 
+/// BatchNorm + ReLU applied to a depthwise conv's input as it is loaded, with `bn_relu`'s exact
+/// expression: a BatchNorm output read only by a depthwise conv is then never stored in training.
+const Norm = struct {
+    mu: f32,
+    scale: f32,
+    beta: f32,
+
+    /// Channel `ch`'s constants; unused (`no_norm`) when the input is stored already (`mean` null).
+    /// Not an optional, and callees take the fields as scalars: structs land in local memory.
+    inline fn of(mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32, ch: u32) Norm {
+        const m = mean orelse return no_norm;
+        return .{ .mu = m[ch], .scale = scale.?[ch], .beta = beta.?[ch] };
+    }
+
+    inline fn apply(comptime on: bool, mu: f32, scale: f32, beta: f32, v: f32) f32 {
+        return if (on) @max(0, (v - mu) * scale + beta) else v;
+    }
+};
+const no_norm: Norm = .{ .mu = 0, .scale = 1, .beta = 0 };
+
 /// One output of a 3x3 pad-1 depthwise convolution: `plane` is the input channel, `kern` its 9 weights.
-inline fn dw3x3(plane: [*]const f32, kern: [*]const f32, h: u32, w: u32, oy: u32, ox: u32, stride: u32, init: f32) f32 {
+inline fn dw3x3(comptime on: bool, mu: f32, scale: f32, beta: f32, plane: [*]const f32, kern: [*]const f32, h: u32, w: u32, oy: u32, ox: u32, stride: u32, init: f32) f32 {
     const ih: i32 = @intCast(h);
     const iw: i32 = @intCast(w);
     const base_y: i32 = @as(i32, @intCast(oy * stride)) - 1;
@@ -373,7 +393,7 @@ inline fn dw3x3(plane: [*]const f32, kern: [*]const f32, h: u32, w: u32, oy: u32
             inline for (0..3) |kx| {
                 const ix = base_x + @as(i32, kx);
                 if (ix >= 0 and ix < iw) {
-                    sum += row[@as(u32, @intCast(ix))] * kern[ky * 3 + kx];
+                    sum += Norm.apply(on, mu, scale, beta, row[@as(u32, @intCast(ix))]) * kern[ky * 3 + kx];
                 }
             }
         }
@@ -546,7 +566,8 @@ export fn conv_bwd_weight(c: Conv, rows: u32, bands: u32, x: [*]const f32, dy: [
 /// Depthwise 3x3 pad-1 weight gradient: one block per (image, band of `rows` output rows) and
 /// channel, grid (n * bands, c, 1), block (256, 1, 1). Each thread sums all 9 taps, so dy is read
 /// once and x's neighbourhood comes from L1; one 9-way reduction and 9 atomic adds per block.
-export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, rows: u32, bands: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+/// With `in_mean` set, x is the producer's raw output, normalised as it is loaded (`Norm`).
+export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, rows: u32, bands: u32, x: [*]const f32, in_mean: ?[*]const f32, in_scale: ?[*]const f32, in_beta: ?[*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
     const S = struct {
         var smem: [block_size / 32][9]f32 addrspace(.shared) = undefined;
     };
@@ -557,8 +578,7 @@ export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride
     const last = @min(oh, first + rows);
     const plane = x + (b * c + ch) * h * w;
     const grad = dy + (b * c + ch) * oh * ow;
-    const ih: i32 = @intCast(h);
-    const iw: i32 = @intCast(w);
+    const nb = Norm.of(in_mean, in_scale, in_beta, ch);
     var acc: [9]f32 = @splat(0);
     // Walk (oy, ox) from (first, 0) + tid in steps of block_size pixels, without a division each.
     const step_y = block_size / ow;
@@ -567,18 +587,7 @@ export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride
     var ox = tid % ow;
     while (oy < last) {
         const g = grad[oy * ow + ox];
-        const by: i32 = @as(i32, @intCast(oy * stride)) - 1;
-        const bx: i32 = @as(i32, @intCast(ox * stride)) - 1;
-        inline for (0..3) |ky| {
-            const iy = by + @as(i32, ky);
-            if (iy >= 0 and iy < ih) {
-                const row = plane + @as(u32, @intCast(iy)) * w;
-                inline for (0..3) |kx| {
-                    const ix = bx + @as(i32, kx);
-                    if (ix >= 0 and ix < iw) acc[ky * 3 + kx] += row[@as(u32, @intCast(ix))] * g;
-                }
-            }
-        }
+        if (in_mean != null) dwTaps(true, nb.mu, nb.scale, nb.beta, &acc, plane, h, w, oy, ox, stride, g) else dwTaps(false, nb.mu, nb.scale, nb.beta, &acc, plane, h, w, oy, ox, stride, g);
         ox += step_x;
         oy += step_y;
         if (ox >= ow) {
@@ -594,6 +603,24 @@ export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride
         var total: f32 = 0;
         inline for (0..block_size / 32) |wi| total += S.smem[wi][tid];
         add(&dw[ch * 9 + tid], total);
+    }
+}
+
+/// Adds output gradient `g` times each of its 9 input taps into `acc` (out-of-image taps are 0).
+inline fn dwTaps(comptime on: bool, mu: f32, scale: f32, beta: f32, acc: *[9]f32, plane: [*]const f32, h: u32, w: u32, oy: u32, ox: u32, stride: u32, g: f32) void {
+    const ih: i32 = @intCast(h);
+    const iw: i32 = @intCast(w);
+    const by: i32 = @as(i32, @intCast(oy * stride)) - 1;
+    const bx: i32 = @as(i32, @intCast(ox * stride)) - 1;
+    inline for (0..3) |ky| {
+        const iy = by + @as(i32, ky);
+        if (iy >= 0 and iy < ih) {
+            const row = plane + @as(u32, @intCast(iy)) * w;
+            inline for (0..3) |kx| {
+                const ix = bx + @as(i32, kx);
+                if (ix >= 0 and ix < iw) acc[ky * 3 + kx] += Norm.apply(on, mu, scale, beta, row[@as(u32, @intCast(ix))]) * g;
+            }
+        }
     }
 }
 
@@ -1019,7 +1046,8 @@ export fn bn_partial_stats(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const 
 
 /// Training's depthwise 3x3 for a BatchNorm layer: launched like `bn_partial_stats` (grid
 /// (parts, c)), it writes its chunk of y and that chunk's statistics, so y is not read again.
-export fn conv3x3_dw_fwd_stats(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, chunk: u32, parts: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32, partial_sum: [*]f32, partial_m2: [*]f32) callconv(.kernel) void {
+/// With `in_mean` set, x is the producer's raw output, normalised as it is loaded (`Norm`).
+export fn conv3x3_dw_fwd_stats(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, chunk: u32, parts: u32, x: [*]const f32, in_mean: ?[*]const f32, in_scale: ?[*]const f32, in_beta: ?[*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32, partial_sum: [*]f32, partial_m2: [*]f32) callconv(.kernel) void {
     const S = struct {
         var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
     };
@@ -1030,13 +1058,14 @@ export fn conv3x3_dw_fwd_stats(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride:
     const plane = x + r.plane / hw * h * w;
     const kern = wt + ch * 9;
     const init: f32 = if (bias) |bs| bs[ch] else 0;
+    const nb = Norm.of(in_mean, in_scale, in_beta, ch);
     var v: [stats_per_thread]f32 = undefined;
     var s: f32 = 0;
     inline for (&v, 0..) |*slot, j| {
         const e: u32 = r.first + tid + @as(u32, j) * block_size;
         slot.* = 0;
         if (e < r.last) {
-            slot.* = dw3x3(plane, kern, h, w, e / ow, e % ow, stride, init);
+            slot.* = if (in_mean != null) dw3x3(true, nb.mu, nb.scale, nb.beta, plane, kern, h, w, e / ow, e % ow, stride, init) else dw3x3(false, nb.mu, nb.scale, nb.beta, plane, kern, h, w, e / ow, e % ow, stride, init);
             y[r.plane + e] = slot.*;
         }
         s += slot.*;
