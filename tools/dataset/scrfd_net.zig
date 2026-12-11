@@ -19,6 +19,7 @@ const tiled_min_channels = 48;
 /// Pixels of one image and channel per BatchNorm reduction block (16 per thread). At most 4096:
 /// `bn_partial_stats` holds its chunk in registers.
 const bn_chunk = 4096;
+const no_writer = std.math.maxInt(usize);
 const Buf = cuda.Buffer(f32);
 
 pub const Param = struct {
@@ -82,8 +83,8 @@ pub const Net = struct {
     batch: usize,
     size: usize,
     params: std.ArrayList(*Param),
-    /// Contiguous backing storage for all parameters and all per-value gradients:
-    /// enables 2 memset calls in `zeroGrads` and 1 kernel launch in `sgd`.
+    /// Contiguous backing storage for all parameters and all per-value gradients: one memset of
+    /// the parameter gradients in `zeroGrads` and 1 kernel launch in `sgd`.
     all_param_value: Buf,
     all_param_grad: Buf,
     all_param_momentum: Buf,
@@ -92,6 +93,9 @@ pub const Net = struct {
     /// Per value: its output buffer and the gradient flowing into it.
     out: []Buf,
     grad: []Buf,
+    /// Per value: the step whose backward writes its gradient first (its last consumer), which
+    /// stores rather than adds, so value gradients need no zeroing; `no_writer` if none.
+    first_writer: []usize,
     scratch: Buf, // gradient into a BatchNorm'd convolution's raw output
     bn_partial: [2]Buf, // per-block BatchNorm partial sums (backward needs two)
     /// Training forward passes so far (BatchNorm's num_batches_tracked).
@@ -117,10 +121,22 @@ pub const Net = struct {
             .layers = try gpa.alloc(?Layer, model.steps.len),
             .out = try gpa.alloc(Buf, model.channels.len),
             .grad = try gpa.alloc(Buf, model.channels.len),
+            .first_writer = try gpa.alloc(usize, model.channels.len),
             .scratch = undefined,
             .bn_partial = undefined,
         };
         inline for (comptime std.meta.fieldNames(Kernels)) |name| @field(self.k, name) = try dev.function(name);
+        @memset(self.first_writer, no_writer);
+        for (model.steps, 0..) |step, i| switch (step) {
+            .conv => |s| self.first_writer[s.input] = i,
+            .add => |pair| for (pair) |v| {
+                self.first_writer[v] = i;
+            },
+            .upsample => |from| self.first_writer[from] = i,
+        };
+        // The loss writes the heads' gradients sparsely into zeroed buffers; a step storing over
+        // them would lose it.
+        for (model.heads) |level| for (level) |v| if (self.first_writer[v] != no_writer) return error.HeadHasConsumer;
 
         // Compute contiguous sizes for per-value gradients and all trainable parameters.
         var total_val_elems: usize = 0;
@@ -283,11 +299,17 @@ pub const Net = struct {
         if (train) self.batches += 1;
     }
 
-    /// Zero every gradient: parameters and per-value buffers. Then the loss writes the head
-    /// outputs' gradients into `grad[...]` and `backward` takes it from there.
+    /// Zero the parameter gradients and the heads' value gradients. Then the loss writes the
+    /// head outputs' gradients into `grad[...]` and `backward` takes it from there; every other
+    /// value gradient is stored by its `first_writer` before anything adds to it.
     pub fn zeroGrads(self: *Net) !void {
         try self.dev.zero(self.all_param_grad);
-        try self.dev.zero(self.all_val_grad);
+        for (self.model.heads) |level| for (level) |v| try self.dev.zero(self.grad[v]);
+    }
+
+    /// 0 when step `i` is the first to write value `v`'s gradient (store), else 1 (add).
+    fn accumulate(self: *const Net, v: usize, i: usize) u32 {
+        return @intFromBool(self.first_writer[v] != i);
     }
 
     pub fn backward(self: *Net, n: u32) !void {
@@ -343,34 +365,37 @@ pub const Net = struct {
                         if (wide_1x1) {
                             const gx: c_uint = (hw + gemm_n - 1) / gemm_n;
                             const gy: c_uint = (s.cin + gemm_m - 1) / gemm_m;
-                            try d.launchGrid(self.k.conv1x1_bwd_data_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, g, l.weight.value, self.grad[l.input] });
+                            try d.launchGrid(self.k.conv1x1_bwd_data_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                             const gx: c_uint = (hw + tile_dim - 1) / tile_dim;
                             const gy: c_uint = (s.cin + tile_dim - 1) / tile_dim;
-                            try d.launchGrid(self.k.conv1x1_bwd_data, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, g, l.weight.value, self.grad[l.input] });
+                            try d.launchGrid(self.k.conv1x1_bwd_data, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         } else if (s.k == 3 and s.pad == 1 and s.groups == s.cin and s.groups == s.cout) {
-                            try d.launch(self.k.conv3x3_dw_bwd_data, s.n * s.cin * s.h * s.w, .{ s.n, s.cin, s.h, s.w, s.oh, s.ow, s.stride, g, l.weight.value, self.grad[l.input] });
+                            try d.launch(self.k.conv3x3_dw_bwd_data, s.n * s.cin * s.h * s.w, .{ s.n, s.cin, s.h, s.w, s.oh, s.ow, s.stride, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         } else if (s.groups == 1 and s.stride <= 2) {
                             const gx: c_uint = (s.h * s.w + cg_n - 1) / cg_n;
                             const gy: c_uint = (s.cin + cg_m - 1) / cg_m;
-                            try d.launchGrid(self.k.conv_gemm_bwd_data_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s, g, l.weight.value, self.grad[l.input] });
+                            try d.launchGrid(self.k.conv_gemm_bwd_data_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         } else if (s.groups == 1) {
                             const gx: c_uint = (s.h * s.w + tile_dim - 1) / tile_dim;
                             const gy: c_uint = (s.cin + tile_dim - 1) / tile_dim;
-                            try d.launchGrid(self.k.conv_gemm_bwd_data, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s, g, l.weight.value, self.grad[l.input] });
+                            try d.launchGrid(self.k.conv_gemm_bwd_data, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         } else {
-                            try d.launch(self.k.conv_bwd_data, s.n * s.cin * s.h * s.w, .{ s, g, l.weight.value, self.grad[l.input] });
+                            try d.launch(self.k.conv_bwd_data, s.n * s.cin * s.h * s.w, .{ s, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         }
                     }
                 },
                 .add => |pair| {
                     const total = self.count(id, n);
-                    for (pair) |v| try d.launch(self.k.add_into, total, .{ total, self.grad[id], self.grad[v] });
+                    for (pair, 0..) |v, k| {
+                        const again = k == 1 and pair[0] == pair[1]; // x + x: the second launch adds
+                        try d.launch(self.k.add_into, total, .{ total, self.grad[id], self.grad[v], self.accumulate(v, i) | @intFromBool(again) });
+                    }
                 },
                 .upsample => |from| {
                     const total = self.count(from, n);
                     const side: u32 = @intCast(self.size / self.model.scale[from]);
-                    try d.launch(self.k.upsample_bwd, total, .{ total, side, side, self.grad[id], self.grad[from] });
+                    try d.launch(self.k.upsample_bwd, total, .{ total, side, side, self.grad[id], self.grad[from], self.accumulate(from, i) });
                 },
             }
         }

@@ -87,6 +87,11 @@ fn dumpGrads(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, checkp
     try dev.upload(f32, m.out[0], input);
     try u.writeFile(io, try std.fmt.allocPrint(gpa, "{s}/input.bin", .{dir}), std.mem.sliceAsBytes(input));
     try m.forward(n, true);
+    // Value gradients are stored, not zeroed and added to: poison them, so an element backward
+    // fails to store turns the gradients written below into NaN.
+    const poison = try gpa.alloc(f32, m.all_val_grad.len);
+    @memset(poison, std.math.nan(f32));
+    try dev.upload(f32, m.all_val_grad, poison);
     try m.zeroGrads();
     for (0..3) |kind| for (0..3) |level| {
         const v = model.heads[level][kind];

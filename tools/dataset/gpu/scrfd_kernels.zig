@@ -21,6 +21,12 @@ inline fn add(p: *f32, v: f32) void {
     _ = @atomicRmw(f32, p, .Add, v, .monotonic);
 }
 
+/// A value-gradient write: the first backward step to reach a value stores (value gradients are
+/// not zeroed), later ones add.
+inline fn put(p: *f32, v: f32, accumulate: u32) void {
+    if (accumulate != 0) p.* += v else p.* = v;
+}
+
 inline fn barrier() void {
     asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 }
@@ -96,7 +102,7 @@ export fn conv1x1_fwd(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt:
 
 /// 1x1 stride-1 pad-0 groups-1 backward data: dx += W^T * dy, 16x16 shared-memory tiled GEMM.
 /// Launch with grid (ceil(hw/16), ceil(cin/16), n), block (16, 16, 1).
-export fn conv1x1_bwd_data(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+export fn conv1x1_bwd_data(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
     const S = struct {
         var sw: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
         var sy: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
@@ -122,7 +128,7 @@ export fn conv1x1_bwd_data(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f3
         barrier();
     }
     if (ci < cin and p < hw) {
-        dx[(b * cin + ci) * hw + p] += sum;
+        put(&dx[(b * cin + ci) * hw + p], sum, accumulate);
     }
 }
 
@@ -262,14 +268,19 @@ export fn conv1x1_fwd_tiled(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f3
 
 /// `conv1x1_bwd_data` for wide layers: dx += W^T * dy. Grid (ceil(hw/gemm_n), ceil(cin/gemm_m),
 /// n), block 256.
-export fn conv1x1_bwd_data_tiled(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+export fn conv1x1_bwd_data_tiled(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
     const S = struct {
         var as: [gemm_k][gemm_m + 1]f32 addrspace(.shared) = undefined;
         var bs: [gemm_k][gemm_n]f32 addrspace(.shared) = undefined;
     };
+    @setEvalBranchQuota(4000); // gemmTile is inlined twice
     const b = @workGroupId(2);
     if (b >= n) return;
-    gemmTile(true, true, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, &S.as, &S.bs);
+    if (accumulate != 0) {
+        gemmTile(true, true, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, &S.as, &S.bs);
+    } else {
+        gemmTile(true, false, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, &S.as, &S.bs);
+    }
 }
 
 /// `conv1x1_bwd_weight` for wide layers, each thread summing a 4 x 4 block of dw over one
@@ -371,7 +382,7 @@ inline fn dw3x3(plane: [*]const f32, kern: [*]const f32, h: u32, w: u32, oy: u32
 }
 
 /// 3x3 pad-1 depthwise backward data, unrolled 3x3 inner loop.
-export fn conv3x3_dw_bwd_data(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+export fn conv3x3_dw_bwd_data(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
     const i = index();
     if (i >= n * c * h * w) return;
     const ix = i % w;
@@ -414,7 +425,7 @@ export fn conv3x3_dw_bwd_data(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, 
             }
         }
     }
-    dx[i] += sum;
+    put(&dx[i], sum, accumulate);
 }
 
 export fn conv_fwd(c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
@@ -445,7 +456,7 @@ export fn conv_fwd(c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f
 }
 
 /// dx += the gradient through every output each input element touched.
-export fn conv_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+export fn conv_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
     const i = index();
     if (i >= c.n * c.cin * c.h * c.w) return;
     const ix = i % c.w;
@@ -476,7 +487,7 @@ export fn conv_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32)
             }
         }
     }
-    dx[i] += sum;
+    put(&dx[i], sum, accumulate);
 }
 
 /// One 256-thread block per (weight, band): coalesced reads over (b, oy, ox), shared-memory
@@ -591,7 +602,7 @@ export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride
 // image-side operand is gathered from x (im2col) or dy (col2im) as it is loaded, never stored.
 
 /// dx += W^T * col2im(dy). Launch with grid (ceil(h*w/16), ceil(cin/16), n), block (16, 16, 1).
-export fn conv_gemm_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+export fn conv_gemm_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
     const S = struct {
         var sw: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
         var sy: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
@@ -635,7 +646,7 @@ export fn conv_gemm_bwd_data(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*
     }
     const ci = ci_base + ty;
     if (ci < c.cin and q < hw) {
-        dx[(b * c.cin + ci) * hw + q] += sum;
+        put(&dx[(b * c.cin + ci) * hw + q], sum, accumulate);
     }
 }
 
@@ -804,7 +815,7 @@ export fn conv_gemm_fwd_tiled(c: Conv, x: [*]const f32, wt: [*]const f32, bias: 
 
 /// `conv_gemm_bwd_data` register-tiled, for stride 1 or 2. Grid (ceil(h*w/256), ceil(cin/16), n),
 /// block 256.
-export fn conv_gemm_bwd_data_tiled(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+export fn conv_gemm_bwd_data_tiled(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
     const S = struct {
         var as: CgA addrspace(.shared) = undefined;
         var bs: CgB addrspace(.shared) = undefined;
@@ -866,7 +877,7 @@ export fn conv_gemm_bwd_data_tiled(c: Conv, dy: [*]const f32, wt: [*]const f32, 
         if (ci < c.cin) {
             inline for (0..4) |j| {
                 const qq = q0 + tid % 64 + 64 * j;
-                if (qq < hw) dx[(b * c.cin + ci) * hw + qq] += sum[i][j];
+                if (qq < hw) put(&dx[(b * c.cin + ci) * hw + qq], sum[i][j], accumulate);
             }
         }
     }
@@ -1167,7 +1178,7 @@ export fn upsample_fwd(total: u32, oh: u32, ow: u32, x: [*]const f32, y: [*]f32)
 }
 
 /// dx += the four output gradients each input pixel was copied to; (h, w) is the input size.
-export fn upsample_bwd(total: u32, h: u32, w: u32, dy: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+export fn upsample_bwd(total: u32, h: u32, w: u32, dy: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
     const i = index();
     if (i >= total) return;
     const ix = i % w;
@@ -1175,7 +1186,7 @@ export fn upsample_bwd(total: u32, h: u32, w: u32, dy: [*]const f32, dx: [*]f32)
     const plane = i / (w * h);
     const g = dy + plane * 4 * h * w;
     const ow = 2 * w;
-    dx[i] += g[(2 * iy) * ow + 2 * ix] + g[(2 * iy) * ow + 2 * ix + 1] + g[(2 * iy + 1) * ow + 2 * ix] + g[(2 * iy + 1) * ow + 2 * ix + 1];
+    put(&dx[i], g[(2 * iy) * ow + 2 * ix] + g[(2 * iy) * ow + 2 * ix + 1] + g[(2 * iy + 1) * ow + 2 * ix] + g[(2 * iy + 1) * ow + 2 * ix + 1], accumulate);
 }
 
 export fn add_fwd(count: u32, a: [*]const f32, b: [*]const f32, y: [*]f32) callconv(.kernel) void {
@@ -1183,9 +1194,9 @@ export fn add_fwd(count: u32, a: [*]const f32, b: [*]const f32, y: [*]f32) callc
     if (i < count) y[i] = a[i] + b[i];
 }
 
-export fn add_into(count: u32, a: [*]const f32, y: [*]f32) callconv(.kernel) void {
+export fn add_into(count: u32, a: [*]const f32, y: [*]f32, accumulate: u32) callconv(.kernel) void {
     const i = index();
-    if (i < count) y[i] += a[i];
+    if (i < count) put(&y[i], a[i], accumulate);
 }
 
 /// torch.optim.SGD with momentum and (coupled) weight decay, dampening 0: the first step seeds
