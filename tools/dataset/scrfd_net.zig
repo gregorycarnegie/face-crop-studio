@@ -16,7 +16,8 @@ const cg_n = 256;
 /// 1x1 layers this wide go to the register-tiled kernels; narrower ones are memory-bound and
 /// stay on the 16x16 ones (journal:TRAIN-PERF:0009).
 const tiled_min_channels = 48;
-/// Pixels of one image and channel per BatchNorm reduction block (16 per thread).
+/// Pixels of one image and channel per BatchNorm reduction block (16 per thread). At most 4096:
+/// `bn_partial_stats` holds its chunk in registers.
 const bn_chunk = 4096;
 const Buf = cuda.Buffer(f32);
 
@@ -59,8 +60,7 @@ const Kernels = struct {
     conv_gemm_bwd_weight: cuda.Function,
     bias_bwd: cuda.Function,
     bn_partial_stats: cuda.Function,
-    bn_mean_finish: cuda.Function,
-    bn_var_finish: cuda.Function,
+    bn_stats_finish: cuda.Function,
     bn_eval_params: cuda.Function,
     bn_relu: cuda.Function,
     bn_bwd_partial: cuda.Function,
@@ -251,11 +251,10 @@ pub const Net = struct {
                     if (train) {
                         const parts = n * ((hw + bn_chunk - 1) / bn_chunk);
                         const m: f32 = @floatFromInt(n * hw);
-                        const partial = self.bn_partial[0];
-                        try d.launchGrid(self.k.bn_partial_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, @as(cuda.Ptr, 0), partial });
-                        try d.launchGrid(self.k.bn_mean_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, m, partial, bn.mean });
-                        try d.launchGrid(self.k.bn_partial_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, bn.mean.ptr, partial });
-                        try d.launchGrid(self.k.bn_var_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, m, partial, bn.gamma.value, bn.mean, bn.variance, bn.running_mean, bn.running_var, bn.bn_scale });
+                        const sums = self.bn_partial[0];
+                        const m2s = self.bn_partial[1];
+                        try d.launchGrid(self.k.bn_partial_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, sums, m2s });
+                        try d.launchGrid(self.k.bn_stats_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, hw, @as(u32, bn_chunk), m, sums, m2s, bn.gamma.value, bn.mean, bn.variance, bn.running_mean, bn.running_var, bn.bn_scale });
                         try d.launch(self.k.bn_relu, total, .{ total, s.cout, hw, l.z, bn.mean, bn.bn_scale, bn.beta.value, self.out[id] });
                     } else {
                         try d.launch(self.k.bn_eval_params, s.cout, .{ s.cout, bn.running_var, bn.gamma.value, bn.bn_scale });
