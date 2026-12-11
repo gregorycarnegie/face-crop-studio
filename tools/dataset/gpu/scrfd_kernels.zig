@@ -991,8 +991,9 @@ export fn bn_relu(total: u32, c: u32, hw: u32, x: [*]const f32, mean: [*]const f
     y[i] = @max(0, (x[i] - mean[ch]) * bn_scale[ch] + beta[ch]);
 }
 
-/// Partial sums for dbeta (dz) and dgamma (dz * xhat), dz being dy through the ReLU.
-export fn bn_bwd_partial(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const f32, y: [*]const f32, dy: [*]const f32, mean: [*]const f32, variance: [*]const f32, partial_b: [*]f32, partial_g: [*]f32) callconv(.kernel) void {
+/// Partial sums for dbeta (dz) and dgamma (dz * xhat), dz being dy through the ReLU. The ReLU mask
+/// is recomputed from x with `bn_relu`'s exact expression, which saves reading y.
+export fn bn_bwd_partial(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const f32, dy: [*]const f32, mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, beta: [*]const f32, partial_b: [*]f32, partial_g: [*]f32) callconv(.kernel) void {
     const S = struct {
         var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
     };
@@ -1000,15 +1001,18 @@ export fn bn_bwd_partial(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const f3
     const ch = @workGroupId(1);
     const invstd = 1 / @sqrt(variance[ch] + eps);
     const mu = mean[ch];
+    const scale = bn_scale[ch];
+    const b = beta[ch];
     const r = chunkOf(c, hw, chunk);
     var sb: f32 = 0;
     var sg: f32 = 0;
     var e = r.first + tid;
     while (e < r.last) : (e += block_size) {
         const at = r.plane + e;
-        const dz = if (y[at] > 0) dy[at] else 0;
+        const xc = x[at] - mu;
+        const dz = if (xc * scale + b > 0) dy[at] else 0;
         sb += dz;
-        sg += dz * (x[at] - mu) * invstd;
+        sg += dz * xc * invstd;
     }
     const rb = blockReduce(&S.smem, tid, sb);
     const rg = blockReduce(&S.smem, tid, sg);
@@ -1018,8 +1022,8 @@ export fn bn_bwd_partial(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const f3
     }
 }
 
-/// Adds dbeta and dgamma, and caches `invstd = 1 / sqrt(var + eps)` for `bn_bwd_dx`.
-export fn bn_bwd_finish(parts: u32, variance: [*]const f32, partial_b: [*]const f32, partial_g: [*]const f32, dgamma: [*]f32, dbeta: [*]f32, invstd_out: [*]f32) callconv(.kernel) void {
+/// Adds dbeta and dgamma.
+export fn bn_bwd_finish(parts: u32, partial_b: [*]const f32, partial_g: [*]const f32, dgamma: [*]f32, dbeta: [*]f32) callconv(.kernel) void {
     const S = struct {
         var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
     };
@@ -1030,17 +1034,18 @@ export fn bn_bwd_finish(parts: u32, variance: [*]const f32, partial_b: [*]const 
     if (tid == 0) {
         dbeta[ch] += rb;
         dgamma[ch] += rg;
-        invstd_out[ch] = 1 / @sqrt(variance[ch] + eps);
     }
 }
 
-export fn bn_bwd_dx(total: u32, c: u32, hw: u32, m: f32, x: [*]const f32, y: [*]const f32, dy: [*]const f32, mean: [*]const f32, invstd: [*]const f32, gamma: [*]const f32, dgamma: [*]const f32, dbeta: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+/// The ReLU mask comes from x, as in `bn_bwd_partial`.
+export fn bn_bwd_dx(total: u32, c: u32, hw: u32, m: f32, x: [*]const f32, dy: [*]const f32, mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, beta: [*]const f32, gamma: [*]const f32, dgamma: [*]const f32, dbeta: [*]const f32, dx: [*]f32) callconv(.kernel) void {
     const i = index();
     if (i >= total) return;
     const ch = (i / hw) % c;
-    const istd = invstd[ch];
-    const dz = if (y[i] > 0) dy[i] else 0;
-    const xhat = (x[i] - mean[ch]) * istd;
+    const istd = 1 / @sqrt(variance[ch] + eps);
+    const xc = x[i] - mean[ch];
+    const dz = if (xc * bn_scale[ch] + beta[ch] > 0) dy[i] else 0;
+    const xhat = xc * istd;
     dx[i] = gamma[ch] * istd / m * (m * dz - dbeta[ch] - xhat * dgamma[ch]);
 }
 

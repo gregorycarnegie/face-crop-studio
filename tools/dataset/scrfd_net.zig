@@ -35,7 +35,7 @@ const Layer = struct {
     input: usize,
     weight: *Param,
     bias: ?*Param,
-    /// `bn_scale`: gamma / sqrt(var + eps) in forward; `bn_bwd_finish` overwrites it with invstd.
+    /// `bn_scale`: gamma / sqrt(var + eps), set in forward and read by backward's ReLU mask.
     bn: ?struct { gamma: *Param, beta: *Param, running_mean: Buf, running_var: Buf, mean: Buf, variance: Buf, bn_scale: Buf, name: []const u8 },
     z: Buf,
 };
@@ -298,9 +298,9 @@ pub const Net = struct {
                     var g = self.grad[id];
                     if (l.bn) |bn| {
                         const parts = n * ((hw + bn_chunk - 1) / bn_chunk);
-                        try d.launchGrid(self.k.bn_bwd_partial, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, self.out[id], self.grad[id], bn.mean, bn.variance, self.bn_partial[0], self.bn_partial[1] });
-                        try d.launchGrid(self.k.bn_bwd_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, bn.variance, self.bn_partial[0], self.bn_partial[1], bn.gamma.grad, bn.beta.grad, bn.bn_scale });
-                        try d.launch(self.k.bn_bwd_dx, total, .{ total, s.cout, hw, @as(f32, @floatFromInt(n * hw)), l.z, self.out[id], self.grad[id], bn.mean, bn.bn_scale, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
+                        try d.launchGrid(self.k.bn_bwd_partial, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, self.grad[id], bn.mean, bn.variance, bn.bn_scale, bn.beta.value, self.bn_partial[0], self.bn_partial[1] });
+                        try d.launchGrid(self.k.bn_bwd_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, self.bn_partial[0], self.bn_partial[1], bn.gamma.grad, bn.beta.grad });
+                        try d.launch(self.k.bn_bwd_dx, total, .{ total, s.cout, hw, @as(f32, @floatFromInt(n * hw)), l.z, self.grad[id], bn.mean, bn.variance, bn.bn_scale, bn.beta.value, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
                         g = self.scratch;
                     }
                     if (l.bias) |b| try d.launchGrid(self.k.bias_bwd, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ n, s.cout, hw, g, b.grad });
