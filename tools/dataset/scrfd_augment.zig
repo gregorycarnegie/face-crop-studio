@@ -222,8 +222,13 @@ fn resizeAnnotation(gpa: Allocator, ann: Annotation, width: usize, height: usize
 /// `RandomFlip` horizontally, in place: mirrored pixels and boxes, keypoints re-ordered
 /// [1, 0, 2, 4, 3] so the subject's left eye stays "left".
 pub fn flip(im: Image, ann: Annotation) void {
-    const w: f32 = @floatFromInt(im.width);
     for (0..im.height) |y| std.mem.reverse([3]f32, std.mem.bytesAsSlice([3]f32, std.mem.sliceAsBytes(im.pixels[y * im.width * 3 ..][0 .. im.width * 3])));
+    flipAnnotation(im.width, ann);
+}
+
+/// `flip`'s boxes and keypoints, for an image `width` wide.
+fn flipAnnotation(width: usize, ann: Annotation) void {
+    const w: f32 = @floatFromInt(width);
     for (ann.faces) |*f| {
         const b = f.box; // a literal assigned in place would read b[0] after writing it
         f.box = .{ w - b[2], b[1], w - b[0], b[3] };
@@ -304,31 +309,33 @@ fn toBgr(hsv: [3]f32) [3]f32 {
 /// MMDetection's does: it is not the identity on the negative values brightness can produce.
 pub fn photometric(im: Image, p: Photo) void {
     const px = std.mem.bytesAsSlice([3]f32, std.mem.sliceAsBytes(im.pixels));
-    for (px) |*rgb| {
-        var bgr = [3]f32{ rgb[2], rgb[1], rgb[0] };
-        if (p.brightness) |d| for (&bgr) |*c| {
-            c.* += d;
-        };
-        if (p.contrast_first) if (p.contrast) |a| for (&bgr) |*c| {
-            c.* *= a;
-        };
-        var hsv = toHsv(bgr[0], bgr[1], bgr[2]);
-        if (p.saturation) |s| hsv[1] *= s;
-        if (p.hue) |dh| {
-            hsv[0] += dh;
-            if (hsv[0] > 360) hsv[0] -= 360;
-            if (hsv[0] < 0) hsv[0] += 360;
-        }
-        bgr = toBgr(hsv);
-        if (!p.contrast_first) if (p.contrast) |a| for (&bgr) |*c| {
-            c.* *= a;
-        };
-        if (p.swap) |order| {
-            const old = bgr; // not in place: element 0 would be overwritten before it is read
-            bgr = .{ old[order[0]], old[order[1]], old[order[2]] };
-        }
-        rgb.* = .{ bgr[2], bgr[1], bgr[0] };
+    for (px) |*rgb| rgb.* = photometricPixel(rgb.*, p);
+}
+
+inline fn photometricPixel(rgb: [3]f32, p: Photo) [3]f32 {
+    var bgr = [3]f32{ rgb[2], rgb[1], rgb[0] };
+    if (p.brightness) |d| for (&bgr) |*c| {
+        c.* += d;
+    };
+    if (p.contrast_first) if (p.contrast) |a| for (&bgr) |*c| {
+        c.* *= a;
+    };
+    var hsv = toHsv(bgr[0], bgr[1], bgr[2]);
+    if (p.saturation) |s| hsv[1] *= s;
+    if (p.hue) |dh| {
+        hsv[0] += dh;
+        if (hsv[0] > 360) hsv[0] -= 360;
+        if (hsv[0] < 0) hsv[0] += 360;
     }
+    bgr = toBgr(hsv);
+    if (!p.contrast_first) if (p.contrast) |a| for (&bgr) |*c| {
+        c.* *= a;
+    };
+    if (p.swap) |order| {
+        const old = bgr; // not in place: element 0 would be overwritten before it is read
+        bgr = .{ old[order[0]], old[order[1]], old[order[2]] };
+    }
+    return .{ bgr[2], bgr[1], bgr[0] };
 }
 
 /// `Normalize` into the network's CHW input.
@@ -402,12 +409,23 @@ pub fn apply(gpa: Allocator, src: Image, ann: Annotation, d: Draws) !struct { Im
     return .{ sized, a2 };
 }
 
-/// Same as `apply`, starting directly from a decoded RGB u8 image.
-pub fn applyRgb8(gpa: Allocator, src: img.Image, ann: Annotation, d: Draws) !struct { Image, Annotation } {
+/// `apply` then `normalise` into `out` (the network's CHW input), starting from a decoded RGB
+/// u8 image; returns the annotation. Flip, photometric and normalise act per pixel, so one pass
+/// reading each pixel from its mirrored place gives the same values as three
+/// (journal:TRAIN-PERF:0006).
+pub fn applyRgb8(gpa: Allocator, src: img.Image, ann: Annotation, d: Draws, out: []f32) !Annotation {
     const sized, const a2 = try cropResizeRgb8(gpa, src, ann, d.patch);
-    if (d.flip) flip(sized, a2);
-    photometric(sized, d.photo);
-    return .{ sized, a2 };
+    if (d.flip) flipAnnotation(sized.width, a2);
+    const w = sized.width;
+    const plane = w * sized.height;
+    const inv: f32 = 1.0 / 128.0;
+    for (0..sized.height) |y| for (0..w) |x| {
+        const from = y * w + (if (d.flip) w - 1 - x else x);
+        const rgb = photometricPixel(sized.pixels[from * 3 ..][0..3].*, d.photo);
+        const to = y * w + x;
+        inline for (0..3) |ch| out[ch * plane + to] = (rgb[ch] - 127.5) * inv;
+    };
+    return a2;
 }
 
 test "cropResizeRgb8 matches crop then resize exactly" {
@@ -434,6 +452,35 @@ test "cropResizeRgb8 matches crop then resize exactly" {
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.pixels), std.mem.sliceAsBytes(got.pixels));
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_ann.faces), std.mem.sliceAsBytes(got_ann.faces));
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_ann.ignores), std.mem.sliceAsBytes(got_ann.ignores));
+    }
+}
+
+test "applyRgb8 matches crop, resize, flip, photometric and normalise exactly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const g = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(11);
+    const r = prng.random();
+    const w = 61;
+    const h = 45;
+    const bytes = try g.alloc(u8, w * h * 3);
+    r.bytes(bytes);
+    const src: img.Image = .{ .width = w, .height = h, .pixels = bytes };
+    const plane = t.size * t.size;
+    for (0..8) |i| {
+        var faces = [_]t.Face{.{ .box = .{ 5, 6, 30, 33 }, .kps = @splat(.{ 12, 14, 1 }) }};
+        var faces2 = faces;
+        var d = draw(r, src, &faces, 0);
+        d.flip = i % 2 == 0; // both arms, whatever the coin said
+        const sized, const want_ann = try cropResizeRgb8(g, src, .{ .faces = &faces, .ignores = &.{} }, d.patch);
+        if (d.flip) flip(sized, want_ann);
+        photometric(sized, d.photo);
+        const want = try g.alloc(f32, 3 * plane);
+        normalise(sized, want);
+        const got = try g.alloc(f32, 3 * plane);
+        const got_ann = try applyRgb8(g, src, .{ .faces = &faces2, .ignores = &.{} }, d, got);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_ann.faces), std.mem.sliceAsBytes(got_ann.faces));
     }
 }
 

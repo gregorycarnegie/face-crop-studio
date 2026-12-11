@@ -393,8 +393,7 @@ const PrepPool = struct {
                         break :blk false;
                     };
                     const faces = g.dupe(targets.Face, e.faces) catch break :blk false;
-                    const im, const ann = aug.applyRgb8(g, decoded, .{ .faces = faces, .ignores = e.ignores }, aug.draw(prng.random(), decoded, e.faces, job.zoom)) catch break :blk false;
-                    aug.normalise(im, job.batch.input[slot * 3 * plane ..][0 .. 3 * plane]);
+                    const ann = aug.applyRgb8(g, decoded, .{ .faces = faces, .ignores = e.ignores }, aug.draw(prng.random(), decoded, e.faces, job.zoom), job.batch.input[slot * 3 * plane ..][0 .. 3 * plane]) catch break :blk false;
                     const tg = targets.targets(g, &all, ann.faces, ann.ignores, job.ignore_iof) catch break :blk false;
                     @memcpy(job.batch.label_weight[slot * targets.anchor_count ..][0..targets.anchor_count], tg.label_weight);
                     var list: std.ArrayList(gpu.Positive) = .empty;
