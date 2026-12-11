@@ -28,7 +28,8 @@ inline fn barrier() void {
 inline fn warpReduce(val: f32) f32 {
     var v = val;
     inline for (.{ 16, 8, 4, 2, 1 }) |offset| {
-        v += asm ("shfl.sync.bfly.b32 %[r], %[x], %[o], 31, 0xffffffff;"
+        // volatile: a full-warp shuffle must not be sunk into a branch only some lanes take
+        v += asm volatile ("shfl.sync.bfly.b32 %[r], %[x], %[o], 31, 0xffffffff;"
             : [r] "=f" (-> f32),
             : [x] "f" (v),
               [o] "n" (offset),
@@ -528,6 +529,60 @@ export fn conv_bwd_weight(c: Conv, rows: u32, bands: u32, x: [*]const f32, dy: [
         } else {
             add(&dw[wi], reduced);
         }
+    }
+}
+
+/// Depthwise 3x3 pad-1 weight gradient: one block per (image, band of `rows` output rows) and
+/// channel, grid (n * bands, c, 1), block (256, 1, 1). Each thread sums all 9 taps, so dy is read
+/// once and x's neighbourhood comes from L1; one 9-way reduction and 9 atomic adds per block.
+export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, rows: u32, bands: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var smem: [block_size / 32][9]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const ch = @workGroupId(1);
+    const b = @workGroupId(0) / bands;
+    const first = (@workGroupId(0) % bands) * rows;
+    const last = @min(oh, first + rows);
+    const plane = x + (b * c + ch) * h * w;
+    const grad = dy + (b * c + ch) * oh * ow;
+    const ih: i32 = @intCast(h);
+    const iw: i32 = @intCast(w);
+    var acc: [9]f32 = @splat(0);
+    // Walk (oy, ox) from (first, 0) + tid in steps of block_size pixels, without a division each.
+    const step_y = block_size / ow;
+    const step_x = block_size % ow;
+    var oy = first + tid / ow;
+    var ox = tid % ow;
+    while (oy < last) {
+        const g = grad[oy * ow + ox];
+        const by: i32 = @as(i32, @intCast(oy * stride)) - 1;
+        const bx: i32 = @as(i32, @intCast(ox * stride)) - 1;
+        inline for (0..3) |ky| {
+            const iy = by + @as(i32, ky);
+            if (iy >= 0 and iy < ih) {
+                const row = plane + @as(u32, @intCast(iy)) * w;
+                inline for (0..3) |kx| {
+                    const ix = bx + @as(i32, kx);
+                    if (ix >= 0 and ix < iw) acc[ky * 3 + kx] += row[@as(u32, @intCast(ix))] * g;
+                }
+            }
+        }
+        ox += step_x;
+        oy += step_y;
+        if (ox >= ow) {
+            ox -= ow;
+            oy += 1;
+        }
+    }
+    var warp_sums: [9]f32 = undefined;
+    inline for (acc, &warp_sums) |a, *s| s.* = warpReduce(a);
+    if ((tid & 31) == 0) S.smem[tid >> 5] = warp_sums;
+    barrier();
+    if (tid < 9) {
+        var total: f32 = 0;
+        inline for (0..block_size / 32) |wi| total += S.smem[wi][tid];
+        add(&dw[ch * 9 + tid], total);
     }
 }
 

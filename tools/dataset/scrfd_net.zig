@@ -53,6 +53,7 @@ const Kernels = struct {
     conv_fwd: cuda.Function,
     conv_bwd_data: cuda.Function,
     conv_bwd_weight: cuda.Function,
+    conv3x3_dw_bwd_weight: cuda.Function,
     conv_gemm_fwd_tiled: cuda.Function,
     conv_gemm_bwd_data_tiled: cuda.Function,
     conv_gemm_bwd_weight_tiled: cuda.Function,
@@ -328,6 +329,10 @@ pub const Net = struct {
                         const gx: c_uint = (s.cin * s.k * s.k + tile_dim - 1) / tile_dim;
                         const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
                         try d.launchGrid(self.k.conv_gemm_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s, chunk, self.out[l.input], g, l.weight.grad });
+                    } else if (s.k == 3 and s.pad == 1 and s.groups == s.cin and s.groups == s.cout) {
+                        const rows: u32 = @max(1, 4096 / s.ow); // ~16 output pixels per thread
+                        const bands = (s.oh + rows - 1) / rows;
+                        try d.launchGrid(self.k.conv3x3_dw_bwd_weight, .{ s.n * bands, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, s.h, s.w, s.oh, s.ow, s.stride, rows, bands, self.out[l.input], g, l.weight.grad });
                     } else {
                         const rows: u32 = @max(1, 2048 / s.ow);
                         const bands = (s.oh + rows - 1) / rows;
