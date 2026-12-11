@@ -165,6 +165,177 @@ export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x
     if (co < cout and ci < cin) add(&dw[co * cin + ci], sum);
 }
 
+// Register-tiled GEMM for the wide 1x1 layers (cin and cout >= 48), which the 16x16 kernels
+// above cap at ~7 TFLOPS (one output per thread, two shared loads per FMA:
+// journal:TRAIN-PERF:0009). 256 threads; each sums a 4 x 8 block of outputs in the same
+// k order as the 16x16 kernels.
+pub const gemm_m = 64;
+pub const gemm_n = 128;
+const gemm_k = 16;
+const reg_m = 4;
+const reg_n = 8;
+
+/// C (m_total x n_total, row-major) = or += A * B for one block's gemm_m x gemm_n tile, where
+/// B is k_total x n_total row-major and A is m_total x k_total row-major, or stored transposed
+/// (A[m][k] at a[k * m_total + m]) with `trans_a`.
+inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u32, k_total: u32, n_total: u32, a: [*]const f32, bm: [*]const f32, c: [*]f32, bias: ?[*]const f32, as: *addrspace(.shared) [gemm_k][gemm_m + 1]f32, bs: *addrspace(.shared) [gemm_k][gemm_n]f32) void {
+    const tid = @workItemId(0);
+    const tm = tid / 16;
+    const tn = tid % 16;
+    const m0 = @workGroupId(1) * gemm_m;
+    const n0 = @workGroupId(0) * gemm_n;
+    const a_loads = gemm_m * gemm_k / block_size;
+    const b_loads = gemm_k * gemm_n / block_size;
+    // Load along whichever axis is contiguous in memory.
+    const Load = struct {
+        inline fn fromA(t: u32, i: usize, mt: u32, kt: u32, m_0: u32, src: [*]const f32) f32 {
+            const mm = if (trans_a) i % gemm_m else i / gemm_k;
+            const kk = if (trans_a) i / gemm_m else i % gemm_k;
+            const m = m_0 + mm;
+            const k = t + kk;
+            return if (m < mt and k < kt) (if (trans_a) src[k * mt + m] else src[m * kt + k]) else 0;
+        }
+        inline fn fromB(t: u32, i: usize, nt: u32, kt: u32, n_0: u32, src: [*]const f32) f32 {
+            const nn = i % gemm_n;
+            const kk = i / gemm_n;
+            return if (n_0 + nn < nt and t + kk < kt) src[(t + kk) * nt + n_0 + nn] else 0;
+        }
+    };
+    // The next tile is fetched into registers before computing on this one, hiding its latency.
+    var ra: [a_loads]f32 = undefined;
+    var rb: [b_loads]f32 = undefined;
+    inline for (0..a_loads) |r| ra[r] = Load.fromA(0, tid + block_size * r, m_total, k_total, m0, a);
+    inline for (0..b_loads) |r| rb[r] = Load.fromB(0, tid + block_size * r, n_total, k_total, n0, bm);
+    var sum: [reg_m][reg_n]f32 = @splat(@splat(0));
+    var t: u32 = 0;
+    while (t < k_total) : (t += gemm_k) {
+        inline for (0..a_loads) |r| {
+            const i = tid + block_size * r;
+            as[if (trans_a) i / gemm_m else i % gemm_k][if (trans_a) i % gemm_m else i / gemm_k] = ra[r];
+        }
+        inline for (0..b_loads) |r| {
+            const i = tid + block_size * r;
+            bs[i / gemm_n][i % gemm_n] = rb[r];
+        }
+        barrier();
+        if (t + gemm_k < k_total) {
+            inline for (0..a_loads) |r| ra[r] = Load.fromA(t + gemm_k, tid + block_size * r, m_total, k_total, m0, a);
+            inline for (0..b_loads) |r| rb[r] = Load.fromB(t + gemm_k, tid + block_size * r, n_total, k_total, n0, bm);
+        }
+        inline for (0..gemm_k) |kk| {
+            var av: [reg_m]f32 = undefined;
+            var bv: [reg_n]f32 = undefined;
+            inline for (0..reg_m) |i| av[i] = as[kk][tm * reg_m + i];
+            // Columns strided by 16 so a half-warp reads 16 consecutive words.
+            inline for (0..reg_n) |j| bv[j] = bs[kk][tn + 16 * j];
+            inline for (0..reg_m) |i| inline for (0..reg_n) |j| {
+                sum[i][j] += av[i] * bv[j];
+            };
+        }
+        barrier();
+    }
+    inline for (0..reg_m) |i| {
+        const m = m0 + tm * reg_m + i;
+        if (m < m_total) {
+            const add_bias = if (bias) |bs_| bs_[m] else 0;
+            inline for (0..reg_n) |j| {
+                const n = n0 + tn + 16 * j;
+                if (n < n_total) {
+                    if (accumulate) c[m * n_total + n] += sum[i][j] else c[m * n_total + n] = sum[i][j] + add_bias;
+                }
+            }
+        }
+    }
+}
+
+/// `conv1x1_fwd` for wide layers. Grid (ceil(hw/gemm_n), ceil(cout/gemm_m), n), block 256.
+export fn conv1x1_fwd_tiled(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var as: [gemm_k][gemm_m + 1]f32 addrspace(.shared) = undefined;
+        var bs: [gemm_k][gemm_n]f32 addrspace(.shared) = undefined;
+    };
+    const b = @workGroupId(2);
+    if (b >= n) return;
+    gemmTile(false, false, cout, cin, hw, wt, x + b * cin * hw, y + b * cout * hw, bias, &S.as, &S.bs);
+}
+
+/// `conv1x1_bwd_data` for wide layers: dx += W^T * dy. Grid (ceil(hw/gemm_n), ceil(cin/gemm_m),
+/// n), block 256.
+export fn conv1x1_bwd_data_tiled(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var as: [gemm_k][gemm_m + 1]f32 addrspace(.shared) = undefined;
+        var bs: [gemm_k][gemm_n]f32 addrspace(.shared) = undefined;
+    };
+    const b = @workGroupId(2);
+    if (b >= n) return;
+    gemmTile(true, true, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, &S.as, &S.bs);
+}
+
+/// `conv1x1_bwd_weight` for wide layers, each thread summing a 4 x 4 block of dw over one
+/// image's `chunk` pixels, then adding it atomically. Grid (ceil(cin/64), ceil(cout/64),
+/// n * ceil(hw/chunk)), block 256; `chunk` a multiple of 16.
+export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var sy: [gemm_k][64 + 1]f32 addrspace(.shared) = undefined;
+        var sx: [gemm_k][64 + 1]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const tm = tid / 16;
+    const tn = tid % 16;
+    const ci0 = @workGroupId(0) * 64;
+    const co0 = @workGroupId(1) * 64;
+    const splits = (hw + chunk - 1) / chunk;
+    const b = @workGroupId(2) / splits;
+    if (b >= n) return;
+    const first = (@workGroupId(2) % splits) * chunk;
+    const last = @min(hw, first + chunk);
+    const loads = 64 * gemm_k / block_size;
+    var ry: [loads]f32 = undefined;
+    var rx: [loads]f32 = undefined;
+    // Prefetch the next 16 pixels into registers while this tile computes.
+    inline for (0..loads) |r| {
+        const i = tid + block_size * r;
+        const p = first + i % gemm_k;
+        ry[r] = if (co0 + i / gemm_k < cout and p < last) dy[(b * cout + co0 + i / gemm_k) * hw + p] else 0;
+        rx[r] = if (ci0 + i / gemm_k < cin and p < last) x[(b * cin + ci0 + i / gemm_k) * hw + p] else 0;
+    }
+    var sum: [4][4]f32 = @splat(@splat(0));
+    var t = first;
+    while (t < last) : (t += gemm_k) {
+        inline for (0..loads) |r| {
+            const i = tid + block_size * r;
+            S.sy[i % gemm_k][i / gemm_k] = ry[r];
+            S.sx[i % gemm_k][i / gemm_k] = rx[r];
+        }
+        barrier();
+        if (t + gemm_k < last) {
+            inline for (0..loads) |r| {
+                const i = tid + block_size * r;
+                const p = t + gemm_k + i % gemm_k;
+                ry[r] = if (co0 + i / gemm_k < cout and p < last) dy[(b * cout + co0 + i / gemm_k) * hw + p] else 0;
+                rx[r] = if (ci0 + i / gemm_k < cin and p < last) x[(b * cin + ci0 + i / gemm_k) * hw + p] else 0;
+            }
+        }
+        inline for (0..gemm_k) |kk| {
+            var av: [4]f32 = undefined;
+            var bv: [4]f32 = undefined;
+            inline for (0..4) |i| av[i] = S.sy[kk][tm * 4 + i];
+            inline for (0..4) |j| bv[j] = S.sx[kk][tn + 16 * j];
+            inline for (0..4) |i| inline for (0..4) |j| {
+                sum[i][j] += av[i] * bv[j];
+            };
+        }
+        barrier();
+    }
+    inline for (0..4) |i| {
+        const co = co0 + tm * 4 + i;
+        inline for (0..4) |j| {
+            const ci = ci0 + tn + 16 * j;
+            if (co < cout and ci < cin) add(&dw[co * cin + ci], sum[i][j]);
+        }
+    }
+}
+
 /// 3x3 pad-1 depthwise convolution (groups == cin == cout), unrolled 3x3 inner loop.
 export fn conv3x3_dw_fwd(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
     const i = index();

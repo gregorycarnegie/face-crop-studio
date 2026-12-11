@@ -9,6 +9,11 @@ const net = @import("scrfd.zig");
 pub const ptx = @embedFile("gpu/scrfd_kernels.ptx");
 const block_size = 256; // gpu/scrfd_kernels.zig
 const tile_dim = 16; // gpu/scrfd_kernels.zig
+const gemm_m = 64; // gpu/scrfd_kernels.zig, as gemm_n
+const gemm_n = 128;
+/// 1x1 layers this wide go to the register-tiled kernels; narrower ones are memory-bound and
+/// stay on the 16x16 ones (journal:TRAIN-PERF:0009).
+const tiled_min_channels = 48;
 /// Pixels of one image and channel per BatchNorm reduction block (16 per thread).
 const bn_chunk = 4096;
 const Buf = cuda.Buffer(f32);
@@ -37,6 +42,9 @@ const Kernels = struct {
     conv1x1_fwd: cuda.Function,
     conv1x1_bwd_data: cuda.Function,
     conv1x1_bwd_weight: cuda.Function,
+    conv1x1_fwd_tiled: cuda.Function,
+    conv1x1_bwd_data_tiled: cuda.Function,
+    conv1x1_bwd_weight_tiled: cuda.Function,
     conv3x3_dw_fwd: cuda.Function,
     conv3x3_dw_bwd_data: cuda.Function,
     conv_fwd: cuda.Function,
@@ -218,7 +226,11 @@ pub const Net = struct {
                 const hw = s.oh * s.ow;
                 const total = s.n * s.cout * hw;
                 const bias_ptr = if (l.bias) |b| b.value.ptr else @as(cuda.Ptr, 0);
-                if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
+                if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1 and s.cin >= tiled_min_channels and s.cout >= tiled_min_channels) {
+                    const gx: c_uint = (hw + gemm_n - 1) / gemm_n;
+                    const gy: c_uint = (s.cout + gemm_m - 1) / gemm_m;
+                    try d.launchGrid(self.k.conv1x1_fwd_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, self.out[l.input], l.weight.value, bias_ptr, l.z });
+                } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                     const gx: c_uint = (hw + tile_dim - 1) / tile_dim;
                     const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
                     try d.launchGrid(self.k.conv1x1_fwd, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, self.out[l.input], l.weight.value, bias_ptr, l.z });
@@ -289,7 +301,12 @@ pub const Net = struct {
                     }
                     if (l.bias) |b| try d.launchGrid(self.k.bias_bwd, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ n, s.cout, hw, g, b.grad });
                     const chunk: u32 = 1024; // pixels per block: 6400 blocks per tile at 640, batch 64
-                    if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
+                    const wide_1x1 = s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1 and s.cin >= tiled_min_channels and s.cout >= tiled_min_channels;
+                    if (wide_1x1) {
+                        const gx: c_uint = (s.cin + 63) / 64;
+                        const gy: c_uint = (s.cout + 63) / 64;
+                        try d.launchGrid(self.k.conv1x1_bwd_weight_tiled, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, self.out[l.input], g, l.weight.grad });
+                    } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                         const gx: c_uint = (s.cin + tile_dim - 1) / tile_dim;
                         const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
                         try d.launchGrid(self.k.conv1x1_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, self.out[l.input], g, l.weight.grad });
@@ -304,7 +321,11 @@ pub const Net = struct {
                         try d.launchGrid(self.k.conv_bwd_weight, .{ weights, bands, 1 }, .{ block_size, 1, 1 }, .{ s, rows, bands, self.out[l.input], g, l.weight.grad });
                     }
                     if (l.input != 0) {
-                        if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
+                        if (wide_1x1) {
+                            const gx: c_uint = (hw + gemm_n - 1) / gemm_n;
+                            const gy: c_uint = (s.cin + gemm_m - 1) / gemm_m;
+                            try d.launchGrid(self.k.conv1x1_bwd_data_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, g, l.weight.value, self.grad[l.input] });
+                        } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                             const gx: c_uint = (hw + tile_dim - 1) / tile_dim;
                             const gy: c_uint = (s.cin + tile_dim - 1) / tile_dim;
                             try d.launchGrid(self.k.conv1x1_bwd_data, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, g, l.weight.value, self.grad[l.input] });
