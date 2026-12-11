@@ -344,13 +344,16 @@ export fn conv3x3_dw_fwd(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, strid
     const oy = (i / ow) % oh;
     const ch = (i / (ow * oh)) % c;
     const b = i / (ow * oh * c);
-    const plane = x + (b * c + ch) * h * w;
-    const kern = wt + ch * 9;
+    y[i] = dw3x3(x + (b * c + ch) * h * w, wt + ch * 9, h, w, oy, ox, stride, if (bias) |bs| bs[ch] else 0);
+}
+
+/// One output of a 3x3 pad-1 depthwise convolution: `plane` is the input channel, `kern` its 9 weights.
+inline fn dw3x3(plane: [*]const f32, kern: [*]const f32, h: u32, w: u32, oy: u32, ox: u32, stride: u32, init: f32) f32 {
     const ih: i32 = @intCast(h);
     const iw: i32 = @intCast(w);
     const base_y: i32 = @as(i32, @intCast(oy * stride)) - 1;
     const base_x: i32 = @as(i32, @intCast(ox * stride)) - 1;
-    var sum: f32 = if (bias) |bs| bs[ch] else 0;
+    var sum = init;
     inline for (0..3) |ky| {
         const iy = base_y + @as(i32, ky);
         if (iy >= 0 and iy < ih) {
@@ -363,7 +366,7 @@ export fn conv3x3_dw_fwd(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, strid
             }
         }
     }
-    y[i] = sum;
+    return sum;
 }
 
 /// 3x3 pad-1 depthwise backward data, unrolled 3x3 inner loop.
@@ -945,7 +948,40 @@ export fn bn_partial_stats(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const 
         slot.* = if (e < r.last) plane[e] else 0;
         s += slot.*;
     }
-    const sum = blockReduce(&S.smem, tid, s);
+    chunkStats(&S.smem, tid, r, v, s, parts, partial_sum, partial_m2);
+}
+
+/// Training's depthwise 3x3 for a BatchNorm layer: launched like `bn_partial_stats` (grid
+/// (parts, c)), it writes its chunk of y and that chunk's statistics, so y is not read again.
+export fn conv3x3_dw_fwd_stats(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, chunk: u32, parts: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32, partial_sum: [*]f32, partial_m2: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const ch = @workGroupId(1);
+    const hw = oh * ow;
+    const r = chunkOf(c, hw, chunk);
+    const plane = x + r.plane / hw * h * w;
+    const kern = wt + ch * 9;
+    const init: f32 = if (bias) |bs| bs[ch] else 0;
+    var v: [stats_per_thread]f32 = undefined;
+    var s: f32 = 0;
+    inline for (&v, 0..) |*slot, j| {
+        const e: u32 = r.first + tid + @as(u32, j) * block_size;
+        slot.* = 0;
+        if (e < r.last) {
+            slot.* = dw3x3(plane, kern, h, w, e / ow, e % ow, stride, init);
+            y[r.plane + e] = slot.*;
+        }
+        s += slot.*;
+    }
+    chunkStats(&S.smem, tid, r, v, s, parts, partial_sum, partial_m2);
+}
+
+/// The chunk's sum (block-reduced from each thread's `s`) and the squares of its deviations from
+/// the chunk's mean, from the values `v` each thread holds, into the chunk's partial slots.
+inline fn chunkStats(smem: *addrspace(.shared) [block_size / 32]f32, tid: u32, r: Chunk, v: [stats_per_thread]f32, s: f32, parts: u32, partial_sum: [*]f32, partial_m2: [*]f32) void {
+    const sum = blockReduce(smem, tid, s);
     const mu = sum / @as(f32, @floatFromInt(r.last - r.first));
     var q: f32 = 0;
     inline for (v, 0..) |val, j| {
@@ -954,7 +990,7 @@ export fn bn_partial_stats(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const 
             q += d * d;
         }
     }
-    const m2 = blockReduce(&S.smem, tid, q);
+    const m2 = blockReduce(smem, tid, q);
     if (tid == 0) {
         const at = @workGroupId(1) * parts + @workGroupId(0);
         partial_sum[at] = sum;
