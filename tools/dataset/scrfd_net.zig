@@ -9,6 +9,8 @@ const net = @import("scrfd.zig");
 pub const ptx = @embedFile("gpu/scrfd_kernels.ptx");
 const block_size = 256; // gpu/scrfd_kernels.zig
 const tile_dim = 16; // gpu/scrfd_kernels.zig
+/// Pixels of one image and channel per BatchNorm reduction block (16 per thread).
+const bn_chunk = 4096;
 const Buf = cuda.Buffer(f32);
 
 pub const Param = struct {
@@ -26,7 +28,7 @@ const Layer = struct {
     input: usize,
     weight: *Param,
     bias: ?*Param,
-    /// `bn_scale`: gamma / sqrt(var + eps) in forward; `bn_bwd_reduce` overwrites it with invstd.
+    /// `bn_scale`: gamma / sqrt(var + eps) in forward; `bn_bwd_finish` overwrites it with invstd.
     bn: ?struct { gamma: *Param, beta: *Param, running_mean: Buf, running_var: Buf, mean: Buf, variance: Buf, bn_scale: Buf, name: []const u8 },
     z: Buf,
 };
@@ -44,10 +46,13 @@ const Kernels = struct {
     conv_gemm_bwd_data: cuda.Function,
     conv_gemm_bwd_weight: cuda.Function,
     bias_bwd: cuda.Function,
-    bn_fwd_stats: cuda.Function,
+    bn_partial_stats: cuda.Function,
+    bn_mean_finish: cuda.Function,
+    bn_var_finish: cuda.Function,
     bn_eval_params: cuda.Function,
     bn_relu: cuda.Function,
-    bn_bwd_reduce: cuda.Function,
+    bn_bwd_partial: cuda.Function,
+    bn_bwd_finish: cuda.Function,
     bn_bwd_dx: cuda.Function,
     upsample_fwd: cuda.Function,
     upsample_bwd: cuda.Function,
@@ -74,6 +79,7 @@ pub const Net = struct {
     out: []Buf,
     grad: []Buf,
     scratch: Buf, // gradient into a BatchNorm'd convolution's raw output
+    bn_partial: [2]Buf, // per-block BatchNorm partial sums (backward needs two)
     /// Training forward passes so far (BatchNorm's num_batches_tracked).
     batches: i64 = 0,
 
@@ -98,16 +104,19 @@ pub const Net = struct {
             .out = try gpa.alloc(Buf, model.channels.len),
             .grad = try gpa.alloc(Buf, model.channels.len),
             .scratch = undefined,
+            .bn_partial = undefined,
         };
         inline for (comptime std.meta.fieldNames(Kernels)) |name| @field(self.k, name) = try dev.function(name);
 
         // Compute contiguous sizes for per-value gradients and all trainable parameters.
         var total_val_elems: usize = 0;
         var largest: usize = 0;
+        var most_parts: usize = 0;
         for (model.channels, model.scale) |c, s| {
             const side = size / s;
             const elements = batch * c * side * side;
             largest = @max(largest, elements);
+            most_parts = @max(most_parts, batch * c * ((side * side + bn_chunk - 1) / bn_chunk));
             total_val_elems += elements;
         }
         self.all_val_grad = try dev.alloc(f32, total_val_elems);
@@ -120,6 +129,7 @@ pub const Net = struct {
             val_offset += elements;
         }
         self.scratch = try dev.alloc(f32, largest);
+        for (&self.bn_partial) |*p| p.* = try dev.alloc(f32, most_parts);
 
         var total_param_elems: usize = 0;
         for (model.steps) |step| {
@@ -223,7 +233,13 @@ pub const Net = struct {
                 }
                 if (l.bn) |bn| {
                     if (train) {
-                        try d.launchGrid(self.k.bn_fwd_stats, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ n, s.cout, hw, l.z, bn.gamma.value, bn.mean, bn.variance, bn.running_mean, bn.running_var, bn.bn_scale });
+                        const parts = n * ((hw + bn_chunk - 1) / bn_chunk);
+                        const m: f32 = @floatFromInt(n * hw);
+                        const partial = self.bn_partial[0];
+                        try d.launchGrid(self.k.bn_partial_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, @as(cuda.Ptr, 0), partial });
+                        try d.launchGrid(self.k.bn_mean_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, m, partial, bn.mean });
+                        try d.launchGrid(self.k.bn_partial_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, bn.mean.ptr, partial });
+                        try d.launchGrid(self.k.bn_var_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, m, partial, bn.gamma.value, bn.mean, bn.variance, bn.running_mean, bn.running_var, bn.bn_scale });
                         try d.launch(self.k.bn_relu, total, .{ total, s.cout, hw, l.z, bn.mean, bn.bn_scale, bn.beta.value, self.out[id] });
                     } else {
                         try d.launch(self.k.bn_eval_params, s.cout, .{ s.cout, bn.running_var, bn.gamma.value, bn.bn_scale });
@@ -265,7 +281,9 @@ pub const Net = struct {
                     const total = s.n * s.cout * hw;
                     var g = self.grad[id];
                     if (l.bn) |bn| {
-                        try d.launchGrid(self.k.bn_bwd_reduce, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ n, s.cout, hw, l.z, self.out[id], self.grad[id], bn.mean, bn.variance, bn.gamma.grad, bn.beta.grad, bn.bn_scale });
+                        const parts = n * ((hw + bn_chunk - 1) / bn_chunk);
+                        try d.launchGrid(self.k.bn_bwd_partial, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, self.out[id], self.grad[id], bn.mean, bn.variance, self.bn_partial[0], self.bn_partial[1] });
+                        try d.launchGrid(self.k.bn_bwd_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, bn.variance, self.bn_partial[0], self.bn_partial[1], bn.gamma.grad, bn.beta.grad, bn.bn_scale });
                         try d.launch(self.k.bn_bwd_dx, total, .{ total, s.cout, hw, @as(f32, @floatFromInt(n * hw)), l.z, self.out[id], self.grad[id], bn.mean, bn.bn_scale, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
                         g = self.scratch;
                     }

@@ -522,36 +522,71 @@ export fn bias_bwd(n: u32, c: u32, hw: u32, g: [*]const f32, out: [*]f32) callco
     if (tid == 0) out[ch] += reduced;
 }
 
-/// Single-kernel BatchNorm training statistics: one 256-thread block per channel computes mean,
-/// variance, running averages (momentum 0.1, unbiased running variance), and `bn_scale = gamma/std`.
-/// Launch with grid (c, 1, 1), block (256, 1, 1).
-export fn bn_fwd_stats(n: u32, c: u32, hw: u32, x: [*]const f32, gamma: [*]const f32, mean: [*]f32, variance: [*]f32, running_mean: [*]f32, running_var: [*]f32, bn_scale: [*]f32) callconv(.kernel) void {
+// BatchNorm's per-channel reductions are split across blocks: each block sums one image's `chunk`
+// pixels of one channel into `partial[ch * parts + part]`, parts = n * ceil(hw / chunk), and a
+// finishing kernel adds a channel's partials in a fixed order (deterministic, no atomics). Launch
+// the partial kernels with grid (parts, c, 1) and the finishing ones with grid (c, 1, 1), both
+// with block (256, 1, 1). The forward pass keeps two passes, mean and then centred squares.
+
+const Chunk = struct { first: u32, last: u32, plane: u32 };
+
+inline fn chunkOf(c: u32, hw: u32, chunk: u32) Chunk {
+    const splits = (hw + chunk - 1) / chunk;
+    const part = @workGroupId(0);
+    const first = (part % splits) * chunk;
+    return .{ .first = first, .last = @min(hw, first + chunk), .plane = ((part / splits) * c + @workGroupId(1)) * hw };
+}
+
+inline fn sumPartials(smem: *addrspace(.shared) [block_size / 32]f32, tid: u32, partial: [*]const f32, parts: u32) f32 {
+    const row = partial + @workGroupId(0) * parts;
+    var s: f32 = 0;
+    var i = tid;
+    while (i < parts) : (i += block_size) s += row[i];
+    return blockReduce(smem, tid, s);
+}
+
+/// Partial sums of x, or of (x - mean)^2 when `mean` is given.
+export fn bn_partial_stats(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const f32, mean: ?[*]const f32, partial: [*]f32) callconv(.kernel) void {
     const S = struct {
         var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
     };
-    const ch = @workGroupId(0);
-    if (ch >= c) return;
     const tid = @workItemId(0);
-    const total = n * hw;
-    const m: f32 = @floatFromInt(total);
-
-    var sum: f32 = 0;
-    var e = tid;
-    while (e < total) : (e += block_size) {
-        sum += x[((e / hw) * c + ch) * hw + e % hw];
+    const r = chunkOf(c, hw, chunk);
+    const plane = x + r.plane;
+    var s: f32 = 0;
+    var e = r.first + tid;
+    if (mean) |m| {
+        const mu = m[@workGroupId(1)];
+        while (e < r.last) : (e += block_size) {
+            const d = plane[e] - mu;
+            s += d * d;
+        }
+    } else {
+        while (e < r.last) : (e += block_size) s += plane[e];
     }
-    const total_sum = blockReduce(&S.smem, tid, sum);
-    const mu = total_sum / m;
-    if (tid == 0) mean[ch] = mu;
+    const total = blockReduce(&S.smem, tid, s);
+    if (tid == 0) partial[@workGroupId(1) * parts + @workGroupId(0)] = total;
+}
 
-    var sq: f32 = 0;
-    e = tid;
-    while (e < total) : (e += block_size) {
-        const d = x[((e / hw) * c + ch) * hw + e % hw] - mu;
-        sq += d * d;
-    }
-    const total_sq = blockReduce(&S.smem, tid, sq);
+export fn bn_mean_finish(parts: u32, m: f32, partial: [*]const f32, mean: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const total = sumPartials(&S.smem, tid, partial, parts);
+    if (tid == 0) mean[@workGroupId(0)] = total / m;
+}
+
+/// Variance, running averages (momentum 0.1, unbiased running variance), and `scale = gamma/std`.
+export fn bn_var_finish(parts: u32, m: f32, partial: [*]const f32, gamma: [*]const f32, mean: [*]const f32, variance: [*]f32, running_mean: [*]f32, running_var: [*]f32, bn_scale: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const ch = @workGroupId(0);
+    const total_sq = sumPartials(&S.smem, tid, partial, parts);
     if (tid == 0) {
+        const mu = mean[ch];
         const v = total_sq / m;
         variance[ch] = v;
         running_mean[ch] = 0.9 * running_mean[ch] + 0.1 * mu;
@@ -574,35 +609,46 @@ export fn bn_relu(total: u32, c: u32, hw: u32, x: [*]const f32, mean: [*]const f
     y[i] = @max(0, (x[i] - mean[ch]) * bn_scale[ch] + beta[ch]);
 }
 
-/// One 256-thread block per channel: reduces dbeta and dgamma without global atomics,
-/// and caches `invstd = 1 / sqrt(var + eps)` for `bn_bwd_dx`.
-/// Launch with grid (c, 1, 1), block (256, 1, 1).
-export fn bn_bwd_reduce(n: u32, c: u32, hw: u32, x: [*]const f32, y: [*]const f32, dy: [*]const f32, mean: [*]const f32, variance: [*]const f32, dgamma: [*]f32, dbeta: [*]f32, invstd_out: [*]f32) callconv(.kernel) void {
+/// Partial sums for dbeta (dz) and dgamma (dz * xhat), dz being dy through the ReLU.
+export fn bn_bwd_partial(c: u32, hw: u32, chunk: u32, parts: u32, x: [*]const f32, y: [*]const f32, dy: [*]const f32, mean: [*]const f32, variance: [*]const f32, partial_b: [*]f32, partial_g: [*]f32) callconv(.kernel) void {
     const S = struct {
-        var smem_b: [block_size / 32]f32 addrspace(.shared) = undefined;
-        var smem_g: [block_size / 32]f32 addrspace(.shared) = undefined;
+        var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
     };
-    const ch = @workGroupId(0);
-    if (ch >= c) return;
     const tid = @workItemId(0);
+    const ch = @workGroupId(1);
     const invstd = 1 / @sqrt(variance[ch] + eps);
     const mu = mean[ch];
-    const total = n * hw;
+    const r = chunkOf(c, hw, chunk);
     var sb: f32 = 0;
     var sg: f32 = 0;
-    var e = tid;
-    while (e < total) : (e += block_size) {
-        const at = ((e / hw) * c + ch) * hw + e % hw;
+    var e = r.first + tid;
+    while (e < r.last) : (e += block_size) {
+        const at = r.plane + e;
         const dz = if (y[at] > 0) dy[at] else 0;
         sb += dz;
         sg += dz * (x[at] - mu) * invstd;
     }
-    const rb = blockReduce(&S.smem_b, tid, sb);
-    const rg = blockReduce(&S.smem_g, tid, sg);
+    const rb = blockReduce(&S.smem, tid, sb);
+    const rg = blockReduce(&S.smem, tid, sg);
+    if (tid == 0) {
+        partial_b[ch * parts + @workGroupId(0)] = rb;
+        partial_g[ch * parts + @workGroupId(0)] = rg;
+    }
+}
+
+/// Adds dbeta and dgamma, and caches `invstd = 1 / sqrt(var + eps)` for `bn_bwd_dx`.
+export fn bn_bwd_finish(parts: u32, variance: [*]const f32, partial_b: [*]const f32, partial_g: [*]const f32, dgamma: [*]f32, dbeta: [*]f32, invstd_out: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const ch = @workGroupId(0);
+    const rb = sumPartials(&S.smem, tid, partial_b, parts);
+    const rg = sumPartials(&S.smem, tid, partial_g, parts);
     if (tid == 0) {
         dbeta[ch] += rb;
         dgamma[ch] += rg;
-        invstd_out[ch] = invstd;
+        invstd_out[ch] = 1 / @sqrt(variance[ch] + eps);
     }
 }
 
