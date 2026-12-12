@@ -478,7 +478,9 @@ const Options = struct {
     /// Start from these weights with a fresh optimiser and schedule (`--init`), unlike `--resume`.
     init_from: ?[]const u8 = null,
     seed: u64 = 0,
-    workers: usize = 16,
+    /// Prep threads (`--workers`); null: all CPUs but two (the training loop and the system).
+    /// 16 of 32 capped training at about 812 img/s, 24-30 reach the GPU's 843 (journal:TRAIN-PERF:0051).
+    workers: ?usize = null,
     max_iters: ?usize = null,
     /// Share of crops that zoom on the widest face (`--zoom`, `aug.zoomPatch`).
     zoom: f64 = 0,
@@ -550,7 +552,7 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
         }
     }
     var pool: PrepPool = .{ .io = io };
-    try pool.init(o.workers);
+    try pool.init(o.workers orelse defaultWorkers(std.Thread.getCpuCount() catch 18));
     defer pool.deinit();
     // The next batch uploads into `raw` and `photos` on `queue` while this iteration's backward
     // runs; `m.input` turns them into the network's input at the top of the next iteration.
@@ -680,7 +682,7 @@ pub fn main(init: std.process.Init) !void {
     if (positional.items.len != 2) {
         std.debug.print(
             \\usage: train_scrfd <openimages_dir> <labelv2.txt> [--recipe curve|80k] [--out dir] [--epochs N] [--batch N]
-            \\                   [--negatives face_free.txt] [--resume checkpoint.pth | --init checkpoint.pth] [--lr 0.01] [--steps a,b] [--seed 0] [--workers 16] [--max-iters N] [--zoom 0.25]
+            \\                   [--negatives face_free.txt] [--resume checkpoint.pth | --init checkpoint.pth] [--lr 0.01] [--steps a,b] [--seed 0] [--workers N] [--max-iters N] [--zoom 0.25]
             \\       train_scrfd --check <checkpoint.pth> | --dump-grads <checkpoint.pth> <dir> | --dump-loss <checkpoint.pth> <openimages_dir> <dir>
             \\
         , .{});
@@ -695,6 +697,18 @@ pub fn main(init: std.process.Init) !void {
     if (o.resume_from != null and o.init_from != null) return error.ResumeOrInitNotBoth;
     if (o.recipe.batch == 0 or o.workers == 0) return error.BatchAndWorkersMustBePositive;
     return train(gpa, init.io, &dev, o);
+}
+
+/// `--workers`' default: every CPU but two, and at least one.
+fn defaultWorkers(cpus: usize) usize {
+    return @max(1, cpus -| 2);
+}
+
+test "the default worker count leaves two CPUs free and never reaches zero" {
+    try std.testing.expectEqual(@as(usize, 30), defaultWorkers(32));
+    try std.testing.expectEqual(@as(usize, 1), defaultWorkers(3));
+    try std.testing.expectEqual(@as(usize, 1), defaultWorkers(2));
+    try std.testing.expectEqual(@as(usize, 1), defaultWorkers(1));
 }
 
 test "the learning rate warms up linearly from 0.1% and steps down tenfold" {
