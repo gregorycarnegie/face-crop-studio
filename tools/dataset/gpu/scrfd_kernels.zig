@@ -240,6 +240,7 @@ inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u
     inline for (0..a_loads) |r| ra[r] = Load.fromA(0, tid + block_size * r, m_total, k_total, m0, a);
     inline for (0..b_loads) |r| rb[r] = Load.fromB(0, tid + block_size * r, n_total, k_total, n0, bm);
     var sum: [reg_m][reg_n]f32 = @splat(@splat(0));
+    const live_rows = m0 + (tid / 32) * 8 < m_total;
     var t: u32 = 0;
     while (t < k_total) : (t += gemm_k) {
         inline for (0..a_loads) |r| {
@@ -255,15 +256,19 @@ inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u
             inline for (0..a_loads) |r| ra[r] = Load.fromA(t + gemm_k, tid + block_size * r, m_total, k_total, m0, a);
             inline for (0..b_loads) |r| rb[r] = Load.fromB(t + gemm_k, tid + block_size * r, n_total, k_total, n0, bm);
         }
-        inline for (0..gemm_k) |kk| {
-            var av: [reg_m]f32 = undefined;
-            var bv: [reg_n]f32 = undefined;
-            inline for (0..reg_m) |i| av[i] = as[kk][tm * reg_m + i];
-            // Columns strided by 16 so a half-warp reads 16 consecutive words.
-            inline for (0..reg_n) |j| bv[j] = bs[kk][tn + 16 * j];
-            inline for (0..reg_m) |i| inline for (0..reg_n) |j| {
-                sum[i][j] += av[i] * bv[j];
-            };
+        // Skip rows past the matrix edge: the test is warp-uniform (a warp holds rows 8w..8w+7),
+        // and a wide layer's last tile is often mostly edge.
+        if (live_rows) {
+            inline for (0..gemm_k) |kk| {
+                var av: [reg_m]f32 = undefined;
+                var bv: [reg_n]f32 = undefined;
+                inline for (0..reg_m) |i| av[i] = as[kk][tm * reg_m + i];
+                // Columns strided by 16 so a half-warp reads 16 consecutive words.
+                inline for (0..reg_n) |j| bv[j] = bs[kk][tn + 16 * j];
+                inline for (0..reg_m) |i| inline for (0..reg_n) |j| {
+                    sum[i][j] += av[i] * bv[j];
+                };
+            }
         }
         barrier();
     }
