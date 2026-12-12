@@ -468,23 +468,33 @@ export fn conv3x3_dw_bwd_data(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, 
                 }
             }
         }
+    } else if (stride == 2) {
+        // A comptime stride turns its % and / into bit operations; at run time they cost dozens
+        // of instructions each and held this branch to about half of DRAM bandwidth (0034).
+        sum = dwStridedSum(2, ty, tx, oh, ow, plane, kern);
     } else {
-        inline for (0..3) |ky| {
-            if (ty >= ky and (ty - ky) % stride == 0) {
-                const oy = (ty - ky) / stride;
-                if (oy < oh) {
-                    const row = plane + oy * ow;
-                    inline for (0..3) |kx| {
-                        if (tx >= kx and (tx - kx) % stride == 0) {
-                            const ox = (tx - kx) / stride;
-                            if (ox < ow) sum += row[ox] * kern[ky * 3 + kx];
-                        }
+        sum = dwStridedSum(stride, ty, tx, oh, ow, plane, kern);
+    }
+    put(&dx[i], sum, accumulate);
+}
+
+inline fn dwStridedSum(stride: anytype, ty: u32, tx: u32, oh: u32, ow: u32, plane: [*]const f32, kern: [*]const f32) f32 {
+    var sum: f32 = 0;
+    inline for (0..3) |ky| {
+        if (ty >= ky and (ty - ky) % stride == 0) {
+            const oy = (ty - ky) / stride;
+            if (oy < oh) {
+                const row = plane + oy * ow;
+                inline for (0..3) |kx| {
+                    if (tx >= kx and (tx - kx) % stride == 0) {
+                        const ox = (tx - kx) / stride;
+                        if (ox < ow) sum += row[ox] * kern[ky * 3 + kx];
                     }
                 }
             }
         }
     }
-    put(&dx[i], sum, accumulate);
+    return sum;
 }
 
 export fn conv_fwd(c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
