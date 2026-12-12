@@ -54,7 +54,44 @@ fn selfCheck(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, checkp
     }
     std.debug.print("eval forward at 640 vs scrfd.zig: worst difference {e}\n", .{worst});
     if (worst > 1e-3) return error.ForwardMismatch;
+    try inputCheck(gpa, dev, &m, r);
     std.debug.print("FORWARD CHECK PASSED on {s}\n", .{dev.deviceName()});
+}
+
+/// The training input as the GPU finishes it from the prep workers' half (`cropResizeRgb8Into`,
+/// `gpu.Net.input`) against `applyRgb8` on the CPU, bit for bit, over random draws of a random image.
+fn inputCheck(gpa: std.mem.Allocator, dev: *const cuda.Device, m: *gpu.Net, r: std.Random) !void {
+    const n = 2;
+    const per = 3 * targets.size * targets.size;
+    const src = try img.Image.initUndefined(gpa, 900, 700);
+    r.bytes(src.pixels);
+    const want = try gpa.alloc(f32, n * per);
+    const raw = try gpa.alloc(f32, n * per);
+    const got = try gpa.alloc(f32, n * per);
+    var photos: [n]gpu.Photo = undefined;
+    const raw_dev = try dev.alloc(f32, n * per);
+    defer dev.free(raw_dev);
+    const photos_dev = try dev.alloc(gpu.Photo, n);
+    defer dev.free(photos_dev);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var differ: usize = 0;
+    for (0..16) |_| {
+        for (0..n) |b| {
+            _ = arena.reset(.retain_capacity);
+            const d = aug.draw(r, src, &.{}, 0);
+            _ = try aug.applyRgb8(arena.allocator(), src, .{ .faces = &.{}, .ignores = &.{} }, d, want[b * per ..][0..per]);
+            _ = try aug.cropResizeRgb8Into(arena.allocator(), src, .{ .faces = &.{}, .ignores = &.{} }, d, raw[b * per ..][0..per]);
+            photos[b] = aug.gpuPhoto(d.photo, d.flip);
+        }
+        try dev.upload(f32, raw_dev, raw);
+        try dev.upload(gpu.Photo, photos_dev, &photos);
+        try m.input(n, raw_dev, photos_dev);
+        try dev.download(f32, got, m.out[0]);
+        for (want, got[0..want.len]) |a, b| differ += @intFromBool(@as(u32, @bitCast(a)) != @as(u32, @bitCast(b)));
+    }
+    std.debug.print("GPU training input vs applyRgb8 over 32 random draws: {d} values differ\n", .{differ});
+    if (differ != 0) return error.InputMismatch;
 }
 
 /// Every parameter's gradient: grads.json maps each name to [offset, count] in grads.bin.
@@ -300,7 +337,10 @@ fn learningRate(base: f64, epoch: usize, iter: usize, steps: [2]usize) f64 {
 }
 
 const Batch = struct {
+    /// Per image: the crop resized to 640x640 HWC (`aug.cropResizeRgb8Into`); the GPU applies
+    /// `photos` and normalises it (`gpu.Net.input`).
     input: []f32,
+    photos: []gpu.Photo,
     label_weight: []u8,
     positives: [][]gpu.Positive,
     counts: []usize,
@@ -393,12 +433,14 @@ const PrepPool = struct {
                 const e = job.entries[job.order[slot]];
                 var prng: std.Random.DefaultPrng = .init(job.seed ^ (@as(u64, slot) *% 0x9E3779B97F4A7C15));
                 const done = blk: {
-                    const decoded = img.load(g, job.io, std.fs.path.join(g, &.{ job.images, e.name }) catch break :blk false, .as_stored) catch |err| {
+                    const decoded = img.loadInArena(g, job.io, std.fs.path.join(g, &.{ job.images, e.name }) catch break :blk false, .as_stored) catch |err| {
                         std.debug.print("cannot read {s}: {s}\n", .{ e.name, @errorName(err) });
                         break :blk false;
                     };
                     const faces = g.dupe(targets.Face, e.faces) catch break :blk false;
-                    const ann = aug.applyRgb8(g, decoded, .{ .faces = faces, .ignores = e.ignores }, aug.draw(prng.random(), decoded, e.faces, job.zoom), job.batch.input[slot * 3 * plane ..][0 .. 3 * plane]) catch break :blk false;
+                    const d = aug.draw(prng.random(), decoded, e.faces, job.zoom);
+                    const ann = aug.cropResizeRgb8Into(g, decoded, .{ .faces = faces, .ignores = e.ignores }, d, job.batch.input[slot * 3 * plane ..][0 .. 3 * plane]) catch break :blk false;
+                    job.batch.photos[slot] = aug.gpuPhoto(d.photo, d.flip);
                     const tg = targets.targets(g, &all, ann.faces, ann.ignores, job.ignore_iof) catch break :blk false;
                     @memcpy(job.batch.label_weight[slot * targets.anchor_count ..][0..targets.anchor_count], tg.label_weight);
                     var list: std.ArrayList(gpu.Positive) = .empty;
@@ -420,7 +462,7 @@ const PrepPool = struct {
 };
 
 fn allocBatch(gpa: std.mem.Allocator, dev: *const cuda.Device, n: usize) !Batch {
-    const b: Batch = .{ .input = try dev.allocHost(f32, n * 3 * targets.size * targets.size), .label_weight = try gpa.alloc(u8, n * targets.anchor_count), .positives = try gpa.alloc([]gpu.Positive, n), .counts = try gpa.alloc(usize, n) };
+    const b: Batch = .{ .input = try dev.allocHost(f32, n * 3 * targets.size * targets.size), .photos = try dev.allocHost(gpu.Photo, n), .label_weight = try gpa.alloc(u8, n * targets.anchor_count), .positives = try gpa.alloc([]gpu.Positive, n), .counts = try gpa.alloc(usize, n) };
     for (b.positives) |*p| p.* = &.{};
     return b;
 }
@@ -502,15 +544,18 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
     var batches = [2]Batch{ try allocBatch(gpa, dev, n), try allocBatch(gpa, dev, n) };
     defer {
         dev.synchronize() catch {}; // an early return may leave a prefetch reading these
-        dev.freeHost(batches[0].input);
-        dev.freeHost(batches[1].input);
+        for (batches) |b| {
+            dev.freeHost(b.input);
+            dev.freeHost(b.photos);
+        }
     }
     var pool: PrepPool = .{ .io = io };
     try pool.init(o.workers);
     defer pool.deinit();
-    // The next batch uploads into `spare` on `queue` while this iteration's backward runs, and the
-    // two input buffers swap at the top of the next iteration.
-    var spare = try dev.alloc(f32, m.out[0].len);
+    // The next batch uploads into `raw` and `photos` on `queue` while this iteration's backward
+    // runs; `m.input` turns them into the network's input at the top of the next iteration.
+    const raw = try dev.alloc(f32, m.out[0].len);
+    const photos = try dev.alloc(gpu.Photo, n);
     const queue = try dev.copyQueue();
     const order = try gpa.alloc(usize, per_epoch * n);
     const started = std.Io.Timestamp.now(io, .awake);
@@ -551,10 +596,13 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
                 samples += @floatFromInt(@max(c, 1));
             }
             if (prefetched) {
-                std.mem.swap(cuda.Buffer(f32), &m.out[0], &spare);
                 try dev.waitFor(queue);
                 prefetched = false;
-            } else try dev.upload(f32, m.out[0], b.input);
+            } else {
+                try dev.upload(f32, raw, b.input);
+                try dev.upload(gpu.Photo, photos, b.photos);
+            }
+            try m.input(@intCast(n), raw, photos);
             try m.forward(@intCast(n), true);
             try m.zeroGrads();
             const l = try gpu.loss(&m, &lb, @intCast(n), b.label_weight, positives.items, samples);
@@ -573,10 +621,12 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
             if (has_pending) {
                 has_pending = false;
                 try pool.wait();
-                // Safe to overwrite: `spare` was the previous iteration's input, and the loss's
-                // download synchronised the host with everything before this iteration's loss.
-                // The host batch stays untouched until the iteration after next reuses it.
-                try dev.uploadAsync(f32, queue, spare, batches[(k + 1) % 2].input);
+                // Safe to overwrite: `m.input` read `raw` and `photos` before this iteration's
+                // forward, and the loss's download synchronised the host with everything before
+                // this iteration's loss. The host batch stays untouched until the iteration after
+                // next reuses it.
+                try dev.uploadAsync(f32, queue, raw, batches[(k + 1) % 2].input);
+                try dev.uploadAsync(gpu.Photo, queue, photos, batches[(k + 1) % 2].photos);
                 prefetched = true;
             }
             if (iter % 50 == 0 or k + 1 == per_epoch) {

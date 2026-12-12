@@ -10,6 +10,7 @@
 //! with shared-memory tree reduction. No libdevice: exp goes through PTX's ex2.approx.
 
 const block_size = 256;
+const photometric = @import("photometric.zig");
 const tile_dim = 16;
 const eps: f32 = 1e-5; // nn.BatchNorm2d's default
 
@@ -1128,6 +1129,24 @@ export fn bn_stats_finish(parts: u32, hw: u32, chunk: u32, m: f32, partial_sum: 
 export fn bn_eval_params(c: u32, running_var: [*]const f32, gamma: [*]const f32, bn_scale: [*]f32) callconv(.kernel) void {
     const ch = index();
     if (ch < c) bn_scale[ch] = gamma[ch] / @sqrt(running_var[ch] + eps);
+}
+
+/// The training input from the prep workers' resized HWC images (`cropResizeRgb8Into`): each
+/// image's photometric draws (`photos`; read mirrored when flipped), then `Normalize` into CHW,
+/// bit for bit what `applyRgb8` computes on the CPU (the same `photometric.zig`).
+export fn photometric_normalise(n: u32, side: u32, src: [*]const f32, photos: [*]const photometric.Photo, y: [*]f32) callconv(.kernel) void {
+    const i = index();
+    const plane = side * side;
+    if (i >= n * plane) return;
+    const b = i / plane;
+    const p = i % plane;
+    const x = p % side;
+    const d = photos[b];
+    const from = p - x + if (d.flags & photometric.Photo.flip != 0) side - 1 - x else x;
+    const s = src + (b * plane + from) * 3;
+    const rgb = photometric.pixel(.{ s[0], s[1], s[2] }, d.flags, d.brightness, d.contrast, d.saturation, d.hue, d.swap);
+    const inv: f32 = 1.0 / 128.0;
+    inline for (0..3) |ch| y[(b * 3 + ch) * plane + p] = (rgb[ch] - 127.5) * inv;
 }
 
 /// BatchNorm with precomputed `bn_scale = gamma / sqrt(var + eps)`, then ReLU.

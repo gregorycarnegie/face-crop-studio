@@ -8,6 +8,9 @@
 const std = @import("std");
 const img = @import("image.zig");
 const t = @import("scrfd_targets.zig");
+const ph = @import("gpu/photometric.zig");
+const toHsv = ph.toHsv;
+const toBgr = ph.toBgr;
 const Allocator = std.mem.Allocator;
 
 pub const crop_choice = [_]f64{ 0.3, 0.45, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0 };
@@ -272,38 +275,6 @@ pub fn drawPhoto(r: std.Random) Photo {
     return p;
 }
 
-/// OpenCV's float BGR2HSV: H in degrees, S in [0, 1] for in-range input, V the maximum.
-fn toHsv(b: f32, g: f32, r: f32) [3]f32 {
-    const v = @max(@max(r, g), b);
-    const lo = @min(@min(r, g), b);
-    var diff = v - lo;
-    const s = diff / (@abs(v) + std.math.floatEps(f32));
-    diff = 60 / (diff + std.math.floatEps(f32));
-    var h = if (v == r) (g - b) * diff else if (v == g) (b - r) * diff + 120 else (r - g) * diff + 240;
-    if (h < 0) h += 360;
-    return .{ h, s, v };
-}
-
-/// OpenCV's float HSV2BGR.
-fn toBgr(hsv: [3]f32) [3]f32 {
-    var h = hsv[0];
-    const s = hsv[1];
-    const v = hsv[2];
-    if (s == 0) return .{ v, v, v };
-    h *= 6.0 / 360.0;
-    while (h < 0) h += 6;
-    while (h >= 6) h -= 6;
-    var sector: usize = @intFromFloat(@floor(h));
-    h -= @floatFromInt(sector);
-    if (sector > 5) {
-        sector = 0;
-        h = 0;
-    }
-    const tab = [4]f32{ v, v * (1 - s), v * (1 - s * h), v * (1 - s * (1 - h)) };
-    const order = [6][3]u8{ .{ 1, 3, 0 }, .{ 1, 0, 2 }, .{ 3, 0, 1 }, .{ 0, 2, 1 }, .{ 0, 1, 3 }, .{ 2, 1, 0 } };
-    return .{ tab[order[sector][0]], tab[order[sector][1]], tab[order[sector][2]] };
-}
-
 /// Apply the draws in MMDetection's order, on RGB storage (the HSV round trip treats it as the
 /// BGR it was in OpenCV). The round trip runs even with no saturation or hue draw, as
 /// MMDetection's does: it is not the identity on the negative values brightness can produce.
@@ -313,29 +284,37 @@ pub fn photometric(im: Image, p: Photo) void {
 }
 
 inline fn photometricPixel(rgb: [3]f32, p: Photo) [3]f32 {
-    var bgr = [3]f32{ rgb[2], rgb[1], rgb[0] };
-    if (p.brightness) |d| for (&bgr) |*c| {
-        c.* += d;
-    };
-    if (p.contrast_first) if (p.contrast) |a| for (&bgr) |*c| {
-        c.* *= a;
-    };
-    var hsv = toHsv(bgr[0], bgr[1], bgr[2]);
-    if (p.saturation) |s| hsv[1] *= s;
-    if (p.hue) |dh| {
-        hsv[0] += dh;
-        if (hsv[0] > 360) hsv[0] -= 360;
-        if (hsv[0] < 0) hsv[0] += 360;
+    const g = gpuPhoto(p, false);
+    return ph.pixel(rgb, g.flags, g.brightness, g.contrast, g.saturation, g.hue, g.swap);
+}
+
+/// `p` (and `flip`) for `photometric_normalise`.
+pub fn gpuPhoto(p: Photo, flip_it: bool) ph.Photo {
+    const F = ph.Photo;
+    var g: F = .{};
+    if (flip_it) g.flags |= F.flip;
+    if (p.brightness) |d| {
+        g.flags |= F.brightness_drawn;
+        g.brightness = d;
     }
-    bgr = toBgr(hsv);
-    if (!p.contrast_first) if (p.contrast) |a| for (&bgr) |*c| {
-        c.* *= a;
-    };
-    if (p.swap) |order| {
-        const old = bgr; // not in place: element 0 would be overwritten before it is read
-        bgr = .{ old[order[0]], old[order[1]], old[order[2]] };
+    if (p.contrast_first) g.flags |= F.contrast_first;
+    if (p.contrast) |a| {
+        g.flags |= F.contrast_drawn;
+        g.contrast = a;
     }
-    return .{ bgr[2], bgr[1], bgr[0] };
+    if (p.saturation) |s| {
+        g.flags |= F.saturation_drawn;
+        g.saturation = s;
+    }
+    if (p.hue) |h| {
+        g.flags |= F.hue_drawn;
+        g.hue = h;
+    }
+    if (p.swap) |o| {
+        g.flags |= F.swap_drawn;
+        g.swap = @as(u32, o[0]) | @as(u32, o[1]) << 2 | @as(u32, o[2]) << 4;
+    }
+    return g;
 }
 
 /// `Normalize` into the network's CHW input.
@@ -426,6 +405,17 @@ pub fn applyRgb8(gpa: Allocator, src: img.Image, ann: Annotation, d: Draws, out:
         inline for (0..3) |ch| out[ch * plane + to] = (rgb[ch] - 127.5) * inv;
     };
     return a2;
+}
+
+/// `applyRgb8`'s CPU half when the GPU does the rest (`photometric_normalise`, given
+/// `gpuPhoto(d.photo, d.flip)`): the crop resized into `out` (HWC, unflipped, undistorted), and
+/// the annotation, flipped if drawn.
+pub fn cropResizeRgb8Into(gpa: Allocator, src: img.Image, ann: Annotation, d: Draws, out: []f32) !Annotation {
+    const side: usize = @intCast(d.patch.side);
+    try img.resizeLinearTexelsInto(gpa, PatchTexels{ .src = src, .p = d.patch }, side, side, t.size, t.size, out);
+    const a = try resizeAnnotation(gpa, try cropAnnotation(gpa, ann, d.patch), side, side);
+    if (d.flip) flipAnnotation(t.size, a);
+    return a;
 }
 
 test "cropResizeRgb8 matches crop then resize exactly" {

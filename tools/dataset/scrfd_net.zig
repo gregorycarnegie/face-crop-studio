@@ -3,6 +3,7 @@
 //! training-mode BatchNorm, on `gpu/scrfd_kernels.zig`.
 const std = @import("std");
 const cuda = @import("cuda.zig");
+pub const Photo = @import("gpu/photometric.zig").Photo;
 const ck = @import("checkpoint.zig");
 const net = @import("scrfd.zig");
 
@@ -48,6 +49,7 @@ const Layer = struct {
 };
 
 const Kernels = struct {
+    photometric_normalise: cuda.Function,
     conv1x1_fwd: cuda.Function,
     conv1x1_bwd_data: cuda.Function,
     conv1x1_bwd_weight: cuda.Function,
@@ -260,6 +262,13 @@ pub const Net = struct {
     fn count(self: *const Net, v: usize, n: usize) u32 {
         const side = self.size / self.model.scale[v];
         return @intCast(n * self.model.channels[v] * side * side);
+    }
+
+    /// Fill `out[0]` with `n` training images from the prep workers' resized HWC images and their
+    /// draws (`aug.cropResizeRgb8Into`, `aug.gpuPhoto`), as `aug.applyRgb8` would.
+    pub fn input(self: *Net, n: u32, raw: Buf, photos: cuda.Buffer(Photo)) !void {
+        const side: u32 = @intCast(self.size);
+        try self.dev.launch(self.k.photometric_normalise, n * side * side, .{ n, side, raw, photos, self.out[0] });
     }
 
     /// Run `n` normalised CHW images (already uploaded to `out[0]`) through the network.

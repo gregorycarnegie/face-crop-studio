@@ -44,6 +44,16 @@ pub const Orientation = enum {
 
 /// Decode a JPEG, PNG or BMP. `error.UndecodableImage` where `cv2.imread` would return None.
 pub fn decode(gpa: Allocator, data: []const u8, orientation: Orientation) !Image {
+    return decodeWith(gpa, data, orientation, true);
+}
+
+/// `decode` for an arena: the pixels stay in stb's own allocation instead of being copied out of
+/// it, so they are freed only with the arena, never by `Image.deinit`.
+pub fn decodeInArena(arena: Allocator, data: []const u8, orientation: Orientation) !Image {
+    return decodeWith(arena, data, orientation, false);
+}
+
+fn decodeWith(gpa: Allocator, data: []const u8, orientation: Orientation, comptime owned: bool) !Image {
     const previous_allocator = stb.allocator;
     stb.allocator = gpa;
     defer stb.allocator = previous_allocator;
@@ -53,14 +63,15 @@ pub fn decode(gpa: Allocator, data: []const u8, orientation: Orientation) !Image
     const len = std.math.cast(c_int, data.len) orelse return error.UndecodableImage;
     const raw = stb.stbi_load_from_memory(data.ptr, len, &w, &h, &channels, 3);
     if (raw == null) return error.UndecodableImage;
-    defer stb.stbi_image_free(raw);
+    defer if (owned) stb.stbi_image_free(raw);
     const width: usize = @intCast(w);
     const height: usize = @intCast(h);
-    const stored: Image = .{ .width = width, .height = height, .pixels = try gpa.dupe(u8, raw[0 .. width * height * 3]) };
+    const pixels = raw[0 .. width * height * 3];
+    const stored: Image = .{ .width = width, .height = height, .pixels = if (owned) try gpa.dupe(u8, pixels) else pixels };
     if (orientation == .as_stored) return stored;
     const exif = exifOrientation(data);
     if (exif == 1) return stored;
-    defer stored.deinit(gpa);
+    defer if (owned) stored.deinit(gpa);
     return orient(gpa, stored, exif);
 }
 
@@ -68,6 +79,11 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8, orientation: Orientati
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(data);
     return decode(gpa, data, orientation);
+}
+
+/// `load` for an arena (`decodeInArena`).
+pub fn loadInArena(arena: Allocator, io: std.Io, path: []const u8, orientation: Orientation) !Image {
+    return decodeInArena(arena, try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited), orientation);
 }
 
 /// The EXIF orientation tag (1-8) of a JPEG, or 1 when there is none.
@@ -347,13 +363,21 @@ const F32Texels = struct {
 /// `resizeLinearF32` reading an `sw` x `sh` source through `src.texel(x, y) [3]f32`, so the
 /// source need not exist as a buffer (a padded crop of a u8 image, say).
 pub fn resizeLinearTexels(gpa: Allocator, src: anytype, sw: usize, sh: usize, dw: usize, dh: usize) ![]f32 {
+    const out = try gpa.alloc(f32, dw * dh * 3);
+    errdefer gpa.free(out);
+    try resizeLinearTexelsInto(gpa, src, sw, sh, dw, dh, out);
+    return out;
+}
+
+/// `resizeLinearTexels` into `dest` (`dw * dh * 3` floats); `gpa` holds only its scratch.
+pub fn resizeLinearTexelsInto(gpa: Allocator, src: anytype, sw: usize, sh: usize, dw: usize, dh: usize, dest: []f32) !void {
     if (sw == 0 or sh == 0 or dw == 0 or dh == 0) return error.EmptyImage;
+    if (dest.len != dw * dh * 3) return error.BufferTooSmall;
     if (sw == dw and sh == dh) {
-        const out = try gpa.alloc(f32, dw * dh * 3);
         for (0..dh) |y| for (0..dw) |x| {
-            out[(y * dw + x) * 3 ..][0..3].* = src.texel(x, y);
+            dest[(y * dw + x) * 3 ..][0..3].* = src.texel(x, y);
         };
-        return out;
+        return;
     }
     const scale_x = 1 / (@as(f64, @floatFromInt(dw)) / @as(f64, @floatFromInt(sw)));
     const scale_y = 1 / (@as(f64, @floatFromInt(dh)) / @as(f64, @floatFromInt(sh)));
@@ -383,8 +407,6 @@ pub fn resizeLinearTexels(gpa: Allocator, src: anytype, sw: usize, sh: usize, dw
     defer gpa.free(xs);
     const ys = try taps(gpa, sh, dh, scale_y);
     defer gpa.free(ys);
-    const out = try gpa.alloc(f32, dw * dh * 3);
-    errdefer gpa.free(out);
     const row_len = dw * 3;
     var row0 = try gpa.alloc(f32, row_len);
     defer gpa.free(row0);
@@ -428,7 +450,7 @@ pub fn resizeLinearTexels(gpa: Allocator, src: anytype, sw: usize, sh: usize, dw
             }
             prev_y1 = ty.second;
         }
-        const dst = out[y * row_len ..][0..row_len];
+        const dst = dest[y * row_len ..][0..row_len];
         const V8 = @Vector(8, f32);
         const va0: V8 = @splat(ty.a0);
         const va1: V8 = @splat(ty.a1);
@@ -442,7 +464,6 @@ pub fn resizeLinearTexels(gpa: Allocator, src: anytype, sw: usize, sh: usize, dw
             dst[i] = row0[i] * ty.a0 + row1[i] * ty.a1;
         }
     }
-    return out;
 }
 
 const AreaTap = struct { dst: usize, src: usize, alpha: f32 };
@@ -648,6 +669,11 @@ test "PNG round-trips exactly and JPEG closely through stb" {
     try std.testing.expectEqual(@as(usize, 67), big_jpg_back.width);
     try std.testing.expectEqual(@as(usize, 51), big_jpg_back.height);
     for (big.pixels, big_jpg_back.pixels) |a, b| try std.testing.expect(@abs(@as(i32, a) - b) <= 16);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const in_arena = try decodeInArena(arena.allocator(), big_jpg, .as_stored);
+    try std.testing.expectEqualSlices(u8, big_jpg_back.pixels, in_arena.pixels);
 }
 
 test "cvRound ties to even" {
