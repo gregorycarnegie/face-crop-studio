@@ -33,8 +33,17 @@ inline fn barrier() void {
 }
 
 inline fn warpReduce(val: f32) f32 {
+    return laneSum(.{ 16, 8, 4, 2, 1 }, val);
+}
+
+/// Sum over each aligned group of 16 lanes, returned to all of them.
+inline fn halfWarpReduce(val: f32) f32 {
+    return laneSum(.{ 8, 4, 2, 1 }, val);
+}
+
+inline fn laneSum(comptime offsets: anytype, val: f32) f32 {
     var v = val;
-    inline for (.{ 16, 8, 4, 2, 1 }) |offset| {
+    inline for (offsets) |offset| {
         // volatile: a full-warp shuffle must not be sunk into a branch only some lanes take
         v += asm volatile ("shfl.sync.bfly.b32 %[r], %[x], %[o], 31, 0xffffffff;"
             : [r] "=f" (-> f32),
@@ -148,6 +157,51 @@ export fn conv1x1_bwd_data(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f3
     }
 }
 
+/// `conv1x1_bwd_data` (overwriting dx) that also writes its producer's `bn_bwd_partial` sums
+/// (`BnSums`), each block covering gemm_n pixels as `stats_tiles` 16-pixel tiles: grid
+/// (ceil(hw / gemm_n), ceil(cin / 16), n), `parts` = n * ceil(hw / gemm_n).
+export fn conv1x1_bwd_data_stats(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, z: [*]const f32, mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, beta: [*]const f32, partial_b: [*]f32, partial_g: [*]f32, parts: u32) callconv(.kernel) void {
+    const stats_tiles = gemm_n / tile_dim;
+    const S = struct {
+        var sw: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+        var sy: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
+    };
+    const tx = @workItemId(0);
+    const ty = @workItemId(1);
+    const ci_base = @workGroupId(1) * tile_dim;
+    const ci = ci_base + ty;
+    const b = @workGroupId(2);
+    if (b >= n) return;
+    const bn: BnSums = .{ .z = z + b * cin * hw, .mean = mean, .variance = variance, .bn_scale = bn_scale, .beta = beta, .partial_b = partial_b, .partial_g = partial_g, .at = b * ((hw + gemm_n - 1) / gemm_n) + @workGroupId(0), .parts = parts };
+    const ch = bn.channel(@min(ci, cin - 1)); // in range: the result is unused past cin
+    var sb: f32 = 0;
+    var sg: f32 = 0;
+    var q: u32 = 0;
+    while (q < stats_tiles) : (q += 1) {
+        const p = (@workGroupId(0) * stats_tiles + q) * tile_dim + tx;
+        const zv = if (ci < cin and p < hw) bn.z[ci * hw + p] else 0; // before the dx store
+        var sum: f32 = 0;
+        var t: u32 = 0;
+        while (t < cout) : (t += tile_dim) {
+            const w_co = t + ty;
+            const w_ci = ci_base + tx;
+            S.sw[ty][tx] = if (w_co < cout and w_ci < cin) wt[w_co * cin + w_ci] else 0;
+            S.sy[ty][tx] = if (w_co < cout and p < hw) dy[(b * cout + w_co) * hw + p] else 0;
+            barrier();
+            inline for (0..tile_dim) |k| {
+                sum += S.sw[k][ty] * S.sy[k][tx];
+            }
+            barrier();
+        }
+        if (ci < cin and p < hw) {
+            dx[(b * cin + ci) * hw + p] = sum;
+            BnSums.add(ch, &sb, &sg, zv, sum);
+        }
+    }
+    // Channel ci's 16 threads (tx) are one aligned half-warp, and every lane gets here.
+    bn.write(ci, ci < cin and tx == 0, halfWarpReduce(sb), halfWarpReduce(sg));
+}
+
 /// 1x1 stride-1 pad-0 groups-1 backward weight: dw += dy * x^T, summed over every image and
 /// pixel, as a 16x16 shared-memory tiled GEMM. The output is only cout x cin while the sum runs
 /// over n * hw, so each block takes one image's `chunk` pixels and atomically adds its partial
@@ -226,7 +280,7 @@ const reg_n = 8;
 /// C (m_total x n_total, row-major) = or += A * B for one block's gemm_m x gemm_n tile, where
 /// B is k_total x n_total row-major and A is m_total x k_total row-major, or stored transposed
 /// (A[m][k] at a[k * m_total + m]) with `trans_a`.
-inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u32, k_total: u32, n_total: u32, a: [*]const f32, bm: [*]const f32, c: [*]f32, bias: ?[*]const f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32, as: *addrspace(.shared) [gemm_k][gemm_m + 1]f32, bs: *addrspace(.shared) [gemm_k][gemm_n]f32, nc: *addrspace(.shared) [3][gemm_k]f32) void {
+inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u32, k_total: u32, n_total: u32, a: [*]const f32, bm: [*]const f32, c: [*]f32, bias: ?[*]const f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32, as: *addrspace(.shared) [gemm_k][gemm_m + 1]f32, bs: *addrspace(.shared) [gemm_k][gemm_n]f32, nc: *addrspace(.shared) [3][gemm_k]f32, bn: ?BnSums) void {
     const tid = @workItemId(0);
     const tm = tid / 16;
     const tn = tid % 16;
@@ -309,19 +363,71 @@ inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u
         if (mean != null and nq and t + gemm_k < k_total) nc[tid / gemm_k][tid % gemm_k] = rc;
         barrier();
     }
+    // z is loaded before any dx store: after one, the compiler could not issue it early.
+    var zv: [reg_m][reg_n]f32 = undefined;
+    if (bn) |s| inline for (0..reg_m) |i| {
+        const m = m0 + tm * reg_m + i;
+        inline for (0..reg_n) |j| {
+            const n = n0 + tn + 16 * j;
+            zv[i][j] = if (m < m_total and n < n_total) s.z[m * n_total + n] else 0;
+        }
+    };
     inline for (0..reg_m) |i| {
         const m = m0 + tm * reg_m + i;
+        var sb: f32 = 0;
+        var sg: f32 = 0;
         if (m < m_total) {
             const add_bias = if (bias) |bs_| bs_[m] else 0;
+            const ch = if (bn) |s| s.channel(@intCast(m)) else undefined;
             inline for (0..reg_n) |j| {
                 const n = n0 + tn + 16 * j;
                 if (n < n_total) {
                     if (accumulate) c[m * n_total + n] += sum[i][j] else c[m * n_total + n] = sum[i][j] + add_bias;
+                    if (bn != null) BnSums.add(ch, &sb, &sg, zv[i][j], sum[i][j]);
                 }
             }
         }
+        // Row m's 16 threads are one aligned half-warp, and every lane gets here.
+        if (bn) |s| s.write(@intCast(m), m < m_total and tn == 0, halfWarpReduce(sb), halfWarpReduce(sg));
     }
 }
+
+/// `bn_bwd_partial`'s sums, taken in a data-gradient kernel's epilogue from the gradient `v` it
+/// writes for its producer's output, whose raw values are `z`: per channel, one partial per
+/// block (`at` of `parts`), each covering `gemm_n` pixels of one image (journal:TRAIN-PERF:0042).
+const BnSums = struct {
+    z: [*]const f32,
+    mean: [*]const f32,
+    variance: [*]const f32,
+    bn_scale: [*]const f32,
+    beta: [*]const f32,
+    partial_b: [*]f32,
+    partial_g: [*]f32,
+    at: u32,
+    parts: u32,
+
+    /// Channel `ch`'s constants, loaded once: the compiler cannot move loads past the dx stores.
+    inline fn channel(s: BnSums, ch: u32) Channel {
+        return .{ .invstd = 1 / @sqrt(s.variance[ch] + eps), .mu = s.mean[ch], .scale = s.bn_scale[ch], .beta = s.beta[ch] };
+    }
+
+    const Channel = struct { invstd: f32, mu: f32, scale: f32, beta: f32 };
+
+    /// An element of channel `k` with raw value `x`, with `bn_bwd_partial`'s expressions.
+    inline fn add(k: Channel, sb: *f32, sg: *f32, x: f32, v: f32) void {
+        const xc = x - k.mu;
+        const dz = if (xc * k.scale + k.beta > 0) v else 0;
+        sb.* += dz;
+        sg.* += dz * xc * k.invstd;
+    }
+
+    inline fn write(s: BnSums, ch: u32, owner: bool, sb: f32, sg: f32) void {
+        if (owner) {
+            s.partial_b[ch * s.parts + s.at] = sb;
+            s.partial_g[ch * s.parts + s.at] = sg;
+        }
+    }
+};
 
 /// `conv1x1_fwd` for wide layers. Grid (ceil(hw/gemm_n), ceil(cout/gemm_m), n), block 256.
 export fn conv1x1_fwd_tiled(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) callconv(.kernel) void {
@@ -332,7 +438,7 @@ export fn conv1x1_fwd_tiled(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f3
     };
     const b = @workGroupId(2);
     if (b >= n) return;
-    gemmTile(false, false, cout, cin, hw, wt, x + b * cin * hw, y + b * cout * hw, bias, mean, scale, beta, &S.as, &S.bs, &S.nc);
+    gemmTile(false, false, cout, cin, hw, wt, x + b * cin * hw, y + b * cout * hw, bias, mean, scale, beta, &S.as, &S.bs, &S.nc, null);
 }
 
 /// `conv1x1_bwd_data` for wide layers: dx += W^T * dy. Grid (ceil(hw/gemm_n), ceil(cin/gemm_m),
@@ -347,10 +453,25 @@ export fn conv1x1_bwd_data_tiled(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]co
     const b = @workGroupId(2);
     if (b >= n) return;
     if (accumulate != 0) {
-        gemmTile(true, true, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc);
+        gemmTile(true, true, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc, null);
     } else {
-        gemmTile(true, false, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc);
+        gemmTile(true, false, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc, null);
     }
+}
+
+/// `conv1x1_bwd_data_tiled` (overwriting dx) that also writes its producer's `bn_bwd_partial`
+/// sums (`BnSums`): `parts` = n * ceil(hw / gemm_n), `z` etc. the producer's.
+export fn conv1x1_bwd_data_tiled_stats(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, z: [*]const f32, mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, beta: [*]const f32, partial_b: [*]f32, partial_g: [*]f32, parts: u32) callconv(.kernel) void {
+    const S = struct {
+        var as: [gemm_k][gemm_m + 1]f32 addrspace(.shared) = undefined;
+        var bs: [gemm_k][gemm_n]f32 addrspace(.shared) = undefined;
+        var nc: [3][gemm_k]f32 addrspace(.shared) = undefined; // unused: no BatchNorm on dy
+    };
+    @setEvalBranchQuota(4000); // gemmTile's epilogue sums
+    const b = @workGroupId(2);
+    if (b >= n) return;
+    const bn: BnSums = .{ .z = z + b * cin * hw, .mean = mean, .variance = variance, .bn_scale = bn_scale, .beta = beta, .partial_b = partial_b, .partial_g = partial_g, .at = b * ((hw + gemm_n - 1) / gemm_n) + @workGroupId(0), .parts = parts };
+    gemmTile(true, false, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc, bn);
 }
 
 /// `conv1x1_bwd_weight` for wide layers, each thread summing a 4 x 4 block of dw over one
