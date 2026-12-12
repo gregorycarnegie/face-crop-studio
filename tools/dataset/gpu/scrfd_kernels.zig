@@ -211,12 +211,22 @@ export fn conv1x1_bwd_data_stats(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]co
 /// Launch with grid (ceil(cin/16), ceil(cout/16), n * ceil(hw/chunk)), block (16, 16, 1);
 /// `chunk` must be a multiple of 64.
 export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) callconv(.kernel) void {
+    bwdWeight16(null, n, cin, cout, hw, chunk, x, dy, dw, mean, scale, beta);
+}
+
+/// `conv1x1_bwd_weight` with `bn_bwd_dx` as in `conv1x1_bwd_weight_tiled_bn`, for cin <= 16.
+export fn conv1x1_bwd_weight_bn(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32, bn_m: f32, z: [*]const f32, bn_mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, bn_beta: [*]const f32, gamma: [*]const f32, dgamma: [*]const f32, dbeta: [*]const f32, g: [*]f32) callconv(.kernel) void {
+    bwdWeight16(.{ .m = bn_m, .z = z, .mean = bn_mean, .variance = variance, .bn_scale = bn_scale, .beta = bn_beta, .gamma = gamma, .dgamma = dgamma, .dbeta = dbeta, .g = g }, n, cin, cout, hw, chunk, x, dy, dw, mean, scale, beta);
+}
+
+inline fn bwdWeight16(bn: ?BnDx, n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) void {
     const bw_k = 64;
     const loads = tile_dim * bw_k / (tile_dim * tile_dim);
     const S = struct {
         // Padded: rows 64 words apart would put a warp's two rows (or columns) in one bank.
         var sy: [tile_dim][bw_k + 1]f32 addrspace(.shared) = undefined;
         var sx: [tile_dim][bw_k + 1]f32 addrspace(.shared) = undefined;
+        var bc: [8][tile_dim]f32 addrspace(.shared) = undefined;
     };
     const tx = @workItemId(0);
     const ty = @workItemId(1);
@@ -238,16 +248,22 @@ export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x
     };
     var ry: [loads]f32 = undefined;
     var rx: [loads]f32 = undefined;
+    var rz: [loads]f32 = undefined; // with `bn`: dy's raw BatchNorm input
+    if (bn) |s| {
+        if (tid < tile_dim) s.stage(&S.bc, tid, co_base + tid, cout);
+        barrier();
+    }
     inline for (0..loads) |r| {
         ry[r] = Load.at(dy, co_base, cout, b, hw, first, last, tid + 256 * @as(u32, r), null, null, null);
         rx[r] = Load.at(x, ci_base, cin, b, hw, first, last, tid + 256 * @as(u32, r), mean, scale, beta);
+        if (bn) |s| rz[r] = Load.at(s.z, co_base, cout, b, hw, first, last, tid + 256 * @as(u32, r), null, null, null);
     }
     var sum: f32 = 0;
     var t = first;
     while (t < last) : (t += bw_k) {
         inline for (0..loads) |r| {
             const i = tid + 256 * @as(u32, r);
-            S.sy[i / bw_k][i % bw_k] = ry[r];
+            S.sy[i / bw_k][i % bw_k] = if (bn) |s| s.tileValue(&S.bc, i / bw_k, co_base + i / bw_k, cout, t + i % bw_k, last, b, hw, rz[r], ry[r]) else ry[r];
             S.sx[i / bw_k][i % bw_k] = rx[r];
         }
         barrier();
@@ -255,6 +271,7 @@ export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x
             inline for (0..loads) |r| {
                 ry[r] = Load.at(dy, co_base, cout, b, hw, t + bw_k, last, tid + 256 * @as(u32, r), null, null, null);
                 rx[r] = Load.at(x, ci_base, cin, b, hw, t + bw_k, last, tid + 256 * @as(u32, r), mean, scale, beta);
+                if (bn) |s| rz[r] = Load.at(s.z, co_base, cout, b, hw, t + bw_k, last, tid + 256 * @as(u32, r), null, null, null);
             }
         }
         inline for (0..bw_k) |k| {
@@ -478,11 +495,23 @@ export fn conv1x1_bwd_data_tiled_stats(n: u32, cin: u32, cout: u32, hw: u32, dy:
 /// image's `chunk` pixels, then adding it atomically. Grid (ceil(cin/64), ceil(cout/64),
 /// n * ceil(hw/chunk)), block 256; `chunk` a multiple of 16.
 export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) callconv(.kernel) void {
+    bwdWeightTiled(null, n, cin, cout, hw, chunk, x, dy, dw, mean, scale, beta);
+}
+
+/// `conv1x1_bwd_weight_tiled` computing its output gradients from `dy` with `bn_bwd_dx` (`BnDx`)
+/// as it stores them, and writing them to `g`; with cin <= 64 each is visited once, replacing
+/// `bn_bwd_dx` (journal:TRAIN-PERF:0044).
+export fn conv1x1_bwd_weight_tiled_bn(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32, bn_m: f32, z: [*]const f32, bn_mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, bn_beta: [*]const f32, gamma: [*]const f32, dgamma: [*]const f32, dbeta: [*]const f32, g: [*]f32) callconv(.kernel) void {
+    bwdWeightTiled(.{ .m = bn_m, .z = z, .mean = bn_mean, .variance = variance, .bn_scale = bn_scale, .beta = bn_beta, .gamma = gamma, .dgamma = dgamma, .dbeta = dbeta, .g = g }, n, cin, cout, hw, chunk, x, dy, dw, mean, scale, beta);
+}
+
+inline fn bwdWeightTiled(bn: ?BnDx, n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) void {
     const bw_t = 32; // pixels per tile: 16 left the 40-channel layer at half DRAM bandwidth (0032)
     const S = struct {
         var sy: [bw_t][64 + 1]f32 addrspace(.shared) = undefined;
         var sx: [bw_t][64 + 1]f32 addrspace(.shared) = undefined;
         var nc: [3][64]f32 addrspace(.shared) = undefined;
+        var bc: [8][64]f32 addrspace(.shared) = undefined;
     };
     const tid = @workItemId(0);
     const tm = tid / 16;
@@ -497,6 +526,11 @@ export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: 
     const loads = 64 * bw_t / block_size;
     var ry: [loads]f32 = undefined;
     var rx: [loads]f32 = undefined;
+    var rz: [loads]f32 = undefined; // with `bn`: dy's raw BatchNorm input
+    if (bn) |s| {
+        if (tid < 64) s.stage(&S.bc, tid, co0 + tid, cout);
+        if (mean == null) barrier();
+    }
     // x's BatchNorm coefficients (`normOnLoad`) for the block's 64 channels, staged in shared
     // memory once and applied as x is stored; in registers they cost occupancy (journal:
     // TRAIN-PERF:0036). Pixels past `last` then hold a nonzero value, but their dy is zero;
@@ -519,6 +553,7 @@ export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: 
         const p = first + i % bw_t;
         ry[r] = if (co0 + i / bw_t < cout and p < last) dy[(b * cout + co0 + i / bw_t) * hw + p] else 0;
         rx[r] = if (ci0 + i / bw_t < cin and p < last) x[(b * cin + ci0 + i / bw_t) * hw + p] else 0;
+        if (bn) |s| rz[r] = if (co0 + i / bw_t < cout and p < last) s.z[(b * cout + co0 + i / bw_t) * hw + p] else 0;
     }
     var sum: [4][4]f32 = @splat(@splat(0));
     const live_rows = co0 + (tid / 32) * 8 < cout;
@@ -527,7 +562,9 @@ export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: 
     while (t < last) : (t += bw_t) {
         inline for (0..loads) |r| {
             const i = tid + block_size * r;
-            S.sy[i % bw_t][i / bw_t] = ry[r];
+            // With `bn` this holds all 8 channels' constants at once, 162 registers; a separate
+            // pass with one channel per warp got 128 but no faster (journal:TRAIN-PERF:0044).
+            S.sy[i % bw_t][i / bw_t] = if (bn) |s| s.tileValue(&S.bc, @intCast(i / bw_t), @intCast(co0 + i / bw_t), cout, @intCast(t + i % bw_t), last, b, hw, rz[r], ry[r]) else ry[r];
             S.sx[i % bw_t][i / bw_t] = if (mean != null) bnRelu(rx[r], S.nc[0][i / bw_t], S.nc[1][i / bw_t], S.nc[2][i / bw_t]) else rx[r];
         }
         barrier();
@@ -537,6 +574,7 @@ export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: 
                 const p = t + bw_t + i % bw_t;
                 ry[r] = if (co0 + i / bw_t < cout and p < last) dy[(b * cout + co0 + i / bw_t) * hw + p] else 0;
                 rx[r] = if (ci0 + i / bw_t < cin and p < last) x[(b * cin + ci0 + i / bw_t) * hw + p] else 0;
+                if (bn) |s| rz[r] = if (co0 + i / bw_t < cout and p < last) s.z[(b * cout + co0 + i / bw_t) * hw + p] else 0;
             }
         }
         // Skip the tile's rows and column groups past cout and cin: both tests are warp-uniform
@@ -837,6 +875,75 @@ export fn conv_bwd_weight(c: Conv, rows: u32, bands: u32, x: [*]const f32, dy: [
 /// once and x's neighbourhood comes from L1; one 9-way reduction and 9 atomic adds per block.
 /// With `in_mean` set, x is the producer's raw output, normalised as it is loaded (`Norm`).
 export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, rows: u32, bands: u32, x: [*]const f32, in_mean: ?[*]const f32, in_scale: ?[*]const f32, in_beta: ?[*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    dwBwdWeight(null, c, h, w, oh, ow, stride, rows, bands, x, in_mean, in_scale, in_beta, dy, dw);
+}
+
+/// `conv3x3_dw_bwd_weight` for a layer with BatchNorm: `dy` is the gradient of its BatchNorm +
+/// ReLU output, and each output gradient is computed from it as it is loaded, with `bn_bwd_dx`'s
+/// expression, and also written to `g` for the data gradient. Each is visited once, so this
+/// replaces `bn_bwd_dx` and its reads of z and dy (journal:TRAIN-PERF:0044).
+export fn conv3x3_dw_bwd_weight_bn(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, rows: u32, bands: u32, x: [*]const f32, in_mean: ?[*]const f32, in_scale: ?[*]const f32, in_beta: ?[*]const f32, dy: [*]const f32, dw: [*]f32, m: f32, z: [*]const f32, mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, beta: [*]const f32, gamma: [*]const f32, dgamma: [*]const f32, dbeta: [*]const f32, g: [*]f32) callconv(.kernel) void {
+    dwBwdWeight(.{ .m = m, .z = z, .mean = mean, .variance = variance, .bn_scale = bn_scale, .beta = beta, .gamma = gamma, .dgamma = dgamma, .dbeta = dbeta, .g = g }, c, h, w, oh, ow, stride, rows, bands, x, in_mean, in_scale, in_beta, dy, dw);
+}
+
+/// `bn_bwd_dx`'s inputs and output, for a kernel that computes it as it loads dy.
+const BnDx = struct {
+    m: f32,
+    z: [*]const f32,
+    mean: [*]const f32,
+    variance: [*]const f32,
+    bn_scale: [*]const f32,
+    beta: [*]const f32,
+    gamma: [*]const f32,
+    dgamma: [*]const f32,
+    dbeta: [*]const f32,
+    g: [*]f32,
+
+    /// Channel `ch`'s constants, loaded once (loads cannot move past the stores to `g`).
+    inline fn channel(s: BnDx, ch: u32) Channel {
+        const istd = 1 / @sqrt(s.variance[ch] + eps);
+        return .{ .istd = istd, .mu = s.mean[ch], .scale = s.bn_scale[ch], .beta = s.beta[ch], .k = s.gamma[ch] * istd / s.m, .m = s.m, .db = s.dbeta[ch], .dg = s.dgamma[ch] };
+    }
+
+    const Channel = struct { istd: f32, mu: f32, scale: f32, beta: f32, k: f32, m: f32, db: f32, dg: f32 };
+
+    /// Channel `ch`'s constants (zero past `total`) into column `col` of shared `bc`.
+    inline fn stage(s: BnDx, bc: anytype, col: u32, ch: u32, total: u32) void {
+        const c: Channel = if (ch < total) s.channel(ch) else .{ .istd = 0, .mu = 0, .scale = 0, .beta = 0, .k = 0, .m = 0, .db = 0, .dg = 0 };
+        bc[0][col] = c.istd;
+        bc[1][col] = c.mu;
+        bc[2][col] = c.scale;
+        bc[3][col] = c.beta;
+        bc[4][col] = c.k;
+        bc[5][col] = c.m;
+        bc[6][col] = c.db;
+        bc[7][col] = c.dg;
+    }
+
+    inline fn staged(bc: anytype, col: u32) Channel {
+        return .{ .istd = bc[0][col], .mu = bc[1][col], .scale = bc[2][col], .beta = bc[3][col], .k = bc[4][col], .m = bc[5][col], .db = bc[6][col], .dg = bc[7][col] };
+    }
+
+    /// The output gradient of channel `co` at pixel `p` (0 outside the layer), from raw `zv` and
+    /// incoming `d`, also written to `g` in image `b`'s planes.
+    inline fn tileValue(s: BnDx, bc: anytype, col: u32, co: u32, cout: u32, p: u32, last: u32, b: u32, hw: u32, zv: f32, d: f32) f32 {
+        if (co >= cout or p >= last) return 0;
+        const v = at(staged(bc, col), zv, d);
+        s.g[(b * cout + co) * hw + p] = v;
+        return v;
+    }
+
+    /// `bn_bwd_dx` for raw value `x` and incoming gradient `d`; `k` is the left-to-right
+    /// product `gamma * istd / m` of its expression.
+    inline fn at(c: Channel, x: f32, d: f32) f32 {
+        const xc = x - c.mu;
+        const dz = if (xc * c.scale + c.beta > 0) d else 0;
+        const xhat = xc * c.istd;
+        return c.k * (c.m * dz - c.db - xhat * c.dg);
+    }
+};
+
+inline fn dwBwdWeight(bn: ?BnDx, c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, rows: u32, bands: u32, x: [*]const f32, in_mean: ?[*]const f32, in_scale: ?[*]const f32, in_beta: ?[*]const f32, dy: [*]const f32, dw: [*]f32) void {
     const S = struct {
         var smem: [block_size / 32][9]f32 addrspace(.shared) = undefined;
     };
@@ -846,8 +953,10 @@ export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride
     const first = (@workGroupId(0) % bands) * rows;
     const last = @min(oh, first + rows);
     const plane = x + (b * c + ch) * h * w;
-    const grad = dy + (b * c + ch) * oh * ow;
+    const out_plane = (b * c + ch) * oh * ow;
+    const grad = dy + out_plane;
     const nb = Norm.of(in_mean, in_scale, in_beta, ch);
+    const bc = if (bn) |s| s.channel(ch) else undefined;
     var acc: [9]f32 = @splat(0);
     // Walk (oy, ox) from (first, 0) + tid in steps of block_size pixels, without a division each.
     const step_y = block_size / ow;
@@ -855,7 +964,11 @@ export fn conv3x3_dw_bwd_weight(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride
     var oy = first + tid / ow;
     var ox = tid % ow;
     while (oy < last) {
-        const g = grad[oy * ow + ox];
+        const g = if (bn) |s| blk: {
+            const v = BnDx.at(bc, s.z[out_plane + oy * ow + ox], grad[oy * ow + ox]);
+            s.g[out_plane + oy * ow + ox] = v;
+            break :blk v;
+        } else grad[oy * ow + ox];
         if (in_mean != null) dwTaps(true, nb.mu, nb.scale, nb.beta, &acc, plane, h, w, oy, ox, stride, g) else dwTaps(false, nb.mu, nb.scale, nb.beta, &acc, plane, h, w, oy, ox, stride, g);
         ox += step_x;
         oy += step_y;

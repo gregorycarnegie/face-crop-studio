@@ -59,6 +59,9 @@ const Kernels = struct {
     conv3x3_dw_fwd: cuda.Function,
     conv3x3_dw_bwd_data: cuda.Function,
     conv3x3_dw_bwd_data_stats: cuda.Function,
+    conv3x3_dw_bwd_weight_bn: cuda.Function,
+    conv1x1_bwd_weight_bn: cuda.Function,
+    conv1x1_bwd_weight_tiled_bn: cuda.Function,
     conv1x1_bwd_data_stats: cuda.Function,
     conv1x1_bwd_data_tiled_stats: cuda.Function,
     conv_fwd: cuda.Function,
@@ -389,26 +392,42 @@ pub const Net = struct {
                     const hw = s.oh * s.ow;
                     const total = s.n * s.cout * hw;
                     var g = self.grad[id];
+                    const dw = s.k == 3 and s.pad == 1 and s.groups != 1 and s.groups == s.cin and s.groups == s.cout; // as the weight-gradient branches pick it
+                    const wide_1x1 = s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1 and s.cin >= tiled_min_channels and s.cout >= tiled_min_channels;
+                    const narrow_1x1 = !wide_1x1 and s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1;
+                    // These weight-gradient kernels compute bn_bwd_dx as they load, when they
+                    // visit each output gradient once (one block column of cin) (journal:TRAIN-PERF:0044).
+                    const dx_in_weight = l.bn != null and l.bias == null and (dw or (wide_1x1 and s.cin <= 64) or (narrow_1x1 and s.cin <= tile_dim));
                     if (l.bn) |bn| {
                         const parts = n * ((hw + bn_chunk - 1) / bn_chunk);
                         if (partials_for != i) try d.launchGrid(self.k.bn_bwd_partial, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, self.grad[id], bn.mean, bn.variance, bn.bn_scale, bn.beta.value, self.bn_partial[0], self.bn_partial[1] });
                         try d.launchGrid(self.k.bn_bwd_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ if (partials_for == i) partials_parts else parts, self.bn_partial[0], self.bn_partial[1], bn.gamma.grad, bn.beta.grad });
-                        try d.launch(self.k.bn_bwd_dx, total, .{ total, s.cout, hw, @as(f32, @floatFromInt(n * hw)), l.z, self.grad[id], bn.mean, bn.variance, bn.bn_scale, bn.beta.value, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
+                        if (!dx_in_weight) try d.launch(self.k.bn_bwd_dx, total, .{ total, s.cout, hw, @as(f32, @floatFromInt(n * hw)), l.z, self.grad[id], bn.mean, bn.variance, bn.bn_scale, bn.beta.value, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
                         g = self.scratch;
                     }
                     if (l.bias) |b| try d.launchGrid(self.k.bias_bwd, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ n, s.cout, hw, g, b.grad });
                     const chunk: u32 = 1024; // pixels per block: 6400 blocks per tile at 640, batch 64
-                    const wide_1x1 = s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1 and s.cin >= tiled_min_channels and s.cout >= tiled_min_channels;
+                    const m_bn: f32 = @floatFromInt(n * hw);
                     if (wide_1x1) {
                         const gx: c_uint = (s.cin + 63) / 64;
                         const gy: c_uint = (s.cout + 63) / 64;
                         const in = self.normInput(l, true);
-                        try d.launchGrid(self.k.conv1x1_bwd_weight_tiled, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, g, l.weight.grad, in.mean, in.scale, in.beta });
+                        if (dx_in_weight) {
+                            const bn = l.bn.?;
+                            try d.launchGrid(self.k.conv1x1_bwd_weight_tiled_bn, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, self.grad[id], l.weight.grad, in.mean, in.scale, in.beta, m_bn, l.z, bn.mean, bn.variance, bn.bn_scale, bn.beta.value, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
+                        } else {
+                            try d.launchGrid(self.k.conv1x1_bwd_weight_tiled, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, g, l.weight.grad, in.mean, in.scale, in.beta });
+                        }
                     } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                         const gx: c_uint = (s.cin + tile_dim - 1) / tile_dim;
                         const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
                         const in = self.normInput(l, true);
-                        try d.launchGrid(self.k.conv1x1_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, g, l.weight.grad, in.mean, in.scale, in.beta });
+                        if (dx_in_weight) {
+                            const bn = l.bn.?;
+                            try d.launchGrid(self.k.conv1x1_bwd_weight_bn, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, self.grad[id], l.weight.grad, in.mean, in.scale, in.beta, m_bn, l.z, bn.mean, bn.variance, bn.bn_scale, bn.beta.value, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
+                        } else {
+                            try d.launchGrid(self.k.conv1x1_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, g, l.weight.grad, in.mean, in.scale, in.beta });
+                        }
                     } else if (s.groups == 1 and s.cin * s.k * s.k >= 128) { // the stem's 27 would waste a 256-wide tile
                         const gx: c_uint = (s.cin * s.k * s.k + cg_n - 1) / cg_n;
                         const wide = s.cout > cg_m; // as in forward: one 32-row tile gathers once
@@ -423,7 +442,12 @@ pub const Net = struct {
                         const rows: u32 = @max(1, 4096 / s.ow); // ~16 output pixels per thread
                         const bands = (s.oh + rows - 1) / rows;
                         const in = self.normInput(l, true);
-                        try d.launchGrid(self.k.conv3x3_dw_bwd_weight, .{ s.n * bands, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, s.h, s.w, s.oh, s.ow, s.stride, rows, bands, in.x, in.mean, in.scale, in.beta, g, l.weight.grad });
+                        if (dx_in_weight) {
+                            const bn = l.bn.?;
+                            try d.launchGrid(self.k.conv3x3_dw_bwd_weight_bn, .{ s.n * bands, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, s.h, s.w, s.oh, s.ow, s.stride, rows, bands, in.x, in.mean, in.scale, in.beta, self.grad[id], l.weight.grad, m_bn, l.z, bn.mean, bn.variance, bn.bn_scale, bn.beta.value, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
+                        } else {
+                            try d.launchGrid(self.k.conv3x3_dw_bwd_weight, .{ s.n * bands, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, s.h, s.w, s.oh, s.ow, s.stride, rows, bands, in.x, in.mean, in.scale, in.beta, g, l.weight.grad });
+                        }
                     } else {
                         const rows: u32 = @max(1, 2048 / s.ow);
                         const bands = (s.oh + rows - 1) / rows;
