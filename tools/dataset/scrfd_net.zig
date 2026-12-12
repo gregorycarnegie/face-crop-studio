@@ -78,7 +78,8 @@ const Kernels = struct {
     conv_gemm_bwd_weight_tiled32: cuda.Function,
     conv_gemm_bwd_data: cuda.Function,
     conv_gemm_bwd_weight: cuda.Function,
-    bias_bwd: cuda.Function,
+    bias_bwd_partial: cuda.Function,
+    bias_bwd_finish: cuda.Function,
     bn_partial_stats: cuda.Function,
     conv3x3_dw_fwd_stats: cuda.Function,
     bn_stats_finish: cuda.Function,
@@ -424,7 +425,12 @@ pub const Net = struct {
                         if (!dx_in_weight) try d.launch(self.k.bn_bwd_dx, total, .{ total, s.cout, hw, @as(f32, @floatFromInt(n * hw)), l.z, self.grad[id], bn.mean, bn.variance, bn.bn_scale, bn.beta.value, bn.gamma.value, bn.gamma.grad, bn.beta.grad, self.scratch });
                         g = self.scratch;
                     }
-                    if (l.bias) |b| try d.launchGrid(self.k.bias_bwd, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ n, s.cout, hw, g, b.grad });
+                    if (l.bias) |b| {
+                        // bn_partial is free here: BatchNorm's backward for this step is done.
+                        const parts = n * ((hw + bn_chunk - 1) / bn_chunk);
+                        try d.launchGrid(self.k.bias_bwd_partial, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, g, self.bn_partial[0] });
+                        try d.launchGrid(self.k.bias_bwd_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, self.bn_partial[0], b.grad });
+                    }
                     const chunk: u32 = 1024; // pixels per block: 6400 blocks per tile at 640, batch 64
                     const m_bn: f32 = @floatFromInt(n * hw);
                     if (wide_1x1) {

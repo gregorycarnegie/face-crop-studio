@@ -1550,23 +1550,30 @@ inline fn convBwdWeightTiled(comptime rm: u32, c: Conv, chunk: u32, x: [*]const 
     }
 }
 
-/// One 256-thread block per channel: reduces bias gradient without global atomics.
-/// Launch with grid (c, 1, 1), block (256, 1, 1).
-export fn bias_bwd(n: u32, c: u32, hw: u32, g: [*]const f32, out: [*]f32) callconv(.kernel) void {
+/// The bias gradient, split like BatchNorm's reductions (below): each block sums one image's
+/// `chunk` pixels of one channel, grid (parts, c). One block per channel over all n * hw pixels
+/// left the heads' 2-20 channels on 2-20 blocks (journal:TRAIN-PERF:0049).
+export fn bias_bwd_partial(c: u32, hw: u32, chunk: u32, parts: u32, g: [*]const f32, partial: [*]f32) callconv(.kernel) void {
     const S = struct {
         var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
     };
-    const ch = @workGroupId(0);
-    if (ch >= c) return;
     const tid = @workItemId(0);
-    const total = n * hw;
+    const r = chunkOf(c, hw, chunk);
     var sum: f32 = 0;
-    var e = tid;
-    while (e < total) : (e += block_size) {
-        sum += g[((e / hw) * c + ch) * hw + e % hw];
-    }
+    var e = r.first + tid;
+    while (e < r.last) : (e += block_size) sum += g[r.plane + e];
     const reduced = blockReduce(&S.smem, tid, sum);
-    if (tid == 0) out[ch] += reduced;
+    if (tid == 0) partial[@workGroupId(1) * parts + @workGroupId(0)] = reduced;
+}
+
+/// Adds a channel's `bias_bwd_partial` sums to its bias gradient, in a fixed order; grid (c).
+export fn bias_bwd_finish(parts: u32, partial: [*]const f32, out: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const reduced = sumPartials(&S.smem, tid, partial, parts);
+    if (tid == 0) out[@workGroupId(0)] += reduced;
 }
 
 // BatchNorm's per-channel reductions are split across blocks: each block sums one image's `chunk`
