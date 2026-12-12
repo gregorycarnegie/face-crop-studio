@@ -63,8 +63,11 @@ const Kernels = struct {
     conv_bwd_weight: cuda.Function,
     conv3x3_dw_bwd_weight: cuda.Function,
     conv_gemm_fwd_tiled: cuda.Function,
+    conv_gemm_fwd_tiled32: cuda.Function,
     conv_gemm_bwd_data_tiled: cuda.Function,
+    conv_gemm_bwd_data_tiled32: cuda.Function,
     conv_gemm_bwd_weight_tiled: cuda.Function,
+    conv_gemm_bwd_weight_tiled32: cuda.Function,
     conv_gemm_bwd_data: cuda.Function,
     conv_gemm_bwd_weight: cuda.Function,
     bias_bwd: cuda.Function,
@@ -301,8 +304,11 @@ pub const Net = struct {
                     }
                 } else if (s.groups == 1) {
                     const gx: c_uint = (hw + cg_n - 1) / cg_n;
-                    const gy: c_uint = (s.cout + cg_m - 1) / cg_m;
-                    try d.launchGrid(self.k.conv_gemm_fwd_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s, self.out[l.input], l.weight.value, bias_ptr, l.z });
+                    // 17-32 channels: one 32-row tile gathers im2col once instead of twice.
+                    const wide = s.cout > cg_m;
+                    const rows: u32 = if (wide) 2 * cg_m else cg_m;
+                    const gy: c_uint = (s.cout + rows - 1) / rows;
+                    try d.launchGrid(if (wide) self.k.conv_gemm_fwd_tiled32 else self.k.conv_gemm_fwd_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s, self.out[l.input], l.weight.value, bias_ptr, l.z });
                 } else {
                     try d.launch(self.k.conv_fwd, total, .{ s, self.out[l.input], l.weight.value, bias_ptr, l.z });
                 }
@@ -390,8 +396,10 @@ pub const Net = struct {
                         try d.launchGrid(self.k.conv1x1_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, self.out[l.input], g, l.weight.grad });
                     } else if (s.groups == 1 and s.cin * s.k * s.k >= 128) { // the stem's 27 would waste a 256-wide tile
                         const gx: c_uint = (s.cin * s.k * s.k + cg_n - 1) / cg_n;
-                        const gy: c_uint = (s.cout + cg_m - 1) / cg_m;
-                        try d.launchGrid(self.k.conv_gemm_bwd_weight_tiled, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s, chunk, self.out[l.input], g, l.weight.grad });
+                        const wide = s.cout > cg_m; // as in forward: one 32-row tile gathers once
+                        const rows: u32 = if (wide) 2 * cg_m else cg_m;
+                        const gy: c_uint = (s.cout + rows - 1) / rows;
+                        try d.launchGrid(if (wide) self.k.conv_gemm_bwd_weight_tiled32 else self.k.conv_gemm_bwd_weight_tiled, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s, chunk, self.out[l.input], g, l.weight.grad });
                     } else if (s.groups == 1) {
                         const gx: c_uint = (s.cin * s.k * s.k + tile_dim - 1) / tile_dim;
                         const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
@@ -420,8 +428,10 @@ pub const Net = struct {
                             try d.launch(self.k.conv3x3_dw_bwd_data, s.n * s.cin * s.h * s.w, .{ s.n, s.cin, s.h, s.w, s.oh, s.ow, s.stride, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         } else if (s.groups == 1 and s.stride <= 2) {
                             const gx: c_uint = (s.h * s.w + cg_n - 1) / cg_n;
-                            const gy: c_uint = (s.cin + cg_m - 1) / cg_m;
-                            try d.launchGrid(self.k.conv_gemm_bwd_data_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
+                            const wide = s.cin > cg_m; // as in forward: one 32-row tile gathers once
+                            const rows: u32 = if (wide) 2 * cg_m else cg_m;
+                            const gy: c_uint = (s.cin + rows - 1) / rows;
+                            try d.launchGrid(if (wide) self.k.conv_gemm_bwd_data_tiled32 else self.k.conv_gemm_bwd_data_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s, g, l.weight.value, self.grad[l.input], self.accumulate(l.input, i) });
                         } else if (s.groups == 1) {
                             const gx: c_uint = (s.h * s.w + tile_dim - 1) / tile_dim;
                             const gy: c_uint = (s.cin + tile_dim - 1) / tile_dim;

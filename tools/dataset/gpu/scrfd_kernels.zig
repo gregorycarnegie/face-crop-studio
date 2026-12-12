@@ -803,28 +803,45 @@ const KernelPos = struct {
     }
 };
 
-const CgA = [cg_k][cg_m + 1]f32;
+/// A tile of 4 * rm rows: each thread sums rm rows x 4 columns. rm = 4 is the 16-row tile;
+/// rm = 8 serves 17-32 channels in one block, so its im2col gather (about as many instructions
+/// as the FMAs: journal:TRAIN-PERF:0035) is done once rather than per 16 rows.
+fn CgAm(comptime rm: u32) type {
+    return [cg_k][4 * rm + 1]f32;
+}
+const CgA = CgAm(4);
 const CgB = [cg_k][cg_n]f32;
 
-/// Stage one k-tile from registers into shared memory: thread tid's A element is (row tid / 16,
-/// k tid % 16), its B elements column tid.
-inline fn cgStore(as: *addrspace(.shared) CgA, bs: *addrspace(.shared) CgB, tid: u32, ra: f32, rb: [cg_k]f32) void {
-    as[tid % cg_k][tid / cg_k] = ra;
+/// Stage one k-tile from registers into shared memory: thread tid's A elements are e = tid +
+/// 256 q at (row e / 16, k e % 16), its B elements column tid.
+inline fn cgStoreM(comptime rm: u32, as: *addrspace(.shared) CgAm(rm), bs: *addrspace(.shared) CgB, tid: u32, ra: [rm / 4]f32, rb: [cg_k]f32) void {
+    inline for (0..rm / 4) |q| {
+        const e = tid + 256 * @as(u32, q);
+        as[e % cg_k][e / cg_k] = ra[q];
+    }
     inline for (0..cg_k) |r| bs[r][tid] = rb[r];
 }
 
-inline fn cgMultiply(sum: *[4][4]f32, as: *addrspace(.shared) CgA, bs: *addrspace(.shared) CgB, tid: u32) void {
+inline fn cgStore(as: *addrspace(.shared) CgA, bs: *addrspace(.shared) CgB, tid: u32, ra: f32, rb: [cg_k]f32) void {
+    cgStoreM(4, as, bs, tid, .{ra}, rb);
+}
+
+inline fn cgMultiplyM(comptime rm: u32, sum: *[rm][4]f32, as: *addrspace(.shared) CgAm(rm), bs: *addrspace(.shared) CgB, tid: u32) void {
     const tm = tid / 64;
     const tn = tid % 64;
     inline for (0..cg_k) |kk| {
-        var av: [4]f32 = undefined;
+        var av: [rm]f32 = undefined;
         var bv: [4]f32 = undefined;
-        inline for (0..4) |i| av[i] = as[kk][tm * 4 + i];
+        inline for (0..rm) |i| av[i] = as[kk][tm * rm + i];
         inline for (0..4) |j| bv[j] = bs[kk][tn + 64 * j];
-        inline for (0..4) |i| inline for (0..4) |j| {
+        inline for (0..rm) |i| inline for (0..4) |j| {
             sum[i][j] += av[i] * bv[j];
         };
     }
+}
+
+inline fn cgMultiply(sum: *[4][4]f32, as: *addrspace(.shared) CgA, bs: *addrspace(.shared) CgB, tid: u32) void {
+    cgMultiplyM(4, sum, as, bs, tid);
 }
 
 /// y = W * im2col(x) + bias. Grid (ceil(oh*ow/256), ceil(cout/16), n), block 256.
@@ -833,12 +850,26 @@ export fn conv_gemm_fwd_tiled(c: Conv, x: [*]const f32, wt: [*]const f32, bias: 
         var as: CgA addrspace(.shared) = undefined;
         var bs: CgB addrspace(.shared) = undefined;
     };
+    convFwdTiled(4, c, x, wt, bias, y, &S.as, &S.bs);
+}
+
+/// `conv_gemm_fwd_tiled` with 32-row tiles. Grid (ceil(oh*ow/256), ceil(cout/32), n), block 256.
+export fn conv_gemm_fwd_tiled32(c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var as: CgAm(8) addrspace(.shared) = undefined;
+        var bs: CgB addrspace(.shared) = undefined;
+    };
+    convFwdTiled(8, c, x, wt, bias, y, &S.as, &S.bs);
+}
+
+inline fn convFwdTiled(comptime rm: u32, c: Conv, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32, as: *addrspace(.shared) CgAm(rm), bs: *addrspace(.shared) CgB) void {
+    const rows = 4 * rm;
     const tid = @workItemId(0);
     const b = @workGroupId(2);
     if (b >= c.n) return;
     const ohw = c.oh * c.ow;
     const kk_total = c.cin * c.k * c.k;
-    const co0 = @workGroupId(1) * cg_m;
+    const co0 = @workGroupId(1) * rows;
     const p0 = @workGroupId(0) * cg_n;
     const p = p0 + tid; // this thread's im2col column
     const iy0 = @as(i32, @intCast((p / c.ow) * c.stride)) - @as(i32, @intCast(c.pad));
@@ -846,6 +877,14 @@ export fn conv_gemm_fwd_tiled(c: Conv, x: [*]const f32, wt: [*]const f32, bias: 
     const F = struct {
         inline fn a(cc: Conv, w: [*]const f32, co: u32, kk: u32, total: u32) f32 {
             return if (co < cc.cout and kk < total) w[co * total + kk] else 0;
+        }
+        inline fn aTile(cc: Conv, w: [*]const f32, co_0: u32, t: u32, total: u32, t_id: u32) [rm / 4]f32 {
+            var out: [rm / 4]f32 = undefined;
+            inline for (0..rm / 4) |q| {
+                const e = t_id + 256 * @as(u32, q);
+                out[q] = a(cc, w, co_0 + e / cg_k, t + e % cg_k, total);
+            }
+            return out;
         }
         inline fn gather(rb: *[cg_k]f32, pos: *KernelPos, cc: Conv, image: [*]const f32, ok: bool, t: u32, total: u32, y0: i32, x0: i32) void {
             inline for (0..cg_k) |r| {
@@ -862,23 +901,23 @@ export fn conv_gemm_fwd_tiled(c: Conv, x: [*]const f32, wt: [*]const f32, bias: 
     };
     const image = x + b * c.cin * c.h * c.w;
     var pos: KernelPos = .{};
-    var ra = F.a(c, wt, co0 + tid / cg_k, tid % cg_k, kk_total);
+    var ra = F.aTile(c, wt, co0, 0, kk_total, tid);
     var rb: [cg_k]f32 = undefined;
     F.gather(&rb, &pos, c, image, p < ohw, 0, kk_total, iy0, ix0);
-    var sum: [4][4]f32 = @splat(@splat(0));
+    var sum: [rm][4]f32 = @splat(@splat(0));
     var t: u32 = 0;
     while (t < kk_total) : (t += cg_k) {
-        cgStore(&S.as, &S.bs, tid, ra, rb);
+        cgStoreM(rm, as, bs, tid, ra, rb);
         barrier();
         if (t + cg_k < kk_total) {
-            ra = F.a(c, wt, co0 + tid / cg_k, t + cg_k + tid % cg_k, kk_total);
+            ra = F.aTile(c, wt, co0, t + cg_k, kk_total, tid);
             F.gather(&rb, &pos, c, image, p < ohw, t + cg_k, kk_total, iy0, ix0);
         }
-        cgMultiply(&sum, &S.as, &S.bs, tid);
+        cgMultiplyM(rm, &sum, as, bs, tid);
         barrier();
     }
-    inline for (0..4) |i| {
-        const co = co0 + (tid / 64) * 4 + i;
+    inline for (0..rm) |i| {
+        const co = co0 + (tid / 64) * rm + i;
         if (co < c.cout) {
             const add_bias = if (bias) |bs_| bs_[co] else 0;
             inline for (0..4) |j| {
@@ -896,13 +935,27 @@ export fn conv_gemm_bwd_data_tiled(c: Conv, dy: [*]const f32, wt: [*]const f32, 
         var as: CgA addrspace(.shared) = undefined;
         var bs: CgB addrspace(.shared) = undefined;
     };
+    convBwdDataTiled(4, c, dy, wt, dx, accumulate, &S.as, &S.bs);
+}
+
+/// `conv_gemm_bwd_data_tiled` with 32-row tiles. Grid (ceil(h*w/256), ceil(cin/32), n), block 256.
+export fn conv_gemm_bwd_data_tiled32(c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32) callconv(.kernel) void {
+    const S = struct {
+        var as: CgAm(8) addrspace(.shared) = undefined;
+        var bs: CgB addrspace(.shared) = undefined;
+    };
+    @setEvalBranchQuota(4000); // the 8-row tile unrolls past the default
+    convBwdDataTiled(8, c, dy, wt, dx, accumulate, &S.as, &S.bs);
+}
+
+inline fn convBwdDataTiled(comptime rm: u32, c: Conv, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, accumulate: u32, as: *addrspace(.shared) CgAm(rm), bs: *addrspace(.shared) CgB) void {
     const tid = @workItemId(0);
     const b = @workGroupId(2);
     if (b >= c.n) return;
     const hw = c.h * c.w;
     const k2 = c.k * c.k;
     const kk_total = c.cout * k2; // here kk is (co, ky, kx)
-    const ci0 = @workGroupId(1) * cg_m;
+    const ci0 = @workGroupId(1) * (4 * rm);
     const q0 = @workGroupId(0) * cg_n;
     const q = q0 + tid; // this thread's gathered dy column: input pixel q
     const qy = q / c.w + c.pad;
@@ -933,23 +986,30 @@ export fn conv_gemm_bwd_data_tiled(c: Conv, dy: [*]const f32, wt: [*]const f32, 
     };
     const plane = dy + b * c.cout * c.oh * c.ow;
     var pos: KernelPos = .{};
-    var ra = F.a(c, wt, ci0 + tid / cg_k, tid % cg_k, kk_total);
+    var ra: [rm / 4]f32 = undefined;
+    inline for (0..rm / 4) |qa| {
+        const e = tid + 256 * @as(u32, qa);
+        ra[qa] = F.a(c, wt, ci0 + e / cg_k, e % cg_k, kk_total);
+    }
     var rb: [cg_k]f32 = undefined;
     F.gather(&rb, &pos, c, plane, q < hw, 0, kk_total, qy, qx);
-    var sum: [4][4]f32 = @splat(@splat(0));
+    var sum: [rm][4]f32 = @splat(@splat(0));
     var t: u32 = 0;
     while (t < kk_total) : (t += cg_k) {
-        cgStore(&S.as, &S.bs, tid, ra, rb);
+        cgStoreM(rm, as, bs, tid, ra, rb);
         barrier();
         if (t + cg_k < kk_total) {
-            ra = F.a(c, wt, ci0 + tid / cg_k, t + cg_k + tid % cg_k, kk_total);
+            inline for (0..rm / 4) |qa| {
+                const e = tid + 256 * @as(u32, qa);
+                ra[qa] = F.a(c, wt, ci0 + e / cg_k, t + cg_k + e % cg_k, kk_total);
+            }
             F.gather(&rb, &pos, c, plane, q < hw, t + cg_k, kk_total, qy, qx);
         }
-        cgMultiply(&sum, &S.as, &S.bs, tid);
+        cgMultiplyM(rm, &sum, as, bs, tid);
         barrier();
     }
-    inline for (0..4) |i| {
-        const ci = ci0 + (tid / 64) * 4 + i;
+    inline for (0..rm) |i| {
+        const ci = ci0 + (tid / 64) * rm + i;
         if (ci < c.cin) {
             inline for (0..4) |j| {
                 const qq = q0 + tid % 64 + 64 * j;
@@ -967,12 +1027,27 @@ export fn conv_gemm_bwd_weight_tiled(c: Conv, chunk: u32, x: [*]const f32, dy: [
         var as: CgA addrspace(.shared) = undefined;
         var bs: CgB addrspace(.shared) = undefined;
     };
+    convBwdWeightTiled(4, c, chunk, x, dy, dw, &S.as, &S.bs);
+}
+
+/// `conv_gemm_bwd_weight_tiled` with 32-row tiles. Grid (ceil(cin*k*k/256), ceil(cout/32),
+/// n * ceil(oh*ow/chunk)), block 256.
+export fn conv_gemm_bwd_weight_tiled32(c: Conv, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var as: CgAm(8) addrspace(.shared) = undefined;
+        var bs: CgB addrspace(.shared) = undefined;
+    };
+    @setEvalBranchQuota(4000); // the 8-row tile unrolls past the default
+    convBwdWeightTiled(8, c, chunk, x, dy, dw, &S.as, &S.bs);
+}
+
+inline fn convBwdWeightTiled(comptime rm: u32, c: Conv, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, as: *addrspace(.shared) CgAm(rm), bs: *addrspace(.shared) CgB) void {
     const tid = @workItemId(0);
     const ohw = c.oh * c.ow;
     const k2 = c.k * c.k;
     const kk_total = c.cin * k2;
     const kk0 = @workGroupId(0) * cg_n;
-    const co0 = @workGroupId(1) * cg_m;
+    const co0 = @workGroupId(1) * (4 * rm);
     const splits = (ohw + chunk - 1) / chunk;
     const b = @workGroupId(2) / splits;
     if (b >= c.n) return;
@@ -1006,23 +1081,30 @@ export fn conv_gemm_bwd_weight_tiled(c: Conv, chunk: u32, x: [*]const f32, dy: [
         }
     };
     var at: Px = .{ .y = first / c.ow, .x = first % c.ow };
-    var ra = F.a(c, dy, b, co0 + tid / cg_k, first + tid % cg_k, last, ohw);
+    var ra: [rm / 4]f32 = undefined;
+    inline for (0..rm / 4) |qa| {
+        const e = tid + 256 * @as(u32, qa);
+        ra[qa] = F.a(c, dy, b, co0 + e / cg_k, first + e % cg_k, last, ohw);
+    }
     var rb: [cg_k]f32 = undefined;
     F.gather(&rb, &at, c, plane, kk < kk_total, first, last, ky, kx);
-    var sum: [4][4]f32 = @splat(@splat(0));
+    var sum: [rm][4]f32 = @splat(@splat(0));
     var t = first;
     while (t < last) : (t += cg_k) {
-        cgStore(&S.as, &S.bs, tid, ra, rb);
+        cgStoreM(rm, as, bs, tid, ra, rb);
         barrier();
         if (t + cg_k < last) {
-            ra = F.a(c, dy, b, co0 + tid / cg_k, t + cg_k + tid % cg_k, last, ohw);
+            inline for (0..rm / 4) |qa| {
+                const e = tid + 256 * @as(u32, qa);
+                ra[qa] = F.a(c, dy, b, co0 + e / cg_k, t + cg_k + e % cg_k, last, ohw);
+            }
             F.gather(&rb, &at, c, plane, kk < kk_total, t + cg_k, last, ky, kx);
         }
-        cgMultiply(&sum, &S.as, &S.bs, tid);
+        cgMultiplyM(rm, &sum, as, bs, tid);
         barrier();
     }
-    inline for (0..4) |i| {
-        const co = co0 + (tid / 64) * 4 + i;
+    inline for (0..rm) |i| {
+        const co = co0 + (tid / 64) * rm + i;
         inline for (0..4) |j| {
             const col = kk0 + tid % 64 + 64 * j;
             if (co < c.cout and col < kk_total) add(&dw[co * kk_total + col], sum[i][j]);
