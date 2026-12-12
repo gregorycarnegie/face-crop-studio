@@ -63,6 +63,8 @@ const Kernels = struct {
     conv1x1_bwd_weight_bn: cuda.Function,
     conv1x1_bwd_weight_tiled_bn: cuda.Function,
     conv1x1_bwd_data_stats: cuda.Function,
+    conv1x1_fwd_stats: cuda.Function,
+    conv1x1_fwd_tiled_stats: cuda.Function,
     conv1x1_bwd_data_tiled_stats: cuda.Function,
     conv_fwd: cuda.Function,
     conv_bwd_data: cuda.Function,
@@ -295,16 +297,33 @@ pub const Net = struct {
                 const bias_ptr = if (l.bias) |b| b.value.ptr else @as(cuda.Ptr, 0);
                 const parts = n * ((hw + bn_chunk - 1) / bn_chunk); // BatchNorm partials per channel
                 var stats_done = false; // the conv already wrote BatchNorm's partials
+                // ...over chunks of this many pixels: the 1x1 kernels' epilogues use gemm_n
+                // (FwdStats, journal:TRAIN-PERF:0047).
+                var stats_chunk: u32 = bn_chunk;
+                const pw_stats = train and l.bn != null;
+                const pw_parts = n * ((hw + gemm_n - 1) / gemm_n);
                 if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1 and s.cin >= tiled_min_channels and s.cout >= tiled_min_channels) {
                     const gx: c_uint = (hw + gemm_n - 1) / gemm_n;
                     const gy: c_uint = (s.cout + gemm_m - 1) / gemm_m;
                     const in = self.normInput(l, train);
-                    try d.launchGrid(self.k.conv1x1_fwd_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta });
+                    if (pw_stats) {
+                        try d.launchGrid(self.k.conv1x1_fwd_tiled_stats, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta, self.bn_partial[0], self.bn_partial[1], pw_parts });
+                        stats_done = true;
+                        stats_chunk = gemm_n;
+                    } else {
+                        try d.launchGrid(self.k.conv1x1_fwd_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta });
+                    }
                 } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
-                    const gx: c_uint = (hw + tile_dim - 1) / tile_dim;
-                    const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
                     const in = self.normInput(l, train);
-                    try d.launchGrid(self.k.conv1x1_fwd, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta });
+                    if (pw_stats) {
+                        try d.launchGrid(self.k.conv1x1_fwd_stats, .{ (hw + gemm_n - 1) / gemm_n, (s.cout + tile_dim - 1) / tile_dim, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta, self.bn_partial[0], self.bn_partial[1], pw_parts });
+                        stats_done = true;
+                        stats_chunk = gemm_n;
+                    } else {
+                        const gx: c_uint = (hw + tile_dim - 1) / tile_dim;
+                        const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
+                        try d.launchGrid(self.k.conv1x1_fwd, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta });
+                    }
                 } else if (s.k == 3 and s.pad == 1 and s.groups == s.cin and s.groups == s.cout) {
                     if (train and l.bn != null) {
                         const in = self.normInput(l, true);
@@ -329,7 +348,7 @@ pub const Net = struct {
                         const sums = self.bn_partial[0];
                         const m2s = self.bn_partial[1];
                         if (!stats_done) try d.launchGrid(self.k.bn_partial_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, hw, @as(u32, bn_chunk), parts, l.z, sums, m2s });
-                        try d.launchGrid(self.k.bn_stats_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ parts, hw, @as(u32, bn_chunk), m, sums, m2s, bn.gamma.value, bn.mean, bn.variance, bn.running_mean, bn.running_var, bn.bn_scale });
+                        try d.launchGrid(self.k.bn_stats_finish, .{ s.cout, 1, 1 }, .{ block_size, 1, 1 }, .{ if (stats_chunk == gemm_n) pw_parts else parts, hw, stats_chunk, m, sums, m2s, bn.gamma.value, bn.mean, bn.variance, bn.running_mean, bn.running_var, bn.bn_scale });
                         if (!l.fused_out) try d.launch(self.k.bn_relu, total, .{ total, s.cout, hw, l.z, bn.mean, bn.bn_scale, bn.beta.value, self.out[id] });
                     } else {
                         try d.launch(self.k.bn_eval_params, s.cout, .{ s.cout, bn.running_var, bn.gamma.value, bn.bn_scale });
