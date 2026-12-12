@@ -14,9 +14,9 @@ const gemm_m = 64; // gpu/scrfd_kernels.zig, as gemm_n
 const gemm_n = 128;
 const cg_m = 16; // gpu/scrfd_kernels.zig, as cg_n
 const cg_n = 256;
-/// 1x1 layers this wide go to the register-tiled kernels; narrower ones are memory-bound and
-/// stay on the 16x16 ones (journal:TRAIN-PERF:0009).
-const tiled_min_channels = 48;
+/// 1x1 layers this wide go to the register-tiled kernels; the 16-channel ones are memory-bound and
+/// stay on the 16x16 ones (journal:TRAIN-PERF:0009). The 40-channel ones are not (0030).
+const tiled_min_channels = 32;
 /// Pixels of one image and channel per BatchNorm reduction block (16 per thread). At most 4096:
 /// `bn_partial_stats` holds its chunk in registers.
 const bn_chunk = 4096;
