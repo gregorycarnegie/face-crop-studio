@@ -504,8 +504,12 @@ export fn conv3x3_dw_bwd_data(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, 
     const iy = (i / w) % h;
     const ch = (i / (w * h)) % c;
     const b = i / (w * h * c);
-    const plane = dy + (b * c + ch) * oh * ow;
-    const kern = wt + ch * 9;
+    put(&dx[i], dwBwdDataAt(iy, ix, oh, ow, stride, dy + (b * c + ch) * oh * ow, wt + ch * 9), accumulate);
+}
+
+/// One input pixel's gradient of a 3x3 pad-1 depthwise convolution: `plane` is the channel's dy,
+/// `kern` its 9 weights.
+inline fn dwBwdDataAt(iy: u32, ix: u32, oh: u32, ow: u32, stride: u32, plane: [*]const f32, kern: [*]const f32) f32 {
     const ty = iy + 1;
     const tx = ix + 1;
     var sum: f32 = 0;
@@ -531,7 +535,46 @@ export fn conv3x3_dw_bwd_data(n: u32, c: u32, h: u32, w: u32, oh: u32, ow: u32, 
     } else {
         sum = dwStridedSum(stride, ty, tx, oh, ow, plane, kern);
     }
-    put(&dx[i], sum, accumulate);
+    return sum;
+}
+
+/// `conv3x3_dw_bwd_data` for a layer that normalises its input on load (`Norm`), launched like
+/// `bn_bwd_partial` over its input (grid (parts, c)), which it replaces: from each dx it writes
+/// and the producer's raw output `z` it also writes the producer's `bn_bwd_partial` sums, so dx
+/// is not read again for them (journal:TRAIN-PERF:0039). The per-element expressions and the
+/// summation order are both kernels'. dx is overwritten, never accumulated.
+export fn conv3x3_dw_bwd_data_stats(c: u32, h: u32, w: u32, oh: u32, ow: u32, stride: u32, chunk: u32, parts: u32, dy: [*]const f32, wt: [*]const f32, dx: [*]f32, z: [*]const f32, mean: [*]const f32, variance: [*]const f32, bn_scale: [*]const f32, beta: [*]const f32, partial_b: [*]f32, partial_g: [*]f32) callconv(.kernel) void {
+    const S = struct {
+        var smem: [block_size / 32]f32 addrspace(.shared) = undefined;
+    };
+    const tid = @workItemId(0);
+    const ch = @workGroupId(1);
+    const hw = h * w;
+    const r = chunkOf(c, hw, chunk);
+    const dplane = dy + r.plane / hw * oh * ow;
+    const kern = wt + ch * 9;
+    const invstd = 1 / @sqrt(variance[ch] + eps);
+    const mu = mean[ch];
+    const scale = bn_scale[ch];
+    const b = beta[ch];
+    var sb: f32 = 0;
+    var sg: f32 = 0;
+    var e = r.first + tid;
+    while (e < r.last) : (e += block_size) {
+        const at = r.plane + e;
+        const v = dwBwdDataAt(e / w, e % w, oh, ow, stride, dplane, kern);
+        dx[at] = v;
+        const xc = z[at] - mu;
+        const dz = if (xc * scale + b > 0) v else 0;
+        sb += dz;
+        sg += dz * xc * invstd;
+    }
+    const rb = blockReduce(&S.smem, tid, sb);
+    const rg = blockReduce(&S.smem, tid, sg);
+    if (tid == 0) {
+        partial_b[ch * parts + @workGroupId(0)] = rb;
+        partial_g[ch * parts + @workGroupId(0)] = rg;
+    }
 }
 
 inline fn dwStridedSum(stride: anytype, ty: u32, tx: u32, oh: u32, ow: u32, plane: [*]const f32, kern: [*]const f32) f32 {
