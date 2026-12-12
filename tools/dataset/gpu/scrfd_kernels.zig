@@ -137,16 +137,21 @@ export fn conv1x1_bwd_data(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f3
 /// pixel, as a 16x16 shared-memory tiled GEMM. The output is only cout x cin while the sum runs
 /// over n * hw, so each block takes one image's `chunk` pixels and atomically adds its partial
 /// sums (summation order therefore varies run to run, as in `conv_bwd_weight`'s banded path).
+/// Tiles are 64 pixels wide, the next one fetched into registers while this one is summed:
+/// with 16-pixel tiles and no prefetch the kernel waited on loads and barriers (journal:TRAIN-PERF:0031).
 /// Launch with grid (ceil(cin/16), ceil(cout/16), n * ceil(hw/chunk)), block (16, 16, 1);
-/// `chunk` must be a multiple of 16.
+/// `chunk` must be a multiple of 64.
 export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const bw_k = 64;
+    const loads = tile_dim * bw_k / (tile_dim * tile_dim);
     const S = struct {
-        var sy: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
-        // Padded: the inner loop reads it down a column, which would hit 2 banks unpadded.
-        var sx: [tile_dim][tile_dim + 1]f32 addrspace(.shared) = undefined;
+        // Padded: rows 64 words apart would put a warp's two rows (or columns) in one bank.
+        var sy: [tile_dim][bw_k + 1]f32 addrspace(.shared) = undefined;
+        var sx: [tile_dim][bw_k + 1]f32 addrspace(.shared) = undefined;
     };
     const tx = @workItemId(0);
     const ty = @workItemId(1);
+    const tid = ty * tile_dim + tx;
     const ci_base = @workGroupId(0) * tile_dim;
     const co_base = @workGroupId(1) * tile_dim;
     const splits = (hw + chunk - 1) / chunk;
@@ -154,16 +159,36 @@ export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x
     if (b >= n) return;
     const first = (@workGroupId(2) % splits) * chunk;
     const last = @min(hw, first + chunk);
-    const load_co = co_base + ty;
-    const load_ci = ci_base + ty;
+    const Load = struct {
+        // Element i of a 16 x 64 tile: a warp reads 32 consecutive pixels of one channel.
+        inline fn at(src: [*]const f32, base: u32, total: u32, img: u32, pixels: u32, t: u32, end: u32, i: u32) f32 {
+            const c = base + i / bw_k;
+            const p = t + i % bw_k;
+            return if (c < total and p < end) src[(img * total + c) * pixels + p] else 0;
+        }
+    };
+    var ry: [loads]f32 = undefined;
+    var rx: [loads]f32 = undefined;
+    inline for (0..loads) |r| {
+        ry[r] = Load.at(dy, co_base, cout, b, hw, first, last, tid + 256 * @as(u32, r));
+        rx[r] = Load.at(x, ci_base, cin, b, hw, first, last, tid + 256 * @as(u32, r));
+    }
     var sum: f32 = 0;
     var t = first;
-    while (t < last) : (t += tile_dim) {
-        const p = t + tx;
-        S.sy[ty][tx] = if (load_co < cout and p < last) dy[(b * cout + load_co) * hw + p] else 0;
-        S.sx[ty][tx] = if (load_ci < cin and p < last) x[(b * cin + load_ci) * hw + p] else 0;
+    while (t < last) : (t += bw_k) {
+        inline for (0..loads) |r| {
+            const i = tid + 256 * @as(u32, r);
+            S.sy[i / bw_k][i % bw_k] = ry[r];
+            S.sx[i / bw_k][i % bw_k] = rx[r];
+        }
         barrier();
-        inline for (0..tile_dim) |k| {
+        if (t + bw_k < last) {
+            inline for (0..loads) |r| {
+                ry[r] = Load.at(dy, co_base, cout, b, hw, t + bw_k, last, tid + 256 * @as(u32, r));
+                rx[r] = Load.at(x, ci_base, cin, b, hw, t + bw_k, last, tid + 256 * @as(u32, r));
+            }
+        }
+        inline for (0..bw_k) |k| {
             sum += S.sy[ty][k] * S.sx[tx][k];
         }
         barrier();
