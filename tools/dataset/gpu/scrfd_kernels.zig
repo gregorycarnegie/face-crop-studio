@@ -313,9 +313,10 @@ export fn conv1x1_bwd_data_tiled(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]co
 /// image's `chunk` pixels, then adding it atomically. Grid (ceil(cin/64), ceil(cout/64),
 /// n * ceil(hw/chunk)), block 256; `chunk` a multiple of 16.
 export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+    const bw_t = 32; // pixels per tile: 16 left the 40-channel layer at half DRAM bandwidth (0032)
     const S = struct {
-        var sy: [gemm_k][64 + 1]f32 addrspace(.shared) = undefined;
-        var sx: [gemm_k][64 + 1]f32 addrspace(.shared) = undefined;
+        var sy: [bw_t][64 + 1]f32 addrspace(.shared) = undefined;
+        var sx: [bw_t][64 + 1]f32 addrspace(.shared) = undefined;
     };
     const tid = @workItemId(0);
     const tm = tid / 16;
@@ -327,41 +328,48 @@ export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: 
     if (b >= n) return;
     const first = (@workGroupId(2) % splits) * chunk;
     const last = @min(hw, first + chunk);
-    const loads = 64 * gemm_k / block_size;
+    const loads = 64 * bw_t / block_size;
     var ry: [loads]f32 = undefined;
     var rx: [loads]f32 = undefined;
     // Prefetch the next 16 pixels into registers while this tile computes.
     inline for (0..loads) |r| {
         const i = tid + block_size * r;
-        const p = first + i % gemm_k;
-        ry[r] = if (co0 + i / gemm_k < cout and p < last) dy[(b * cout + co0 + i / gemm_k) * hw + p] else 0;
-        rx[r] = if (ci0 + i / gemm_k < cin and p < last) x[(b * cin + ci0 + i / gemm_k) * hw + p] else 0;
+        const p = first + i % bw_t;
+        ry[r] = if (co0 + i / bw_t < cout and p < last) dy[(b * cout + co0 + i / bw_t) * hw + p] else 0;
+        rx[r] = if (ci0 + i / bw_t < cin and p < last) x[(b * cin + ci0 + i / bw_t) * hw + p] else 0;
     }
     var sum: [4][4]f32 = @splat(@splat(0));
+    const live_rows = co0 + (tid / 32) * 8 < cout;
+    const live_cols = @min(4, (@min(cin - ci0, 64) + 15) / 16);
     var t = first;
-    while (t < last) : (t += gemm_k) {
+    while (t < last) : (t += bw_t) {
         inline for (0..loads) |r| {
             const i = tid + block_size * r;
-            S.sy[i % gemm_k][i / gemm_k] = ry[r];
-            S.sx[i % gemm_k][i / gemm_k] = rx[r];
+            S.sy[i % bw_t][i / bw_t] = ry[r];
+            S.sx[i % bw_t][i / bw_t] = rx[r];
         }
         barrier();
-        if (t + gemm_k < last) {
+        if (t + bw_t < last) {
             inline for (0..loads) |r| {
                 const i = tid + block_size * r;
-                const p = t + gemm_k + i % gemm_k;
-                ry[r] = if (co0 + i / gemm_k < cout and p < last) dy[(b * cout + co0 + i / gemm_k) * hw + p] else 0;
-                rx[r] = if (ci0 + i / gemm_k < cin and p < last) x[(b * cin + ci0 + i / gemm_k) * hw + p] else 0;
+                const p = t + bw_t + i % bw_t;
+                ry[r] = if (co0 + i / bw_t < cout and p < last) dy[(b * cout + co0 + i / bw_t) * hw + p] else 0;
+                rx[r] = if (ci0 + i / bw_t < cin and p < last) x[(b * cin + ci0 + i / bw_t) * hw + p] else 0;
             }
         }
-        inline for (0..gemm_k) |kk| {
-            var av: [4]f32 = undefined;
-            var bv: [4]f32 = undefined;
-            inline for (0..4) |i| av[i] = S.sy[kk][tm * 4 + i];
-            inline for (0..4) |j| bv[j] = S.sx[kk][tn + 16 * j];
-            inline for (0..4) |i| inline for (0..4) |j| {
-                sum[i][j] += av[i] * bv[j];
-            };
+        // Skip the tile's rows and column groups past cout and cin: both tests are warp-uniform
+        // (a warp holds rows 8w..8w+7), and a 40-channel layer fills only 39% of the tile.
+        if (live_rows) {
+            inline for (0..bw_t) |kk| {
+                var av: [4]f32 = undefined;
+                inline for (0..4) |i| av[i] = S.sy[kk][tm * 4 + i];
+                inline for (0..4) |j| {
+                    if (j < live_cols) {
+                        const bv = S.sx[kk][tn + 16 * j];
+                        inline for (0..4) |i| sum[i][j] += av[i] * bv;
+                    }
+                }
+            }
         }
         barrier();
     }
