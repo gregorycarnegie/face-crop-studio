@@ -72,9 +72,24 @@ fn log(v: f32) f32 {
 
 const Conv = extern struct { n: u32, cin: u32, h: u32, w: u32, cout: u32, oh: u32, ow: u32, k: u32, stride: u32, pad: u32, groups: u32 };
 
-/// 1x1 stride-1 pad-0 groups-1 pointwise convolution as a 16x16 shared-memory tiled GEMM.
+/// Input element `v` of channel `ch`: as stored, or, when `mean` is set, its producer's BatchNorm +
+/// ReLU applied on load with `bn_relu`'s exact expression, so that output is never stored in
+/// training (as `Norm` does for depthwise consumers; journal:TRAIN-PERF:0036). Callers apply it to
+/// in-range elements only: zero padding stays zero.
+inline fn normOnLoad(mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32, ch: u32, v: f32) f32 {
+    const m = mean orelse return v;
+    return bnRelu(v, m[ch], scale.?[ch], beta.?[ch]);
+}
+
+/// `bn_relu`'s exact expression.
+inline fn bnRelu(v: f32, m: f32, s: f32, b: f32) f32 {
+    return @max(0, (v - m) * s + b);
+}
+
+/// 1x1 stride-1 pad-0 groups-1 pointwise convolution as a 16x16 shared-memory tiled GEMM;
+/// `mean`, `scale`, `beta` as in `normOnLoad`.
 /// Launch with grid (ceil(hw/16), ceil(cout/16), n), block (16, 16, 1).
-export fn conv1x1_fwd(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
+export fn conv1x1_fwd(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) callconv(.kernel) void {
     const S = struct {
         var sw: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
         var sx: [tile_dim][tile_dim]f32 addrspace(.shared) = undefined;
@@ -89,7 +104,7 @@ export fn conv1x1_fwd(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt:
     var t: u32 = 0;
     while (t < cin) : (t += tile_dim) {
         S.sw[ty][tx] = if (co < cout and t + tx < cin) wt[co * cin + t + tx] else 0;
-        S.sx[ty][tx] = if (t + ty < cin and p < hw) x[(b * cin + t + ty) * hw + p] else 0;
+        S.sx[ty][tx] = if (t + ty < cin and p < hw) normOnLoad(mean, scale, beta, t + ty, x[(b * cin + t + ty) * hw + p]) else 0;
         barrier();
         inline for (0..tile_dim) |k| {
             sum += S.sw[ty][k] * S.sx[k][tx];
@@ -141,7 +156,7 @@ export fn conv1x1_bwd_data(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]const f3
 /// with 16-pixel tiles and no prefetch the kernel waited on loads and barriers (journal:TRAIN-PERF:0031).
 /// Launch with grid (ceil(cin/16), ceil(cout/16), n * ceil(hw/chunk)), block (16, 16, 1);
 /// `chunk` must be a multiple of 64.
-export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) callconv(.kernel) void {
     const bw_k = 64;
     const loads = tile_dim * bw_k / (tile_dim * tile_dim);
     const S = struct {
@@ -161,17 +176,17 @@ export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x
     const last = @min(hw, first + chunk);
     const Load = struct {
         // Element i of a 16 x 64 tile: a warp reads 32 consecutive pixels of one channel.
-        inline fn at(src: [*]const f32, base: u32, total: u32, img: u32, pixels: u32, t: u32, end: u32, i: u32) f32 {
+        inline fn at(src: [*]const f32, base: u32, total: u32, img: u32, pixels: u32, t: u32, end: u32, i: u32, nm: ?[*]const f32, ns: ?[*]const f32, nb: ?[*]const f32) f32 {
             const c = base + i / bw_k;
             const p = t + i % bw_k;
-            return if (c < total and p < end) src[(img * total + c) * pixels + p] else 0;
+            return if (c < total and p < end) normOnLoad(nm, ns, nb, c, src[(img * total + c) * pixels + p]) else 0;
         }
     };
     var ry: [loads]f32 = undefined;
     var rx: [loads]f32 = undefined;
     inline for (0..loads) |r| {
-        ry[r] = Load.at(dy, co_base, cout, b, hw, first, last, tid + 256 * @as(u32, r));
-        rx[r] = Load.at(x, ci_base, cin, b, hw, first, last, tid + 256 * @as(u32, r));
+        ry[r] = Load.at(dy, co_base, cout, b, hw, first, last, tid + 256 * @as(u32, r), null, null, null);
+        rx[r] = Load.at(x, ci_base, cin, b, hw, first, last, tid + 256 * @as(u32, r), mean, scale, beta);
     }
     var sum: f32 = 0;
     var t = first;
@@ -184,8 +199,8 @@ export fn conv1x1_bwd_weight(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x
         barrier();
         if (t + bw_k < last) {
             inline for (0..loads) |r| {
-                ry[r] = Load.at(dy, co_base, cout, b, hw, t + bw_k, last, tid + 256 * @as(u32, r));
-                rx[r] = Load.at(x, ci_base, cin, b, hw, t + bw_k, last, tid + 256 * @as(u32, r));
+                ry[r] = Load.at(dy, co_base, cout, b, hw, t + bw_k, last, tid + 256 * @as(u32, r), null, null, null);
+                rx[r] = Load.at(x, ci_base, cin, b, hw, t + bw_k, last, tid + 256 * @as(u32, r), mean, scale, beta);
             }
         }
         inline for (0..bw_k) |k| {
@@ -211,7 +226,7 @@ const reg_n = 8;
 /// C (m_total x n_total, row-major) = or += A * B for one block's gemm_m x gemm_n tile, where
 /// B is k_total x n_total row-major and A is m_total x k_total row-major, or stored transposed
 /// (A[m][k] at a[k * m_total + m]) with `trans_a`.
-inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u32, k_total: u32, n_total: u32, a: [*]const f32, bm: [*]const f32, c: [*]f32, bias: ?[*]const f32, as: *addrspace(.shared) [gemm_k][gemm_m + 1]f32, bs: *addrspace(.shared) [gemm_k][gemm_n]f32) void {
+inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u32, k_total: u32, n_total: u32, a: [*]const f32, bm: [*]const f32, c: [*]f32, bias: ?[*]const f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32, as: *addrspace(.shared) [gemm_k][gemm_m + 1]f32, bs: *addrspace(.shared) [gemm_k][gemm_n]f32, nc: *addrspace(.shared) [3][gemm_k]f32) void {
     const tid = @workItemId(0);
     const tm = tid / 16;
     const tn = tid % 16;
@@ -233,12 +248,31 @@ inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u
             const kk = i / gemm_n;
             return if (n_0 + nn < nt and t + kk < kt) src[(t + kk) * nt + n_0 + nn] else 0;
         }
+        /// BatchNorm coefficient `kk` of tile `t` from `p`, 0 past `kt`: the raw zero loaded
+        /// there then stays zero, and columns past `nt` are never written.
+        inline fn coef(t: u32, kk: u32, kt: u32, p: [*]const f32) f32 {
+            return if (t + kk < kt) p[t + kk] else 0;
+        }
     };
     // The next tile is fetched into registers before computing on this one, hiding its latency.
     var ra: [a_loads]f32 = undefined;
     var rb: [b_loads]f32 = undefined;
+    // B's BatchNorm coefficients (`normOnLoad`) are applied as B is stored, from `nc`: thread
+    // q < 3 * gemm_k fetches the next tile's coefficient q % gemm_k of mean, scale or beta with
+    // the prefetch and stores it after the FMAs. In registers they cost occupancy (0036).
+    const nq = tid < 3 * gemm_k;
+    const nsrc: [*]const f32 = if (mean == null) undefined else switch (tid / gemm_k) {
+        0 => mean.?,
+        1 => scale.?,
+        else => beta.?,
+    };
+    var rc: f32 = 0;
     inline for (0..a_loads) |r| ra[r] = Load.fromA(0, tid + block_size * r, m_total, k_total, m0, a);
     inline for (0..b_loads) |r| rb[r] = Load.fromB(0, tid + block_size * r, n_total, k_total, n0, bm);
+    if (mean != null) {
+        if (nq) nc[tid / gemm_k][tid % gemm_k] = Load.coef(0, tid % gemm_k, k_total, nsrc);
+        barrier();
+    }
     var sum: [reg_m][reg_n]f32 = @splat(@splat(0));
     const live_rows = m0 + (tid / 32) * 8 < m_total;
     var t: u32 = 0;
@@ -249,12 +283,13 @@ inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u
         }
         inline for (0..b_loads) |r| {
             const i = tid + block_size * r;
-            bs[i / gemm_n][i % gemm_n] = rb[r];
+            bs[i / gemm_n][i % gemm_n] = if (mean != null) bnRelu(rb[r], nc[0][i / gemm_n], nc[1][i / gemm_n], nc[2][i / gemm_n]) else rb[r];
         }
         barrier();
         if (t + gemm_k < k_total) {
             inline for (0..a_loads) |r| ra[r] = Load.fromA(t + gemm_k, tid + block_size * r, m_total, k_total, m0, a);
             inline for (0..b_loads) |r| rb[r] = Load.fromB(t + gemm_k, tid + block_size * r, n_total, k_total, n0, bm);
+            if (mean != null and nq) rc = Load.coef(t + gemm_k, tid % gemm_k, k_total, nsrc);
         }
         // Skip rows past the matrix edge: the test is warp-uniform (a warp holds rows 8w..8w+7),
         // and a wide layer's last tile is often mostly edge.
@@ -270,6 +305,8 @@ inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u
                 };
             }
         }
+        // Every read of this tile's `nc` was before the first barrier.
+        if (mean != null and nq and t + gemm_k < k_total) nc[tid / gemm_k][tid % gemm_k] = rc;
         barrier();
     }
     inline for (0..reg_m) |i| {
@@ -287,14 +324,15 @@ inline fn gemmTile(comptime trans_a: bool, comptime accumulate: bool, m_total: u
 }
 
 /// `conv1x1_fwd` for wide layers. Grid (ceil(hw/gemm_n), ceil(cout/gemm_m), n), block 256.
-export fn conv1x1_fwd_tiled(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32) callconv(.kernel) void {
+export fn conv1x1_fwd_tiled(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f32, wt: [*]const f32, bias: ?[*]const f32, y: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) callconv(.kernel) void {
     const S = struct {
         var as: [gemm_k][gemm_m + 1]f32 addrspace(.shared) = undefined;
         var bs: [gemm_k][gemm_n]f32 addrspace(.shared) = undefined;
+        var nc: [3][gemm_k]f32 addrspace(.shared) = undefined;
     };
     const b = @workGroupId(2);
     if (b >= n) return;
-    gemmTile(false, false, cout, cin, hw, wt, x + b * cin * hw, y + b * cout * hw, bias, &S.as, &S.bs);
+    gemmTile(false, false, cout, cin, hw, wt, x + b * cin * hw, y + b * cout * hw, bias, mean, scale, beta, &S.as, &S.bs, &S.nc);
 }
 
 /// `conv1x1_bwd_data` for wide layers: dx += W^T * dy. Grid (ceil(hw/gemm_n), ceil(cin/gemm_m),
@@ -303,25 +341,27 @@ export fn conv1x1_bwd_data_tiled(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]co
     const S = struct {
         var as: [gemm_k][gemm_m + 1]f32 addrspace(.shared) = undefined;
         var bs: [gemm_k][gemm_n]f32 addrspace(.shared) = undefined;
+        var nc: [3][gemm_k]f32 addrspace(.shared) = undefined; // unused: no BatchNorm on dy
     };
     @setEvalBranchQuota(4000); // gemmTile is inlined twice
     const b = @workGroupId(2);
     if (b >= n) return;
     if (accumulate != 0) {
-        gemmTile(true, true, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, &S.as, &S.bs);
+        gemmTile(true, true, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc);
     } else {
-        gemmTile(true, false, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, &S.as, &S.bs);
+        gemmTile(true, false, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc);
     }
 }
 
 /// `conv1x1_bwd_weight` for wide layers, each thread summing a 4 x 4 block of dw over one
 /// image's `chunk` pixels, then adding it atomically. Grid (ceil(cin/64), ceil(cout/64),
 /// n * ceil(hw/chunk)), block 256; `chunk` a multiple of 16.
-export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32) callconv(.kernel) void {
+export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: u32, x: [*]const f32, dy: [*]const f32, dw: [*]f32, mean: ?[*]const f32, scale: ?[*]const f32, beta: ?[*]const f32) callconv(.kernel) void {
     const bw_t = 32; // pixels per tile: 16 left the 40-channel layer at half DRAM bandwidth (0032)
     const S = struct {
         var sy: [bw_t][64 + 1]f32 addrspace(.shared) = undefined;
         var sx: [bw_t][64 + 1]f32 addrspace(.shared) = undefined;
+        var nc: [3][64]f32 addrspace(.shared) = undefined;
     };
     const tid = @workItemId(0);
     const tm = tid / 16;
@@ -336,6 +376,22 @@ export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: 
     const loads = 64 * bw_t / block_size;
     var ry: [loads]f32 = undefined;
     var rx: [loads]f32 = undefined;
+    // x's BatchNorm coefficients (`normOnLoad`) for the block's 64 channels, staged in shared
+    // memory once and applied as x is stored; in registers they cost occupancy (journal:
+    // TRAIN-PERF:0036). Pixels past `last` then hold a nonzero value, but their dy is zero;
+    // channels past cin get 0 and are never written.
+    if (mean) |nm| {
+        if (tid < 3 * 64) {
+            const ci = ci0 + tid % 64;
+            const src = switch (tid / 64) {
+                0 => nm,
+                1 => scale.?,
+                else => beta.?,
+            };
+            S.nc[tid / 64][tid % 64] = if (ci < cin) src[ci] else 0;
+        }
+        barrier();
+    }
     // Prefetch the next 16 pixels into registers while this tile computes.
     inline for (0..loads) |r| {
         const i = tid + block_size * r;
@@ -351,7 +407,7 @@ export fn conv1x1_bwd_weight_tiled(n: u32, cin: u32, cout: u32, hw: u32, chunk: 
         inline for (0..loads) |r| {
             const i = tid + block_size * r;
             S.sy[i % bw_t][i / bw_t] = ry[r];
-            S.sx[i % bw_t][i / bw_t] = rx[r];
+            S.sx[i % bw_t][i / bw_t] = if (mean != null) bnRelu(rx[r], S.nc[0][i / bw_t], S.nc[1][i / bw_t], S.nc[2][i / bw_t]) else rx[r];
         }
         barrier();
         if (t + bw_t < last) {

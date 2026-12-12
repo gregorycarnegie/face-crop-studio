@@ -41,7 +41,7 @@ const Layer = struct {
     /// `bn_scale`: gamma / sqrt(var + eps), set in forward and read by backward's ReLU mask.
     bn: ?struct { gamma: *Param, beta: *Param, running_mean: Buf, running_var: Buf, mean: Buf, variance: Buf, bn_scale: Buf, name: []const u8 },
     z: Buf,
-    /// Training only: this depthwise layer applies its producer's BatchNorm + ReLU to the
+    /// Training only: this depthwise or 1x1 layer applies its producer's BatchNorm + ReLU to the
     /// producer's `z` as it loads it (the producer's step index), and the producer...
     norm_from: ?usize = null,
     /// ...skips `bn_relu`, its output being read by nothing else.
@@ -230,8 +230,10 @@ pub const Net = struct {
         };
         for (self.layers) |*slot| if (slot.*) |*l| {
             const c = l.conv;
-            const depthwise = c.kernel == 3 and c.pad() == 1 and c.in_per_group == 1 and c.groups == c.out;
-            if (!depthwise or l.bn == null or l.input == 0 or consumers[l.input] != 1) continue;
+            const depthwise = c.kernel == 3 and c.pad() == 1 and c.in_per_group == 1 and c.groups == c.out and l.bn != null;
+            // As forward and backward pick the conv1x1 kernels (journal:TRAIN-PERF:0036).
+            const pointwise = c.kernel == 1 and c.stride == 1 and c.pad() == 0 and c.groups == 1;
+            if (!(depthwise or pointwise) or l.input == 0 or consumers[l.input] != 1) continue;
             if (self.layers[l.input - 1]) |*producer| if (producer.bn != null) {
                 l.norm_from = l.input - 1;
                 producer.fused_out = true;
@@ -289,14 +291,16 @@ pub const Net = struct {
                 if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1 and s.cin >= tiled_min_channels and s.cout >= tiled_min_channels) {
                     const gx: c_uint = (hw + gemm_n - 1) / gemm_n;
                     const gy: c_uint = (s.cout + gemm_m - 1) / gemm_m;
-                    try d.launchGrid(self.k.conv1x1_fwd_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, self.out[l.input], l.weight.value, bias_ptr, l.z });
+                    const in = self.normInput(l, train);
+                    try d.launchGrid(self.k.conv1x1_fwd_tiled, .{ gx, gy, s.n }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta });
                 } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                     const gx: c_uint = (hw + tile_dim - 1) / tile_dim;
                     const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
-                    try d.launchGrid(self.k.conv1x1_fwd, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, self.out[l.input], l.weight.value, bias_ptr, l.z });
+                    const in = self.normInput(l, train);
+                    try d.launchGrid(self.k.conv1x1_fwd, .{ gx, gy, s.n }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, in.x, l.weight.value, bias_ptr, l.z, in.mean, in.scale, in.beta });
                 } else if (s.k == 3 and s.pad == 1 and s.groups == s.cin and s.groups == s.cout) {
                     if (train and l.bn != null) {
-                        const in = self.dwInput(l);
+                        const in = self.normInput(l, true);
                         try d.launchGrid(self.k.conv3x3_dw_fwd_stats, .{ parts, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cin, s.h, s.w, s.oh, s.ow, s.stride, @as(u32, bn_chunk), parts, in.x, in.mean, in.scale, in.beta, l.weight.value, bias_ptr, l.z, self.bn_partial[0], self.bn_partial[1] });
                         stats_done = true;
                     } else {
@@ -347,12 +351,14 @@ pub const Net = struct {
         for (self.model.heads) |level| for (level) |v| try self.dev.zero(self.grad[v]);
     }
 
-    const DwInput = struct { x: cuda.Ptr, mean: cuda.Ptr, scale: cuda.Ptr, beta: cuda.Ptr };
+    const NormInput = struct { x: cuda.Ptr, mean: cuda.Ptr, scale: cuda.Ptr, beta: cuda.Ptr };
 
-    /// A depthwise layer's input in training: its producer's raw output and BatchNorm constants
+    /// A depthwise or 1x1 layer's input in training: its producer's raw output and BatchNorm constants
     /// when it normalises on load (`norm_from`), else the stored value.
-    fn dwInput(self: *const Net, l: Layer) DwInput {
-        const from = l.norm_from orelse return .{ .x = self.out[l.input].ptr, .mean = 0, .scale = 0, .beta = 0 };
+    fn normInput(self: *const Net, l: Layer, train: bool) NormInput {
+        const stored: NormInput = .{ .x = self.out[l.input].ptr, .mean = 0, .scale = 0, .beta = 0 };
+        if (!train) return stored;
+        const from = l.norm_from orelse return stored;
         const p = self.layers[from].?;
         const bn = p.bn.?;
         return .{ .x = p.z.ptr, .mean = bn.mean.ptr, .scale = bn.bn_scale.ptr, .beta = bn.beta.value.ptr };
@@ -389,11 +395,13 @@ pub const Net = struct {
                     if (wide_1x1) {
                         const gx: c_uint = (s.cin + 63) / 64;
                         const gy: c_uint = (s.cout + 63) / 64;
-                        try d.launchGrid(self.k.conv1x1_bwd_weight_tiled, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, self.out[l.input], g, l.weight.grad });
+                        const in = self.normInput(l, true);
+                        try d.launchGrid(self.k.conv1x1_bwd_weight_tiled, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ block_size, 1, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, g, l.weight.grad, in.mean, in.scale, in.beta });
                     } else if (s.k == 1 and s.stride == 1 and s.pad == 0 and s.groups == 1) {
                         const gx: c_uint = (s.cin + tile_dim - 1) / tile_dim;
                         const gy: c_uint = (s.cout + tile_dim - 1) / tile_dim;
-                        try d.launchGrid(self.k.conv1x1_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, self.out[l.input], g, l.weight.grad });
+                        const in = self.normInput(l, true);
+                        try d.launchGrid(self.k.conv1x1_bwd_weight, .{ gx, gy, s.n * ((hw + chunk - 1) / chunk) }, .{ tile_dim, tile_dim, 1 }, .{ s.n, s.cin, s.cout, hw, chunk, in.x, g, l.weight.grad, in.mean, in.scale, in.beta });
                     } else if (s.groups == 1 and s.cin * s.k * s.k >= 128) { // the stem's 27 would waste a 256-wide tile
                         const gx: c_uint = (s.cin * s.k * s.k + cg_n - 1) / cg_n;
                         const wide = s.cout > cg_m; // as in forward: one 32-row tile gathers once
@@ -407,7 +415,7 @@ pub const Net = struct {
                     } else if (s.k == 3 and s.pad == 1 and s.groups == s.cin and s.groups == s.cout) {
                         const rows: u32 = @max(1, 4096 / s.ow); // ~16 output pixels per thread
                         const bands = (s.oh + rows - 1) / rows;
-                        const in = self.dwInput(l);
+                        const in = self.normInput(l, true);
                         try d.launchGrid(self.k.conv3x3_dw_bwd_weight, .{ s.n * bands, s.cout, 1 }, .{ block_size, 1, 1 }, .{ s.cout, s.h, s.w, s.oh, s.ow, s.stride, rows, bands, in.x, in.mean, in.scale, in.beta, g, l.weight.grad });
                     } else {
                         const rows: u32 = @max(1, 2048 / s.ow);
