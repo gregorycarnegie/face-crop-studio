@@ -508,6 +508,20 @@ fn saveCheckpoint(gpa: std.mem.Allocator, io: std.Io, path: []const u8, m: *gpu.
     });
 }
 
+fn batchesThisEpoch(per_epoch: usize, iter: usize, max_iters: ?usize) usize {
+    const limit = max_iters orelse return per_epoch;
+    return @min(per_epoch, limit -| iter);
+}
+
+test "prefetch stops at the iteration limit even after resuming" {
+    try std.testing.expectEqual(4, batchesThisEpoch(4, 8, null));
+    try std.testing.expectEqual(4, batchesThisEpoch(4, 8, 13));
+    try std.testing.expectEqual(4, batchesThisEpoch(4, 8, 12));
+    try std.testing.expectEqual(1, batchesThisEpoch(4, 8, 9));
+    try std.testing.expectEqual(0, batchesThisEpoch(4, 8, 8));
+    try std.testing.expectEqual(0, batchesThisEpoch(4, 8, 7));
+}
+
 fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, o.out);
@@ -565,6 +579,9 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
     var logged: usize = 0;
     var first_step = o.resume_from == null;
     for (start_epoch..o.recipe.epochs) |epoch| {
+        // Bound both preparation and training, but keep the full epoch for shuffling and checkpoints.
+        const batch_count = batchesThisEpoch(per_epoch, iter, o.max_iters);
+        if (batch_count == 0) return;
         // Shuffle, padding the last batch with random repeats (as mmdet's GroupSampler pads).
         // Seeded per epoch, so a resumed run shuffles as the uninterrupted one would have.
         var shuffler: std.Random.DefaultPrng = .init(o.seed +% 17 +% epoch *% 0x9E3779B97F4A7C15);
@@ -581,9 +598,9 @@ fn train(gpa: std.mem.Allocator, io: std.Io, dev: *const cuda.Device, o: Options
         pool.start(&jobs[0]);
         try pool.wait();
         var prefetched = false;
-        for (0..per_epoch) |k| {
+        for (0..batch_count) |k| {
             const cur = k % 2;
-            if (k + 1 < per_epoch) {
+            if (k + 1 < batch_count) {
                 const nxt = (k + 1) % 2;
                 jobs[nxt] = .{ .io = io, .images = images, .entries = entries, .order = order[(k + 1) * n ..][0..n], .seed = (o.seed *% 1000003 +% epoch *% 7919) ^ ((k + 1) *% 104729), .ignore_iof = o.recipe.ignore_iof, .zoom = o.zoom, .batch = &batches[nxt] };
                 pool.start(&jobs[nxt]);
