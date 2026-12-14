@@ -230,7 +230,7 @@ const Init = enum { kaiming, xavier, head };
 /// An SCRFD-500M (bnkps) state_dict initialised as MMDetection initialises it: backbone
 /// convolutions kaiming-normal (fan_out, ReLU), neck convolutions xavier-uniform, head
 /// convolutions normal(0, 0.01) with the class bias at -4.595, BatchNorm at 1 and 0.
-fn initialState(gpa: std.mem.Allocator, seed: u64) ![]const ck.OutEntry {
+pub fn initialState(gpa: std.mem.Allocator, seed: u64) ![]const ck.OutEntry {
     var prng: std.Random.DefaultPrng = .init(seed);
     const r = prng.random();
     var entries: std.ArrayList(ck.OutEntry) = .empty;

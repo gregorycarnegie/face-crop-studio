@@ -227,7 +227,36 @@ use SGD 0.01 with momentum 0.9 and weight decay 5e-4, 1,500 iterations of linear
 Checkpoints are MMDetection-shaped (`state_dict`, `meta`) plus the SGD momentum, so
 `export_scrfd.zig` and `eval_eye_error.zig` read them and `--resume` continues a run.
 
-It is built from parts each checked against MMDetection itself:
+### Checking SCRFD gradients
+
+Run the following from the repository root with Zig and an NVIDIA driver. The test uses
+the embedded training PTX and creates a temporary checkpoint from the trainer's seeded
+initializer. It requires no dataset. For CPU-only checks see the [tools guide](../README.md#first-run).
+
+```sh
+zig test tools/dataset/check_scrfd_grads.zig -O ReleaseSafe
+```
+
+[The test](check_scrfd_grads.zig) runs two 128×128 inputs per batch, first with default
+BatchNorm parameters and then with signed scales and nonzero offsets. It seeds all nine
+output heads with random derivatives and compares every trainable tensor against a scalar
+CPU backward pass with double-precision accumulation. The CPU uses saved forward values
+and statistics so both passes see the same activations. This isolates backpropagation.
+Use `train_scrfd --check CHECKPOINT` for forward and input parity. Loss construction and
+optimizer updates are outside the gradient test.
+
+A non-finite value fails immediately. Both the L2 norm and the largest absolute component
+of the difference must stay within `1e-5 + rtol * reference`, using the corresponding
+CPU norm or peak. `rtol` is `1e-4`, except for BatchNorm scale gradients with zero offsets
+(`3e-3`). In that case, a following depthwise convolution and normalization can nearly
+cancel the scale change, making the residual sensitive to float32 summation order.
+On failure, use the reported parameter name and index to locate the layer in
+[`scrfd_net.zig`](scrfd_net.zig). Check that the embedded PTX is current before
+investigating a kernel.
+
+### Reference comparisons
+
+The following measurements come from comparisons with MMDetection and the CPU reference.
 
 | Part | Check | Result |
 |---|---|---|
