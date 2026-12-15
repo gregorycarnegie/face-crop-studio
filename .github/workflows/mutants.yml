@@ -68,9 +68,6 @@ jobs:
       - name: Install lavapipe
         run: sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
-      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
-      - uses: ./.github/actions/ffmpeg
-
       - name: Fetch ONNX Runtime
         run: |
           set -euo pipefail
@@ -89,6 +86,10 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           key: mutants
+
+      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
+      # After rust-cache, whose partial-match pre-clean of target/ would delete it.
+      - uses: ./.github/actions/ffmpeg
 
       - uses: taiki-e/install-action@v2
         with:

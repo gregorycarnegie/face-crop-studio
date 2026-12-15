@@ -282,9 +282,6 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
-      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
-      - uses: ./.github/actions/ffmpeg
-
       # ── Toolchain ────────────────────────────────────────────────────────
       - uses: mlugg/setup-zig@v2
         with:
@@ -314,6 +311,11 @@ jobs:
           # Pull requests and release tags restore master's cache; their own copies would
           # never be reused and push the repo past its 10 GB cache limit.
           save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # fcs-video's static FFmpeg (tools/build-ffmpeg.zig), cached per OS, arch and pin.
+      # After rust-cache: a partial rust-cache match pre-cleans target/, which deleted
+      # an already-restored target/ffmpeg.
+      - uses: ./.github/actions/ffmpeg
 
       - name: Install cargo-nextest and cargo-llvm-cov
         uses: taiki-e/install-action@v2
