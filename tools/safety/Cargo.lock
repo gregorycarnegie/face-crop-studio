@@ -266,15 +266,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "safe_arch"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -321,15 +312,15 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "verus_builtin"
-version = "0.0.0-2026-11-22-0344"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd4bce6a5fe5fb9bfca2949a689a7b92e80d35f50e2ba3e9ba87dfb63f2337e1"
+checksum = "5d8caed637b4eab7cfa50bd80efb336a77b867f76ccd2ac733c6597e49c2bc46"
 
 [[package]]
 name = "verus_builtin_macros"
-version = "0.0.0-2026-11-22-0344"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa86fd414dfa7694a49811c7b907a7500d129d2a5b4c3a6c0671af0defec2a0"
+checksum = "83218c60f867d71850c7c425ad6e401354c8c9a56c93603bb428767a634a88cb"
 dependencies = [
  "convert_case",
  "proc-macro2",
@@ -342,9 +333,9 @@ dependencies = [
 
 [[package]]
 name = "verus_prettyplease"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-06-0432"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b2cf0618d8d5ed0cde78122effaf56f5be0a0d0e0f9066735fa9f17d6ba6a4a"
+checksum = "7ceb3db079d913a9a224747286dffe254c6dcc0f23ec276270d936da83a7d934"
 dependencies = [
  "proc-macro2",
  "verus_syn",
@@ -352,9 +343,9 @@ dependencies = [
 
 [[package]]
 name = "verus_state_machines_macros"
-version = "0.0.0-2026-11-22-0344"
+version = "0.0.0-2026-12-06-0432"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed47dcce51e4881a43825d2fab07089bf90a3df53ec887be86171a0114abb61"
+checksum = "fe4fb0a126d078e7c01dc674bff98d279d1e2215dec851d9c37f485324018449"
 dependencies = [
  "indexmap",
  "proc-macro2",
@@ -364,9 +355,9 @@ dependencies = [
 
 [[package]]
 name = "verus_syn"
-version = "0.0.0-2026-11-01-0251"
+version = "0.0.0-2026-12-06-0432"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "461620a5ec0fb547ba398e42fb25a017bd8764798a32099eed73c77dd979ac39"
+checksum = "46a4d2e73c507144124d1976f2371c49d5945c7a3172e7ce7c993a05c26d888e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -375,9 +366,9 @@ dependencies = [
 
 [[package]]
 name = "vstd"
-version = "0.0.0-2026-11-22-0344"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66760ffdbcefb8a21dd2fb99d72c4bad27b4bd3217bcab50f36dc9f6b7dbe330"
+checksum = "02c4e556607e543f9078e98d8bbac646b2bfb7944fda9228e6f845917c75b9b1"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
@@ -386,10 +377,9 @@ dependencies = [
 
 [[package]]
 name = "wide"
-version = "1.7.1"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
 dependencies = [
  "bytemuck",
- "safe_arch",
 ]

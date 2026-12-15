@@ -362,7 +362,7 @@ impl DepthwiseWeights {
 }
 
 fn lanes(f: impl FnMut(usize) -> f32) -> f32x8 {
-    f32x8::new(std::array::from_fn(f))
+    f32x8::from_array(std::array::from_fn(f))
 }
 
 fn blocked_bias(bias: &[f32]) -> Vec<f32x8> {
