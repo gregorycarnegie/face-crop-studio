@@ -5,7 +5,7 @@
 //! angle -- measured against 1,382 hand-clicked test faces it lands 4.05 degrees out at the
 //! median, with only 57.6% of faces within 5 degrees. This model, trained on 1,988 clicked
 //! eye pairs with rotation augmentation and an explicit angle term in its loss, gives 1.18
-//! degrees and 93.3% within 5. See `tools/dataset/CURVE_RESULTS.md` for how that was
+//! degrees and 93.3% within 5. See `tools/dataset/docs/CURVE_RESULTS.md` for how that was
 //! measured and what it does not cover.
 //!
 //! It refines rather than detects. It reads a box somebody else found and rewrites two
@@ -31,7 +31,7 @@ const SIZE: usize = 112;
 
 /// How much the box is expanded before cropping.
 ///
-/// Load-bearing, and not a free parameter: `tools/dataset/train_eye_refiner.zig` builds every
+/// Load-bearing, and not a free parameter: `tools/dataset/train/train_eye_refiner.zig` builds every
 /// evaluation crop as `max(w, h) * 1.25` about the box centre. Feeding a differently-framed
 /// crop presents the model with a face at a scale it never trained on, which degrades the
 /// output quietly rather than failing.

@@ -20,7 +20,7 @@
 [![Lean](https://img.shields.io/github/actions/workflow/status/gregorycarnegie/face-crop-studio/lean.yml?branch=master&event=push&label=Lean%20%C2%B7%20Formal%20Proofs)](tools/verification/README.md)
 [![Verus](https://img.shields.io/github/actions/workflow/status/gregorycarnegie/face-crop-studio/verus.yml?branch=master&event=push&label=Verus%20%C2%B7%20Output%20Initialization)](tools/verus/README.md)
 [![CUDA](https://img.shields.io/badge/CUDA-Experimental-76B900?logo=nvidia)](docs/CUDA.md)
-[![SCRFD-80k](https://img.shields.io/badge/SCRFD-80k-purple)](tools/dataset/SCRFD_80K.md)
+[![SCRFD-80k](https://img.shields.io/badge/SCRFD-80k-purple)](tools/dataset/docs/SCRFD_80K.md)
 ![License](https://img.shields.io/badge/code-MIT%20OR%20Apache--2.0-green)
 [![Models](https://img.shields.io/badge/models-CC%20BY%204.0-green)](models/README.md#licence)
 [![CI](https://github.com/gregorycarnegie/face-crop-studio/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/gregorycarnegie/face-crop-studio/actions/workflows/ci.yml)

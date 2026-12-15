@@ -1,4 +1,4 @@
-//! The fixed graph exported by `tools/dataset/export_eye_refiner.zig`.
+//! The fixed graph exported by `tools/dataset/export/export_eye_refiner.zig`.
 //!
 //! Conv/ReLU run on the detector's channel-blocked CPU kernels; the first reads the NCHW crop
 //! directly. GlobalAveragePool averages each channel; Flatten then changes only the shape. The

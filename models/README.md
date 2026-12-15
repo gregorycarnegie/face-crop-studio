@@ -23,7 +23,7 @@ credit, link the licence, and say whether you changed them. Credit them as:
 > Face Crop Studio eye refiner by Face Crop Studio Contributors,
 > https://github.com/gregorycarnegie/face-crop-studio, licensed under CC BY 4.0
 
-The same line travels inside each file: `tools/dataset/stamp_model_metadata.zig` writes it to
+The same line travels inside each file: `tools/dataset/export/stamp_model_metadata.zig` writes it to
 the ONNX metadata as `attribution`, alongside `source`, `license`, `author`, `training_data`
 and a description of the inputs and outputs. Netron shows these on opening the file, and ONNX
 Runtime returns them from `get_modelmeta()`. Both exporters stamp before they verify, so a new
@@ -37,7 +37,7 @@ described under each model.
 - **File**: `eye_refiner.onnx`
   - **SHA256**: `16b4ed6e42889c0eb3d6ce5068e399c19f12ad686bd121bcf959db34f8cef976`
   - **Input**: `crop`, `[batch, 3, 112, 112]`, RGB, `(pixel - 127.5) / 128`. **Output**: `eyes`, `[batch, 4]` — two eye points as fractions of the crop side, in the detector's landmark order (index 0 on the viewer's left).
-  - **Notes**: Not a detector. It reads a face box somebody else found and replaces landmarks 0 and 1, which is all `fcs-core::face_cropper` uses for eye-line alignment. Trained from scratch on 1,988 hand-clicked eye pairs from the licence-clean Open Images corpus; 1.5 M parameters, opset 12, `Conv`/`Relu`/`GlobalAveragePool`/`Flatten`/`Gemm` only. Against 1,382 held-out test faces it gives **1.18 deg** median eye-line error where YuNet gives 4.05, and 93.3% of faces within 5 degrees against 57.6%. See `tools/dataset/CURVE_RESULTS.md` for the measurement, the generalisation checks, and what is still unproven.
+  - **Notes**: Not a detector. It reads a face box somebody else found and replaces landmarks 0 and 1, which is all `fcs-core::face_cropper` uses for eye-line alignment. Trained from scratch on 1,988 hand-clicked eye pairs from the licence-clean Open Images corpus; 1.5 M parameters, opset 12, `Conv`/`Relu`/`GlobalAveragePool`/`Flatten`/`Gemm` only. Against 1,382 held-out test faces it gives **1.18 deg** median eye-line error where YuNet gives 4.05, and 93.3% of faces within 5 degrees against 57.6%. See `tools/dataset/docs/CURVE_RESULTS.md` for the measurement, the generalisation checks, and what is still unproven.
   - **Runtime**: built-in Rust CPU graph, with no ONNX Runtime library required. Convolution/ReLU reuse the detector's kernels, global average pooling averages each channel plane, and the two dense layers reuse 1x1 convolution. The fixed topology and initializer names in `fcs-core/src/eye_refiner/native.rs` match this export; re-exported models must pass the native parity check. A missing or incompatible model leaves the detector's own landmarks in place.
   - **Provenance**: produced by `tools/dataset/train_eye_refiner.py` and exported with a dynamic batch dimension.
 

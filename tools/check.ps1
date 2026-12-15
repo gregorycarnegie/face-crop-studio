@@ -28,20 +28,17 @@ try {
     }
 
     Write-Host 'Running dataset and Rust safety tests'
-    $link = @()
-    if (!$IsWindows) { $link += '-lc' }
-    zig test @link tools/dataset/tests.zig
+    $dataset = @('build', '--build-file', 'tools/dataset/build.zig')
+    zig @dataset test
     cargo test --locked --manifest-path tools/safety/Cargo.toml --lib --quiet
 
     if ($Cuda) {
         Write-Host 'Running CUDA gradient and training regressions'
-        zig test @link tools/dataset/check_scrfd_grads.zig -O ReleaseSafe
-        zig test @link tools/dataset/check_scrfd_training.zig -O ReleaseSafe
+        zig @dataset test-cuda -Doptimize=ReleaseSafe
     } else {
         Write-Host 'Type-checking CUDA tests and running the CPU gradient comparator'
-        zig test @link tools/dataset/check_scrfd_grads.zig -O ReleaseSafe -fno-emit-bin
-        zig test @link tools/dataset/check_scrfd_training.zig -O ReleaseSafe -fno-emit-bin
-        zig test @link tools/dataset/check_scrfd_grads.zig -O ReleaseSafe --test-filter 'gradient comparison'
+        zig @dataset test-cuda-build -Doptimize=ReleaseSafe
+        zig @dataset test-cuda -Doptimize=ReleaseSafe '-Dtest-filter=gradient comparison'
         Write-Host 'CPU checks passed. Use -Cuda to also run the NVIDIA tests.'
     }
 } finally {

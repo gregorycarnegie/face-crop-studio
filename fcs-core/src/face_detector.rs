@@ -8,7 +8,7 @@
 //! is gone because it is no longer needed: SCRFD runs on the WGSL engine and the built-in CPU
 //! graph as well, agreeing with ONNX Runtime to about 1e-05 and producing identical detections.
 //! Keeping YuNet meant shipping weights trained on WIDER FACE, which is released for
-//! "non-commercial academic research only" (`tools/dataset/DATA_CARD.md`) -- the licence
+//! "non-commercial academic research only" (`tools/dataset/docs/DATA_CARD.md`) -- the licence
 //! question this project set out to remove.
 
 use anyhow::Result;

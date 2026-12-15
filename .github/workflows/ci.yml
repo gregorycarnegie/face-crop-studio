@@ -291,11 +291,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          link_args=()
-          if [ "$RUNNER_OS" != "Windows" ]; then link_args=(-lc); fi
-          zig run -O ReleaseFast "${link_args[@]}" tools/dataset/export_eye_refiner.zig -- \
+          zig build --build-file tools/dataset/build.zig export_eye_refiner -Doptimize=ReleaseFast -- \
             tools/dataset/testdata/refiner.pt "$RUNNER_TEMP/verified-refiner.onnx"
-          zig run -O ReleaseFast "${link_args[@]}" tools/dataset/export_scrfd.zig -- \
+          zig build --build-file tools/dataset/build.zig export_scrfd -Doptimize=ReleaseFast -- \
             tools/dataset/testdata/scrfd.pt "$RUNNER_TEMP/verified-scrfd.onnx"
 
       - name: Install Rust

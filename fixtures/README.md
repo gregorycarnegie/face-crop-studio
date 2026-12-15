@@ -11,7 +11,7 @@ or sensitive information; prefer synthetic or cleared data.
   with their face boxes in `ground_truth.json`, plus a synthetic `test_pattern.png`.
   `fcs-core/tests/detection_accuracy.rs` scores the detector against those boxes, and
   the CLI tests use them as ordinary inputs. They are a fixed sample of the held-out
-  set behind `docs/MODEL_COMPARISON.md`; `tools/dataset/make_accuracy_fixtures.zig`
+  set behind `docs/MODEL_COMPARISON.md`; `tools/dataset/data/make_accuracy_fixtures.zig`
   rebuilds them (see below). This folder used to hold local photographs with no
   licence to redistribute, which is why it was git-ignored and CI never ran the tests
   that needed it.
@@ -41,7 +41,7 @@ name, the eight in `fixtures/oracle/` skipped, the first 60 taken. To rebuild it
 then re-measure the bounds in `detection_accuracy.rs`:
 
 ```bash
-zig run -O ReleaseFast -lc tools/dataset/make_accuracy_fixtures.zig -- \n    C:/Users/grego/Downloads/face-data/openimages fixtures/images
+zig build --build-file tools/dataset/build.zig make_accuracy_fixtures -Doptimize=ReleaseFast -- \n    C:/Users/grego/Downloads/face-data/openimages fixtures/images
 ```
 
 It selects the same images and writes the same boxes and attribution as the Python

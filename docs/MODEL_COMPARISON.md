@@ -144,7 +144,7 @@ Open Images is the SCRFD-80k training-data source, although these images are hel
 
 Open Images does not label every real face. “Unmatched” is an annotation-based upper bound on false positives: it also includes genuine unlabelled faces and plausible boxes failing the 0.5 overlap test. Do not interpret it as a human-verified error count.
 
-The [older training notes](../tools/dataset/SCRFD_80K.md) evaluated only images with usable clicked eyes and allowed one detection to cover multiple ground-truth boxes. This evaluation includes every test image and requires one-to-one matches, so the absolute figures are not directly interchangeable.
+The [older training notes](../tools/dataset/docs/SCRFD_80K.md) evaluated only images with usable clicked eyes and allowed one detection to cover multiple ground-truth boxes. This evaluation includes every test image and requires one-to-one matches, so the absolute figures are not directly interchangeable.
 
 This does not reproduce FaceCropJet’s complete preprocessing, chosen input resolution, confidence settings, PDF/photo-boundary detection, crop logic or DirectML execution. It tests its detector weights under controlled settings.
 
@@ -171,7 +171,7 @@ The RetinaFace benchmark implementation was checked against the upstream methods
 images; box matching, suppression and the mismatch-budget cutoff also passed self-checks.
 
 The October timing figures come from a local run that is not in the repository. The detection and eye-alignment figures, on both corpora, can be reproduced with
-[`detector_bench.zig`](../tools/dataset/detector_bench.zig). The repository's [dataset tools](../tools/dataset/) and
-[training notes](../tools/dataset/SCRFD_80K.md) describe the held-out data and annotation format.
+[`detector_bench.zig`](../tools/dataset/eval/detector_bench.zig). The repository's [dataset tools](../tools/dataset/) and
+[training notes](../tools/dataset/docs/SCRFD_80K.md) describe the held-out data and annotation format.
 Timing results here use ONNX Runtime to compare weights under equal conditions; see the
 [engine measurements](ENGINE_SPEED.md) for the separate historical Rust/WGSL runtime study.

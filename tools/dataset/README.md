@@ -4,18 +4,45 @@ The target is a Python-free toolkit, **including training**, not Zig launchers a
 The application and release packages already run without Python; this migration concerns the
 offline tools used to prepare data, train, export and compare models.
 
+## Layout and running a tool
+
+| Folder | Holds |
+| --- | --- |
+| `data/` | Corpus fetching, eye labelling and label conversion |
+| `train/` | The SCRFD and eye-refiner trainers, their CUDA regression tests and `run_curve.sh` |
+| `export/` | ONNX exporters, the metadata stamper and the Rust step-table generator |
+| `eval/` | Detector benchmarks, the release gate and diagnostics |
+| `lib/` | Code the tools share: images, ONNX, ONNX Runtime, CUDA, checkpoints, SCRFD |
+| `gpu/` | Training kernels and their committed PTX |
+| `docs/` | Data card, training setup and experiment write-ups |
+| `testdata/`, `vendor/` | Synthetic checkpoints and codec fixtures; the stb port |
+
+Every tool is a step of `build.zig`, named after its file. Run them from the repository root;
+paths in a tool's arguments are relative to the directory `zig build` starts in:
+
+```sh
+zig build --build-file tools/dataset/build.zig <tool> -Doptimize=ReleaseFast -- <args>
+zig build --build-file tools/dataset/build.zig test                # CPU tests
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=lib.image   # one file's tests
+zig build --build-file tools/dataset/build.zig test-cuda -Doptimize=ReleaseSafe   # NVIDIA GPU
+zig build --build-file tools/dataset/build.zig -l                  # list the steps
+```
+
+`zig build` alone compiles every tool into `tools/dataset/zig-out/bin`. A new tool needs a
+line in `build.zig`'s `tools` and one in `root.zig`.
+
 ## Completed ONNX tools
 
 These use the same Zig **0.17.0** toolchain pinned in CI and have no third-party dependencies:
 
 ```sh
-zig run tools/dataset/scrfd_topology.zig -- models/scrfd80k_500m_640.onnx topology.rs
-zig run tools/dataset/stamp_model_metadata.zig -- scrfd model.onnx
-zig run tools/dataset/stamp_model_metadata.zig -- eye_refiner model.onnx
+zig build --build-file tools/dataset/build.zig scrfd_topology -- models/scrfd80k_500m_640.onnx topology.rs
+zig build --build-file tools/dataset/build.zig stamp_model_metadata -- scrfd model.onnx
+zig build --build-file tools/dataset/build.zig stamp_model_metadata -- eye_refiner model.onnx
 
-zig test tools/dataset/onnx.zig
-zig test tools/dataset/scrfd_topology.zig
-zig test tools/dataset/stamp_model_metadata.zig
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=lib.onnx
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=export.scrfd_topology
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=export.stamp_model_metadata
 ```
 
 The topology generator preserves the executor's one-based slots, named weights, fused ReLUs
@@ -38,8 +65,8 @@ Re-stamping retains the existing `produced_by` field; a new exporter sets its ow
 including the optimizer state, without LibTorch or Python:
 
 ```sh
-zig run -O ReleaseFast tools/dataset/checkpoint.zig -- checkpoint.pth > checkpoint.json
-zig test tools/dataset/checkpoint.zig
+zig build --build-file tools/dataset/build.zig checkpoint -Doptimize=ReleaseFast -- checkpoint.pth > checkpoint.json
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=lib.checkpoint
 ```
 
 The importable `load` function returns dictionaries, lists, tuples, scalar metadata, tensor
@@ -69,11 +96,10 @@ parameters, non-finite outputs and tolerance failures leave an existing output u
 It prints checkpoint selection statistics and retains the CC BY 4.0 attribution.
 
 ```sh
-# Unix: link libc for the platform's dynamic loader. On Windows, omit -lc.
-zig run -O ReleaseFast -lc tools/dataset/export_eye_refiner.zig -- eye_refiner_val.pt out.onnx
-zig test tools/dataset/refiner.zig
-zig test tools/dataset/ort.zig
-zig test tools/dataset/export_eye_refiner.zig
+zig build --build-file tools/dataset/build.zig export_eye_refiner -Doptimize=ReleaseFast -- eye_refiner_val.pt out.onnx
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=lib.refiner
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=lib.ort
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=export.export_eye_refiner
 ```
 
 Set `ORT_DYLIB_PATH` to an ONNX Runtime library, as for the Rust parity tests, or pass
@@ -92,12 +118,12 @@ Python. This does not regenerate or replace the shipped model or its published c
 
 `image.zig` imports the Zig port of stb's active codecs (`vendor/stb.zig`, MIT/public domain)
 and reimplements OpenCV's fixed-point `resize` (INTER_LINEAR, INTER_AREA) and `warpAffine`.
-JPEG, PNG and BMP decoding and JPEG/PNG encoding need no C source, headers or libc. Tools
-that load ONNX Runtime still link `-lc` on Unix for the dynamic loader:
+JPEG, PNG and BMP decoding and JPEG/PNG encoding need no C source, headers or libc. build.zig
+links libc on Unix, which the tools that load ONNX Runtime need for the dynamic loader:
 
 ```sh
-zig run -O ReleaseFast -lc tools/dataset/detector_bench.zig -- coco <data> <models> <cache>
-zig test tools/dataset/image.zig
+zig build --build-file tools/dataset/build.zig detector_bench -Doptimize=ReleaseFast -- coco <data> <models> <cache>
+zig build --build-file tools/dataset/build.zig test -Dtest-filter=lib.image
 ```
 
 The port retains stb_image 2.30 / stb_image_write 1.16's scalar codec arithmetic from commit
@@ -146,9 +172,9 @@ BatchNorm in float32 as numpy did, keeps every weight's checkpoint name, and ref
 unless ONNX Runtime matches the unfolded forward pass (default tolerance `1e-4`).
 
 ```sh
-zig run -O ReleaseFast -lc tools/dataset/export_scrfd.zig -- epoch_100.pth scrfd.onnx
-zig run -O ReleaseFast -lc tools/dataset/scrfd_detect.zig -- epoch_100.pth <images> out.json
-zig run -O ReleaseFast -lc tools/dataset/eval_eye_error.zig -- epoch_100.pth <openimages> --thresh 0.02
+zig build --build-file tools/dataset/build.zig export_scrfd -Doptimize=ReleaseFast -- epoch_100.pth scrfd.onnx
+zig build --build-file tools/dataset/build.zig scrfd_detect -Doptimize=ReleaseFast -- epoch_100.pth <images> out.json
+zig build --build-file tools/dataset/build.zig eval_eye_error -Doptimize=ReleaseFast -- epoch_100.pth <openimages> --thresh 0.02
 ```
 
 Exported from `work_dirs/oi80k/epoch_100.pth`, all 120 weights are bit-identical to the shipped
@@ -172,8 +198,8 @@ capability 8.0+). No CUDA toolkit, cuDNN, Python or torch. CI regenerates the PT
 source and fails if the committed file differs.
 
 ```sh
-zig run -O ReleaseFast -lc tools/dataset/train_eye_refiner.zig -- --check
-zig run -O ReleaseFast -lc tools/dataset/train_eye_refiner.zig -- <openimages> --out eye_refiner.pt
+zig build --build-file tools/dataset/build.zig train_eye_refiner -Doptimize=ReleaseFast -- --check
+zig build --build-file tools/dataset/build.zig train_eye_refiner -Doptimize=ReleaseFast -- <openimages> --out eye_refiner.pt
 ```
 
 The recipe is the PyTorch original's: the same image-level validation split (Python's
@@ -216,8 +242,8 @@ resumed; it restarts. The shipped model is unchanged.
 the original pipeline). Their settings are its two recipes:
 
 ```sh
-zig run -O ReleaseFast -lc tools/dataset/train_scrfd.zig --     <openimages> <openimages>/labelv2_train_1988.txt --recipe curve --out work_dirs/curve_1988
-zig run -O ReleaseFast -lc tools/dataset/train_scrfd.zig --     <openimages> <openimages>/labelv2_train_all.txt --recipe 80k --out work_dirs/oi80k
+zig build --build-file tools/dataset/build.zig train_scrfd -Doptimize=ReleaseFast --     <openimages> <openimages>/labelv2_train_1988.txt --recipe curve --out work_dirs/curve_1988
+zig build --build-file tools/dataset/build.zig train_scrfd -Doptimize=ReleaseFast --     <openimages> <openimages>/labelv2_train_all.txt --recipe 80k --out work_dirs/oi80k
 ```
 
 `curve` is the label-count recipe (batch 8, 640 epochs, LR x0.1 at 440 and 544); `80k` is the
@@ -234,10 +260,10 @@ the embedded training PTX and creates a temporary checkpoint from the trainer's 
 initializer. It requires no dataset. For CPU-only checks see the [tools guide](../README.md#first-run).
 
 ```sh
-zig test tools/dataset/check_scrfd_grads.zig -O ReleaseSafe
+zig build --build-file tools/dataset/build.zig test-cuda -Dtest-filter=train.check_scrfd_grads -Doptimize=ReleaseSafe
 ```
 
-[The test](check_scrfd_grads.zig) runs two 128×128 inputs per batch, first with default
+[The test](train/check_scrfd_grads.zig) runs two 128×128 inputs per batch, first with default
 BatchNorm parameters and then with signed scales and nonzero offsets. It seeds all nine
 output heads with random derivatives and compares every trainable tensor against a scalar
 CPU backward pass with double-precision accumulation. The CPU uses saved forward values
@@ -253,7 +279,7 @@ CPU norm or peak. `rtol` is `1e-4`, except for BatchNorm scale gradients with ze
 (`3e-3`). In that case, a following depthwise convolution and normalization can nearly
 cancel the scale change, making the residual sensitive to float32 summation order.
 On failure, use the reported parameter name and index to locate the layer in
-[`scrfd_net.zig`](scrfd_net.zig). Check that the embedded PTX is current before
+[`scrfd_net.zig`](lib/scrfd_net.zig). Check that the embedded PTX is current before
 investigating a kernel.
 
 ### Reference comparisons

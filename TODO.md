@@ -27,7 +27,7 @@ faces; the shipped model's large-face recall turned out to be a lucky draw, and 
 (ZLNZ35) missed the gate by 0.01 points on large faces, but in a crop test on 600 fresh photos,
 at a threshold of 0.343 matched to shipped's false-positive rate, it halved missed group faces
 (182 -> 92) and portrait failures (10 -> 5, one of them new). Full record:
-`tools/dataset/HARD_NEGATIVES.md`.
+`tools/dataset/docs/HARD_NEGATIVES.md`.
 
 - [x] Full 100-epoch zoom run (`ZL_full_seed0`): matches shipped on every shipped-relative gate.
 - [x] Balanced negatives on top (`ZLN_full_seed0`), then zoom 0.35 (`ZLNZ35_full_seed0`): both

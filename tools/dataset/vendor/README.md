@@ -14,6 +14,6 @@ Use `../image.zig` for the allocator-owning RGB API and EXIF orientation. It sco
 thread-local allocator to each call, including cleanup; do not keep codec-owned pointers
 across allocator changes. The port compiles without C headers, a C compiler or libc.
 
-Run `zig test tools/dataset/image.zig` from the repository root. PNG output is lossless but
+Run `zig build --build-file tools/dataset/build.zig test -Dtest-filter=lib.image` from the repository root. PNG output is lossless but
 compressed bytes differ from the old writer; JPEG output may differ slightly due to floating
 point contraction. This scalar port has no hand-written SIMD kernels.
