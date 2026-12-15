@@ -1,8 +1,6 @@
 $ErrorActionPreference = 'Stop'
-$root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-$cache = Join-Path $root 'cache/verus'
-$verusDir = Join-Path $cache 'verus-x86-win'
-$verus = Join-Path $verusDir 'verus.exe'
+. (Join-Path $PSScriptRoot 'platform.ps1')
+$verus = Join-Path $verusDir $(if ($os -eq 'win') { 'verus.exe' } else { 'verus' })
 if (!(Test-Path $verus)) { throw 'Run tools/verus/setup.ps1 first' }
 
 function Update-SourceOnce([string] $source, [string] $before, [string] $after) {
@@ -35,7 +33,7 @@ $previousRustupHome = $env:RUSTUP_HOME
 $previousToolchain = $env:RUSTUP_TOOLCHAIN
 try {
     $env:RUSTUP_HOME = Join-Path $cache 'rustup'
-    $env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-msvc'
+    $env:RUSTUP_TOOLCHAIN = Get-VerusToolchain
     foreach ($name in $files.Keys) {
         & $verus --crate-type lib --no-cheating (Write-Wrapper $name (Join-Path $root $files[$name][0]))
         if ($LASTEXITCODE -ne 0) { throw "Production verification failed: $($files[$name][0])" }

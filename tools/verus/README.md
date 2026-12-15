@@ -61,19 +61,21 @@ These negative controls confirm that writers which miss output slots, or
 leave the interior, are rejected. Both runs use `--no-cheating`; there are no project axioms, assumed
 postconditions, or external function bodies in this pilot.
 
-## Run on Windows x64
+## Run
 
-Requires PowerShell, `rustup`, and network access for the first setup:
+Works on Windows, Linux and macOS, x64 or ARM64. Requires PowerShell (`pwsh` 7, or
+Windows PowerShell 5.1), `rustup`, and network access for the first setup:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/verus/setup.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/verus/check.ps1
+pwsh tools/verus/setup.ps1
+pwsh tools/verus/check.ps1
 cargo test --locked --manifest-path fcs-core/Cargo.toml
 cargo test --locked --manifest-path tools/safety/Cargo.toml --release miri_cpu_buffers
 ```
 
-Setup downloads official Verus `0.2026.12.13.c2ee748`, checks its pinned SHA-256,
-and installs its required Rust `1.100.1` in `cache/verus/rustup`. It restores the
+Setup downloads official Verus `0.2026.12.13.c2ee748` for the machine's platform,
+checks its pinned SHA-256, and installs the Rust toolchain that build records in its
+`version.json` (`1.100.1`) in `cache/verus/rustup`. It restores the
 calling process's Rust environment and does not change the application's
 toolchain or dependencies. CI runs these commands in
 [`.github/workflows/verus.yml`](../../.github/workflows/verus.yml).

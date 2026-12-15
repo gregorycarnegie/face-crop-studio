@@ -31,14 +31,18 @@ permissions:
 
 jobs:
   output-row:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
           path: cache/verus
-          key: verus-windows-${{ hashFiles('tools/verus/setup.ps1') }}
+          key: verus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verus/setup.ps1', 'tools/verus/platform.ps1') }}
       - name: Set up pinned Verus and isolated Rust toolchain
         shell: pwsh
         run: ./tools/verus/setup.ps1
