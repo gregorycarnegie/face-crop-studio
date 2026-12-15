@@ -46,9 +46,8 @@ version = "3.2.0"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
-# `missing_docs` is enabled in fcs-base, fcs-core and fcs-utils via crate attributes.
-# Keep it per-crate until the remaining workspace crates are documented;
-# CI's `-D warnings` enforces coverage for the opted-in libraries.
+# `missing_docs` is enabled in every library crate (not fcs-cli) via crate attributes.
+# CI's `-D warnings` turns any undocumented public item into a failure.
 
 [workspace.lints.clippy]
 # priority -1 so individual lint overrides added later win over the group.

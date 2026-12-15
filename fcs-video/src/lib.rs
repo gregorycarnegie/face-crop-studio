@@ -2,6 +2,8 @@
 //! fcs-video. The decode/scaling calls are adapted from Rudel's rudel-ffmpeg, itself adapted
 //! from ffmpeg-next and rsmpeg; see NOTICE.md.
 
+#![warn(missing_docs)]
+
 use std::{
     ffi::{CStr, CString, c_int},
     path::Path,
@@ -25,26 +27,37 @@ pub use select::{Selection, parse_time};
 /// Errors produced while opening, seeking, decoding, or parsing times for a video.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum VideoError {
+    /// An FFmpeg call failed; holds FFmpeg's message.
     #[error("FFmpeg: {0}")]
     Ffmpeg(String),
+    /// FFmpeg could not allocate a context, packet, frame or scaler.
     #[error("FFmpeg allocation failed")]
     AllocationFailed,
+    /// FFmpeg could not allocate the decoder context.
     #[error("FFmpeg decoder allocation failed")]
     DecoderAllocationFailed,
+    /// The path has a NUL byte, so it cannot be passed to FFmpeg.
     #[error("video path contains a NUL")]
     InteriorNul,
+    /// Off Unix, the path is not valid UTF-8, which FFmpeg's file names need there.
     #[error("video path is not valid UTF-8")]
     InvalidPath,
+    /// The decoder asked for more input after it had been flushed.
     #[error("FFmpeg requested input after end of stream")]
     UnexpectedAgainAfterEof,
+    /// A decoded frame has a zero or negative width or height.
     #[error("invalid video dimensions")]
     InvalidDimensions,
+    /// The frame has more pixels than the crate will decode.
     #[error("video frame is too large")]
     FrameTooLarge,
+    /// A converted frame's buffer does not match its dimensions.
     #[error("video frame size mismatch")]
     FrameSizeMismatch,
+    /// No frame at this time, in seconds: negative, not finite, past the end or never decoded.
     #[error("no frame at {0:.3} s")]
     NoFrameAt(f64),
+    /// A time argument could not be parsed; holds the text given.
     #[error("not a time: {0:?} (use seconds like 83.5, or a time like 1:23.5)")]
     InvalidTime(String),
 }
@@ -68,6 +81,7 @@ pub fn is_video_path(path: &Path) -> bool {
 
 /// One decoded picture, upright as the video is shown.
 pub struct Frame {
+    /// The picture, rotated by the stream's display matrix.
     pub image: RgbaImage,
     /// Seconds from the start of the video.
     pub time: f64,

@@ -78,6 +78,8 @@ pub type OrtStatusPtr = *mut OrtStatus;
 /// `ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT`, the only output element type this crate reads.
 pub const TENSOR_ELEMENT_FLOAT: c_int = 1;
 
+/// `OrtLoggingLevel`: the minimum severity ONNX Runtime logs.
+#[allow(missing_docs)] // variants mirror the header's names one for one
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrtLoggingLevel {
@@ -88,6 +90,8 @@ pub enum OrtLoggingLevel {
     Fatal = 4,
 }
 
+/// `OrtErrorCode`: the code inside a failed [`OrtStatus`].
+#[allow(missing_docs)] // variants mirror the header's names one for one
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrtErrorCode {
@@ -107,6 +111,7 @@ pub enum OrtErrorCode {
 
 /// Only the one variant this crate creates or reads is named; the tag is what
 /// matters at the ABI boundary.
+#[allow(missing_docs)] // variants mirror the header's names one for one
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorElementDataType {
@@ -114,6 +119,8 @@ pub enum TensorElementDataType {
     Float = 1,
 }
 
+/// `OrtAllocatorType`: how a memory info's allocator manages memory.
+#[allow(missing_docs)] // variants mirror the header's names one for one
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrtAllocatorType {
@@ -122,6 +129,8 @@ pub enum OrtAllocatorType {
     Arena = 1,
 }
 
+/// `OrtMemType`: which memory a tensor lives in.
+#[allow(missing_docs)] // variants mirror the header's names one for one
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrtMemType {
@@ -129,6 +138,8 @@ pub enum OrtMemType {
     Default = 0,
 }
 
+/// `GraphOptimizationLevel`: how far ONNX Runtime rewrites the graph before running it.
+#[allow(missing_docs)] // variants mirror the header's names one for one
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphOptimizationLevel {

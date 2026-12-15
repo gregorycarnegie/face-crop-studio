@@ -4,6 +4,8 @@
 //! source image path and desired output name, plus the previews and catalogs
 //! the GUI needs to let a user pick which columns to use.
 
+#![warn(missing_docs)]
+
 use anyhow::{Context, Result};
 use calamine::{Reader as _, open_workbook_auto};
 use std::path::Path;
