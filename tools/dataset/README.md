@@ -243,7 +243,9 @@ output heads with random derivatives and compares every trainable tensor against
 CPU backward pass with double-precision accumulation. The CPU uses saved forward values
 and statistics so both passes see the same activations. This isolates backpropagation.
 Use `train_scrfd --check CHECKPOINT` for forward and input parity. Loss construction and
-optimizer updates are outside the gradient test.
+optimizer updates are outside the gradient test. The loss gradients and the BatchNorm statistics
+merge have CPU tests in [`gpu/scrfd_loss.zig`](gpu/scrfd_loss.zig) and
+[`gpu/bn_stats.zig`](gpu/bn_stats.zig).
 
 A non-finite value fails immediately. Both the L2 norm and the largest absolute component
 of the difference must stay within `1e-5 + rtol * reference`, using the corresponding

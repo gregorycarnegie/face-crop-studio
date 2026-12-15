@@ -2,14 +2,31 @@
 
 Run commands from the repository root. Choose the checks for the component you changed. The CPU checks use synthetic inputs and work without a training dataset, NVIDIA driver or proof toolchain.
 
+## Running the checks
+
+From the repository root, use PowerShell 7.3 or newer, Zig 0.17.0 and Rust with Cargo. CI uses Rust 1.100.0. On Linux, install the libc development headers too.
+
+```powershell
+pwsh -NoProfile -File tools/check.ps1
+pwsh -NoProfile -File tools/check.ps1 -Cuda
+```
+
+The first command checks the application CUDA fingerprint, rebuilds the training PTX in temporary files and compares it with the checked-in artifacts, then runs the dataset, gradient comparator and Rust safety tests. It also type-checks the GPU tests without an NVIDIA driver.
+
+`-Cuda` also runs the SCRFD gradient comparisons and checks loss values and two SGD steps against independent calculations. It runs 11 single-batch epochs with the `80k` recipe, resumes from the epoch 10 checkpoint and compares the final weights and momentum with the uninterrupted run. The tests generate their own data. Use an NVIDIA GPU compatible with the embedded PTX and a driver that can load it.
+
+To opt into CUDA checks in GitHub Actions, provision a trusted self-hosted runner with the `fcs-cuda` label, the tools above and an NVIDIA driver. Set the repository variable `FCS_CUDA_CI` to `true` once the runner is ready. The CUDA job runs on pushes to `master` and manual runs on `master`. Pull requests use the hosted CPU checks. Leave the variable unset when there is no runner.
+
 ## First run
 
-For the dataset tools, use Zig 0.17.0. These tests cover image decoding, augmentation, anchor targets, checkpoint parsing, model initialization and iteration limits.
+For the dataset tools, use Zig 0.17.0. These tests cover image decoding, augmentation, anchor targets, checkpoint parsing, model initialization and iteration limits. The last two run the training kernels' loss gradients and BatchNorm statistics merge on the CPU: those parts live in [`scrfd_loss.zig`](dataset/gpu/scrfd_loss.zig) and [`bn_stats.zig`](dataset/gpu/bn_stats.zig), which the kernels import.
 
 ```sh
 zig version
 zig test tools/dataset/scrfd_augment.zig -O ReleaseSafe
 zig test tools/dataset/train_scrfd.zig -O ReleaseSafe
+zig test tools/dataset/gpu/scrfd_loss.zig
+zig test tools/dataset/gpu/bn_stats.zig
 ```
 
 For Rust CPU kernels and buffer handling, use the workspace Rust toolchain. [The safety crate](safety/src/lib.rs) exercises production layout, indexing, convolution and allocation code.
@@ -47,7 +64,7 @@ zig test tools/dataset/check_scrfd_grads.zig -O ReleaseSafe --test-filter "gradi
 ### Changing a training kernel
 
 1. Match the launch in [`scrfd_net.zig`](dataset/scrfd_net.zig) to the exported function in [`gpu/scrfd_kernels.zig`](dataset/gpu/scrfd_kernels.zig). Check argument order, tile sizes and handling of partially filled tiles. During backpropagation the first writer stores the gradient and later consumers add to it. The test fills intermediate gradients with NaNs to catch missed writes.
-2. Rebuild the embedded training PTX after changing a kernel or its [photometric operations](dataset/gpu/photometric.zig). The following command overwrites the generated file. To check reproducibility without changing it, direct `-femit-asm` to a temporary path and compare the two files.
+2. Rebuild the embedded training PTX after changing a kernel or one of the files it imports: [photometric operations](dataset/gpu/photometric.zig), [loss terms](dataset/gpu/scrfd_loss.zig) or [BatchNorm statistics](dataset/gpu/bn_stats.zig). Put new arithmetic that needs no GPU intrinsics in such a file, with CPU tests beside it. The following command overwrites the generated file. To check reproducibility without changing it, direct `-femit-asm` to a temporary path and compare the two files.
 3. Rerun the gradient test. For changes to input processing or the forward pass, also run the trainer's `--check` with a compatible checkpoint.
 
 ```sh

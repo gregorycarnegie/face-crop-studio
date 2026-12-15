@@ -716,7 +716,6 @@ $L__BB1_2:
 	mul.rn.f32 	%r79, %r16, 0f3F317218;
 	add.rn.f32 	%r80, %r79, %r77;
 	sub.rn.f32 	%r81, %r71, %r74;
-	add.s64 	%rd23, %rd4, %rd21;
 	sub.rn.f32 	%r82, %r74, %r71;
 	mul.rn.f32 	%r83, %r82, %r81;
 	mul.rn.f32 	%r84, %r81, %r83;
@@ -728,7 +727,6 @@ $L__BB1_2:
 	mul.rn.f32 	%r90, %r89, %r87;
 	sub.rn.f32 	%r91, %r84, %r90;
 	mul.rn.f32 	%r92, %r6, %r91;
-	st.global.b32 	[%rd23], %r92;
 	add.rn.f32 	%r93, %r75, %r79;
 	mul.rn.f32 	%r94, %r74, %r93;
 	mul.rn.f32 	%r95, %r74, %r94;
@@ -736,6 +734,8 @@ $L__BB1_2:
 	mul.rn.f32 	%r97, %r81, %r96;
 	sub.rn.f32 	%r98, %r97, %r95;
 	mul.rn.f32 	%r99, %r6, %r98;
+	add.s64 	%rd23, %rd4, %rd21;
+	st.global.b32 	[%rd23], %r92;
 	atom.global.add.f32 	%r100, [%rd5+4096], %r99;
 	atom.global.add.f32 	%r101, [%rd5+4108], %r74;
 $L__BB1_1:
@@ -807,14 +807,15 @@ $L__BB2_5:
 	mul.wide.u32 	%rd12, %r3, 4;
 	add.s64 	%rd13, %rd2, %rd12;
 	ld.global.b32 	%r42, [%rd13];
+	mul.rn.f32 	%r43, %r19, %r41;
 	mul.rn.f32 	%r24, %r42, 0fBFB8AA3B;
 	// begin inline asm
 	ex2.approx.ftz.f32 %r23, %r24;
 	// end inline asm
-	add.rn.f32 	%r43, %r23, 0f3F800000;
-	rcp.rn.f32 	%r44, %r43;
-	abs.f32 	%r45, %r42;
-	mul.rn.f32 	%r26, %r45, 0fBFB8AA3B;
+	add.rn.f32 	%r44, %r23, 0f3F800000;
+	rcp.rn.f32 	%r45, %r44;
+	abs.f32 	%r46, %r42;
+	mul.rn.f32 	%r26, %r46, 0fBFB8AA3B;
 	// begin inline asm
 	ex2.approx.ftz.f32 %r25, %r26;
 	// end inline asm
@@ -822,25 +823,24 @@ $L__BB2_5:
 	// begin inline asm
 	lg2.approx.ftz.f32 %r27, %r28;
 	// end inline asm
-	mul.rn.f32 	%r46, %r27, 0f3F317218;
-	max.f32 	%r47, %r42, 0f00000000;
-	add.rn.f32 	%r48, %r47, %r46;
-	add.s64 	%rd14, %rd3, %rd12;
-	mul.rn.f32 	%r49, %r19, %r41;
-	mul.rn.f32 	%r50, %r44, %r44;
-	mul.rn.f32 	%r51, %r44, %r50;
-	add.rn.f32 	%r52, %r44, %r44;
-	mul.rn.f32 	%r53, %r44, %r52;
-	mov.b32 	%r54, 0f3F800000;
-	sub.rn.f32 	%r55, %r54, %r44;
-	mul.rn.f32 	%r56, %r55, %r53;
-	mul.rn.f32 	%r57, %r48, %r56;
-	add.rn.f32 	%r58, %r51, %r57;
+	mul.rn.f32 	%r47, %r27, 0f3F317218;
+	max.f32 	%r48, %r42, 0f00000000;
+	add.rn.f32 	%r49, %r48, %r47;
+	mul.rn.f32 	%r50, %r43, %r49;
+	mul.rn.f32 	%r51, %r45, %r50;
+	mul.rn.f32 	%r83, %r45, %r51;
+	mul.rn.f32 	%r52, %r45, %r45;
+	mul.rn.f32 	%r53, %r45, %r52;
+	add.rn.f32 	%r54, %r45, %r45;
+	mul.rn.f32 	%r55, %r45, %r54;
+	mov.b32 	%r56, 0f3F800000;
+	sub.rn.f32 	%r57, %r56, %r45;
+	mul.rn.f32 	%r58, %r57, %r55;
 	mul.rn.f32 	%r59, %r49, %r58;
-	st.global.b32 	[%rd14], %r59;
-	mul.rn.f32 	%r60, %r49, %r48;
-	mul.rn.f32 	%r61, %r44, %r60;
-	mul.rn.f32 	%r83, %r44, %r61;
+	add.rn.f32 	%r60, %r53, %r59;
+	mul.rn.f32 	%r61, %r43, %r60;
+	add.s64 	%rd14, %rd3, %rd12;
+	st.global.b32 	[%rd14], %r61;
 $L__BB2_1:
 	// begin inline asm
 	shfl.sync.bfly.b32 %r62, %r83, 16, 31, 0xffffffff;
@@ -2157,15 +2157,15 @@ $L__BB14_6:
 	mul.lo.s32 	%r51, %r50, %r18;
 	add.s32 	%r52, %r51, %r18;
 	min.u32 	%r53, %r17, %r52;
-	sub.s32 	%r54, %r53, %r51;
-	cvt.rn.f32.u32 	%r55, %r54;
-	ld.global.b32 	%r56, [%rd34];
-	div.rn.f32 	%r57, %r56, %r55;
-	sub.rn.f32 	%r58, %r57, %r5;
-	ld.global.b32 	%r59, [%rd33];
-	mul.rn.f32 	%r60, %r58, %r55;
-	mul.rn.f32 	%r61, %r58, %r60;
-	add.rn.f32 	%r62, %r59, %r61;
+	ld.global.b32 	%r54, [%rd34];
+	ld.global.b32 	%r55, [%rd33];
+	sub.s32 	%r56, %r53, %r51;
+	cvt.rn.f32.u32 	%r57, %r56;
+	div.rn.f32 	%r58, %r54, %r57;
+	sub.rn.f32 	%r59, %r58, %r5;
+	mul.rn.f32 	%r60, %r59, %r57;
+	mul.rn.f32 	%r61, %r59, %r60;
+	add.rn.f32 	%r62, %r55, %r61;
 	add.rn.f32 	%r99, %r99, %r62;
 	add.s32 	%r98, %r98, 256;
 	add.s64 	%rd34, %rd34, 1024;

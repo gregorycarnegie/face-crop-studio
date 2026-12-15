@@ -11,6 +11,8 @@
 
 const block_size = 256;
 const photometric = @import("photometric.zig");
+const loss = @import("scrfd_loss.zig");
+const bn_stats = @import("bn_stats.zig");
 const tile_dim = 16;
 const eps: f32 = 1e-5; // nn.BatchNorm2d's default
 
@@ -63,20 +65,6 @@ inline fn blockReduce(smem: *addrspace(.shared) [block_size / 32]f32, tid: u32, 
     inline for (0..block_size / 32) |w| total += smem[w];
     barrier();
     return total;
-}
-
-fn exp(v: f32) f32 {
-    return asm ("ex2.approx.ftz.f32 %[r], %[x];"
-        : [r] "=f" (-> f32),
-        : [x] "f" (v * 1.4426950408889634),
-    );
-}
-
-fn log(v: f32) f32 {
-    return asm ("lg2.approx.ftz.f32 %[r], %[x];"
-        : [r] "=f" (-> f32),
-        : [x] "f" (v),
-    ) * 0.6931471805599453;
 }
 
 const Conv = extern struct { n: u32, cin: u32, h: u32, w: u32, cout: u32, oh: u32, ow: u32, k: u32, stride: u32, pad: u32, groups: u32 };
@@ -174,7 +162,7 @@ export fn conv1x1_fwd_stats(n: u32, cin: u32, cout: u32, hw: u32, x: [*]const f3
             m2 += d * d;
         }
     }
-    const st: FwdStats = .{ .partial_sum = partial_sum, .partial_m2 = partial_m2, .at = b * ((hw + gemm_n - 1) / gemm_n) + @workGroupId(0), .parts = parts };
+    const st: FwdStats = .{ .partial_sum = partial_sum, .partial_m2 = partial_m2, .at = b * bn_stats.splits(hw, gemm_n) + @workGroupId(0), .parts = parts };
     st.write(co, co < cout and tx == 0, total, halfWarpReduce(m2));
 }
 
@@ -225,7 +213,7 @@ export fn conv1x1_bwd_data_stats(n: u32, cin: u32, cout: u32, hw: u32, dy: [*]co
     const ci = ci_base + ty;
     const b = @workGroupId(2);
     if (b >= n) return;
-    const bn: BnSums = .{ .z = z + b * cin * hw, .mean = mean, .variance = variance, .bn_scale = bn_scale, .beta = beta, .partial_b = partial_b, .partial_g = partial_g, .at = b * ((hw + gemm_n - 1) / gemm_n) + @workGroupId(0), .parts = parts };
+    const bn: BnSums = .{ .z = z + b * cin * hw, .mean = mean, .variance = variance, .bn_scale = bn_scale, .beta = beta, .partial_b = partial_b, .partial_g = partial_g, .at = b * bn_stats.splits(hw, gemm_n) + @workGroupId(0), .parts = parts };
     const ch = bn.channel(@min(ci, cin - 1)); // in range: the result is unused past cin
     var sb: f32 = 0;
     var sg: f32 = 0;
@@ -559,7 +547,7 @@ export fn conv1x1_fwd_tiled_stats(n: u32, cin: u32, cout: u32, hw: u32, x: [*]co
     @setEvalBranchQuota(4000); // gemmTile's epilogue sums
     const b = @workGroupId(2);
     if (b >= n) return;
-    const st: FwdStats = .{ .partial_sum = partial_sum, .partial_m2 = partial_m2, .at = b * ((hw + gemm_n - 1) / gemm_n) + @workGroupId(0), .parts = parts };
+    const st: FwdStats = .{ .partial_sum = partial_sum, .partial_m2 = partial_m2, .at = b * bn_stats.splits(hw, gemm_n) + @workGroupId(0), .parts = parts };
     gemmTile(false, false, cout, cin, hw, wt, x + b * cin * hw, y + b * cout * hw, bias, mean, scale, beta, &S.as, &S.bs, &S.nc, null, st);
 }
 
@@ -592,7 +580,7 @@ export fn conv1x1_bwd_data_tiled_stats(n: u32, cin: u32, cout: u32, hw: u32, dy:
     @setEvalBranchQuota(4000); // gemmTile's epilogue sums
     const b = @workGroupId(2);
     if (b >= n) return;
-    const bn: BnSums = .{ .z = z + b * cin * hw, .mean = mean, .variance = variance, .bn_scale = bn_scale, .beta = beta, .partial_b = partial_b, .partial_g = partial_g, .at = b * ((hw + gemm_n - 1) / gemm_n) + @workGroupId(0), .parts = parts };
+    const bn: BnSums = .{ .z = z + b * cin * hw, .mean = mean, .variance = variance, .bn_scale = bn_scale, .beta = beta, .partial_b = partial_b, .partial_g = partial_g, .at = b * bn_stats.splits(hw, gemm_n) + @workGroupId(0), .parts = parts };
     gemmTile(true, false, cin, cout, hw, wt, dy + b * cout * hw, dx + b * cin * hw, null, null, null, null, &S.as, &S.bs, &S.nc, bn, null);
 }
 
@@ -1585,10 +1573,10 @@ export fn bias_bwd_finish(parts: u32, partial: [*]const f32, out: [*]f32) callco
 const Chunk = struct { first: u32, last: u32, plane: u32 };
 
 inline fn chunkOf(c: u32, hw: u32, chunk: u32) Chunk {
-    const splits = (hw + chunk - 1) / chunk;
+    const splits = bn_stats.splits(hw, chunk);
     const part = @workGroupId(0);
-    const first = (part % splits) * chunk;
-    return .{ .first = first, .last = @min(hw, first + chunk), .plane = ((part / splits) * c + @workGroupId(1)) * hw };
+    const s = bn_stats.span(part, splits, hw, chunk);
+    return .{ .first = s.first, .last = s.last, .plane = ((part / splits) * c + @workGroupId(1)) * hw };
 }
 
 inline fn sumPartials(smem: *addrspace(.shared) [block_size / 32]f32, tid: u32, partial: [*]const f32, parts: u32) f32 {
@@ -1678,16 +1666,14 @@ export fn bn_stats_finish(parts: u32, hw: u32, chunk: u32, m: f32, partial_sum: 
     const tid = @workItemId(0);
     const ch = @workGroupId(0);
     const mu = sumPartials(&S.smem, tid, partial_sum, parts) / m;
-    const splits = (hw + chunk - 1) / chunk;
+    const splits = bn_stats.splits(hw, chunk);
     const sums = partial_sum + ch * parts;
     const m2s = partial_m2 + ch * parts;
     var q: f32 = 0;
     var p = tid;
     while (p < parts) : (p += block_size) {
-        const first = (p % splits) * chunk;
-        const n: f32 = @floatFromInt(@min(hw, first + chunk) - first);
-        const d = sums[p] / n - mu;
-        q += m2s[p] + n * d * d;
+        const s = bn_stats.span(p, splits, hw, chunk);
+        q += bn_stats.mergeTerm(sums[p], m2s[p], @floatFromInt(s.last - s.first), mu);
     }
     const total_sq = blockReduce(&S.smem, tid, q);
     if (tid == 0) {
@@ -1854,15 +1840,6 @@ pub const stat_box = slots + 1;
 pub const stat_kps = slots + 2;
 pub const stat_weight = slots + 3;
 
-fn sigmoid(x: f32) f32 {
-    return 1 / (1 + exp(-x));
-}
-
-/// binary_cross_entropy_with_logits(x, t), the stable form.
-fn bce(x: f32, t: f32) f32 {
-    return @max(x, 0) - x * t + log(1 + exp(-@abs(x)));
-}
-
 /// Quality Focal Loss for every anchor of one level as a negative (target score 0), weighted
 /// by its label weight (0 for ignored anchors) over `samples`; overwrites the class gradient.
 /// Uses shared-memory block reduction so each 256-thread block issues only 1 global atomicAdd.
@@ -1879,11 +1856,9 @@ export fn qfl_negative(n: u32, h: u32, w: u32, level_offset: u32, anchors: u32, 
         const a = (i / (w * h)) % 2;
         const b = i / (w * h * 2);
         const lw: f32 = @floatFromInt(label_weight[b * anchors + level_offset + (y * w + x) * 2 + a]);
-        const logit = cls[i];
-        const s = sigmoid(logit);
-        const sp = log(1 + exp(-@abs(logit))) + @max(logit, 0); // softplus = BCE(x, 0)
-        grad[i] = lw * inv_samples * (s * s * s + 2 * s * s * (1 - s) * sp);
-        term = lw * inv_samples * sp * s * s;
+        const q = loss.qflNegative(cls[i], lw * inv_samples);
+        grad[i] = q.grad;
+        term = q.loss;
     }
     const reduced = blockReduce(&S.smem, tid, term);
     if (tid == 0) add(&stats[@workGroupId(0) % slots], reduced);
@@ -1906,15 +1881,6 @@ fn decode(p: Positive, h: u32, w: u32, stride: f32, reg: [*]const f32) Decoded {
     };
 }
 
-/// bbox_overlaps(is_aligned, eps 1e-6).
-fn iou(a: [4]f32, b: [4]f32) f32 {
-    const ww = @max(@min(a[2], b[2]) - @max(a[0], b[0]), 0);
-    const hh = @max(@min(a[3], b[3]) - @max(a[1], b[1]), 0);
-    const inter = ww * hh;
-    const un = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter;
-    return inter / @max(un, 1e-6);
-}
-
 /// Pass 1 over one level's positives: Quality Focal Loss with the IoU of the (detached)
 /// decoded box as target, overwriting the class gradient, and each positive's score (detached
 /// sigmoid) into the normaliser the box and keypoint losses divide by.
@@ -1922,60 +1888,11 @@ export fn positives_cls(count: u32, positives: [*]const Positive, level: u32, h:
     const i = index();
     if (i >= count or positives[i].level != level) return;
     const dcd = decode(positives[i], h, w, stride, reg);
-    const t = iou(dcd.pred, dcd.target);
-    const logit = cls[dcd.cls_at];
-    const s = sigmoid(logit);
-    const loss = bce(logit, t);
-    const gap = t - s;
-    cls_grad[dcd.cls_at] = inv_samples * ((s - t) * gap * gap - 2 * loss * gap * s * (1 - s));
-    // The negative pass already counted this anchor as a negative; QFL replaces that term.
-    const negative = (log(1 + exp(-@abs(logit))) + @max(logit, 0)) * s * s;
-    add(&stats[stat_pos_cls], inv_samples * (loss * gap * gap - negative));
-    add(&stats[stat_weight], s);
-}
-
-/// DIoU loss (eps 1e-6) and its gradient with respect to the predicted box corners.
-fn diou(p: [4]f32, g: [4]f32, grad: *[4]f32) f32 {
-    const e: f32 = 1e-6;
-    const ow = @min(p[2], g[2]) - @max(p[0], g[0]);
-    const oh = @min(p[3], g[3]) - @max(p[1], g[1]);
-    const iw = @max(ow, 0);
-    const ih = @max(oh, 0);
-    const overlap = iw * ih;
-    const pw = p[2] - p[0];
-    const ph = p[3] - p[1];
-    const un = pw * ph + (g[2] - g[0]) * (g[3] - g[1]) - overlap + e;
-    const cw = @max(@max(p[2], g[2]) - @min(p[0], g[0]), 0);
-    const ch = @max(@max(p[3], g[3]) - @min(p[1], g[1]), 0);
-    const c2 = cw * cw + ch * ch + e;
-    const dx = (g[0] + g[2]) - (p[0] + p[2]);
-    const dy = (g[1] + g[3]) - (p[1] + p[3]);
-    const rho2 = dx * dx / 4 + dy * dy / 4;
-    // Overlap and enclosure edges move with whichever side binds the max/min.
-    const d_ow = [4]f32{ if (ow > 0 and p[0] > g[0]) -1 else 0, 0, if (ow > 0 and p[2] < g[2]) 1 else 0, 0 };
-    const d_oh = [4]f32{ 0, if (oh > 0 and p[1] > g[1]) -1 else 0, 0, if (oh > 0 and p[3] < g[3]) 1 else 0 };
-    const d_ap = [4]f32{ -ph, -pw, ph, pw };
-    const d_cw = [4]f32{ if (p[0] < g[0]) -1 else 0, 0, if (p[2] > g[2]) 1 else 0, 0 };
-    const d_ch = [4]f32{ 0, if (p[1] < g[1]) -1 else 0, 0, if (p[3] > g[3]) 1 else 0 };
-    const d_rho = [4]f32{ -dx / 2, -dy / 2, -dx / 2, -dy / 2 };
-    for (0..4) |k| {
-        const d_overlap = d_ow[k] * ih + iw * d_oh[k];
-        const d_union = d_ap[k] - d_overlap;
-        const d_iou = (d_overlap * un - overlap * d_union) / (un * un);
-        const d_c2 = 2 * cw * d_cw[k] + 2 * ch * d_ch[k];
-        grad[k] = -d_iou + (d_rho[k] * c2 - rho2 * d_c2) / (c2 * c2);
-    }
-    return 1 - (overlap / un - rho2 / c2);
-}
-
-fn smoothL1(diff: f32, beta: f32, grad: *f32) f32 {
-    const a = @abs(diff);
-    if (a < beta) {
-        grad.* = diff / beta;
-        return 0.5 * a * a / beta;
-    }
-    grad.* = if (diff > 0) 1 else -1;
-    return a - 0.5 * beta;
+    const t = loss.iou(dcd.pred, dcd.target);
+    const q = loss.qflPositive(cls[dcd.cls_at], t, inv_samples);
+    cls_grad[dcd.cls_at] = q.grad;
+    add(&stats[stat_pos_cls], q.loss);
+    add(&stats[stat_weight], q.score);
 }
 
 /// Pass 2: DIoU (weight 2) and keypoint smooth-L1 (beta 1/9, weight 0.1) losses, each weighted
@@ -1988,9 +1905,9 @@ export fn positives_box_kps(count: u32, positives: [*]const Positive, level: u32
     const avg = stats[stat_weight];
     if (!(avg > 0)) return;
     const dcd = decode(p, h, w, stride, reg);
-    const s = sigmoid(cls[dcd.cls_at]);
+    const s = loss.sigmoid(cls[dcd.cls_at]);
     var g: [4]f32 = undefined;
-    const box_loss = diou(dcd.pred, dcd.target, &g);
+    const box_loss = loss.diou(dcd.pred, dcd.target, &g);
     const k_box = 2 * s / avg;
     const plane = h * w;
     // pred corners: x1 = cx - d0, y1 = cy - d1, x2 = cx + d2, y2 = cy + d3.
@@ -2005,7 +1922,7 @@ export fn positives_box_kps(count: u32, positives: [*]const Positive, level: u32
     for (0..10) |j| {
         const target = p.kps[j] / stride - dcd.centre[j % 2];
         var gj: f32 = undefined;
-        kps_loss += smoothL1(kps[kps_at + j * plane] - target, 1.0 / 9.0, &gj);
+        kps_loss += loss.smoothL1(kps[kps_at + j * plane] - target, 1.0 / 9.0, &gj);
         kps_grad[kps_at + j * plane] = gj * k_kps;
     }
     add(&stats[stat_kps], kps_loss * k_kps);

@@ -70,42 +70,31 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Check embedded CUDA Rust artifacts
-        run: zig run tools/cuda/build_kernels.zig -- --check
-      - name: Test native dataset model tools
-        run: |
-          zig test tools/dataset/onnx.zig
-          zig test tools/dataset/scrfd_topology.zig
-          zig test tools/dataset/stamp_model_metadata.zig
-          zig test tools/dataset/checkpoint.zig
-          zig test tools/dataset/refiner.zig
-          zig test tools/dataset/ort.zig
-          zig test tools/dataset/export_eye_refiner.zig
-          zig test tools/dataset/compare_detectors.zig
-          zig test tools/dataset/image.zig
-          zig test -lc tools/dataset/detector_bench.zig
-          zig test -lc tools/dataset/detector_gate.zig
-          zig test -lc tools/dataset/large_face_diag.zig
-          zig test -lc tools/dataset/eval_refiner_vs_yunet.zig
-          zig test -lc tools/dataset/refiner_contact_sheet.zig
-          zig test -lc tools/dataset/make_accuracy_fixtures.zig
-          zig test tools/dataset/scrfd.zig
-          zig test tools/dataset/export_scrfd.zig
-          zig test -lc tools/dataset/scrfd_detect.zig
-          zig test -lc tools/dataset/eval_eye_error.zig
-          zig test -lc tools/dataset/train_eye_refiner.zig
-          zig test tools/dataset/scrfd_targets.zig
-          zig test tools/dataset/scrfd_augment.zig
-          zig test tools/dataset/scrfd_net.zig
-          zig test -lc tools/dataset/train_scrfd.zig
-          zig test tools/dataset/oi_negatives.zig
-      - name: Check the committed PTX matches its Zig kernels
-        run: |
-          zig build-obj -target nvptx64-cuda -mcpu=sm_80 -O ReleaseFast tools/dataset/gpu/refiner_kernels.zig \
-            -fno-emit-bin -femit-asm=tools/dataset/gpu/refiner_kernels.ptx
-          zig build-obj -target nvptx64-cuda -mcpu=sm_80 -O ReleaseFast tools/dataset/gpu/scrfd_kernels.zig \
-            -fno-emit-bin -femit-asm=tools/dataset/gpu/scrfd_kernels.ptx
-          git diff --exit-code -- tools/dataset/gpu/refiner_kernels.ptx tools/dataset/gpu/scrfd_kernels.ptx
+      - name: Install Rust for the safety tests
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - name: Test developer tools and verify CUDA artifacts
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        run: ./tools/check.ps1
+
+  cuda-training:
+    name: SCRFD CUDA regression tests
+    # Only run trusted master revisions on a provisioned NVIDIA runner.
+    if: >-
+      vars.FCS_CUDA_CI == 'true' && github.ref == 'refs/heads/master' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, fcs-cuda]
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check training and checkpoint continuation
+        shell: pwsh
+        run: ./tools/check.ps1 -Cuda
 
   models:
     name: Prepare Models
