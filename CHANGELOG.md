@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-18
+
+### Changed
+
+- The desktop app's About box has a layout of its own: the app icon, wordmark and version centred
+  at the top, the description and Qt licence notice beneath, and its buttons on a darker strip.
+  It was the generic question dialog before, a title over a left-aligned paragraph.
+- Dependencies: walkdir 3.1, calamine 0.40, rusqlite 0.44, wide 1.8 (which drops safe_arch),
+  zip 9.10, and patch updates to env_logger, serde, serde_json and cc. vstd and the Verus
+  verifier move to the 2026-12-13 release, which needs Rust 1.100.1 for the proof check only.
+
+### Fixed
+
+- In the desktop app's queue, a video frame's row now reads `clip.mp4 · 1:23.500`. Its stand-in
+  name (`clip_t00-01-23.500_f002505.mp4`) put the time mid-string, where the row's middle
+  elision hid it, so frames of one video looked alike.
+
 ## [3.2.0] - 2026-12-05
 
 ### Added
@@ -2835,7 +2852,8 @@ First public release. Windows release binaries (`fcs-cli.exe`, `fcs-gui.exe`).
 
 [#4]: https://github.com/gregorycarnegie/face-crop-studio/issues/4
 
-[Unreleased]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.2.0...HEAD
+[Unreleased]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.3.0...HEAD
+[3.3.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/gregorycarnegie/face-crop-studio/compare/v2.4.0...v3.0.0
