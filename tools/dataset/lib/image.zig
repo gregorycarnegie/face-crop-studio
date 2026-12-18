@@ -100,7 +100,7 @@ pub fn exifOrientation(data: []const u8) u16 {
         if (len < 2 or i + 2 + len > data.len) return 1;
         const segment = data[i + 4 .. i + 2 + len];
         if (marker == 0xE1 and segment.len >= 14 and std.mem.eql(u8, segment[0..6], "Exif\x00\x00")) return tiffOrientation(segment[6..]);
-        i += 2 + len;
+        i += 2 + @as(usize, len); // in u16, a 65,534+ byte segment overflowed
     }
     return 1;
 }
@@ -746,6 +746,14 @@ test "EXIF orientation: tag read from either byte order, and pixels turned as Op
     const jpeg = [_]u8{ 0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22 } ++ "Exif\x00\x00".* ++ [_]u8{ 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0 } ++ [_]u8{ 0xFF, 0xD9 };
     try std.testing.expectEqual(@as(u16, 6), exifOrientation(&jpeg));
     try std.testing.expectEqual(@as(u16, 1), exifOrientation(&.{ 0xFF, 0xD8, 0xFF, 0xD9 }));
+    // A maximum-length APP2 segment (0xFFFF) before the EXIF one: skipping it must not overflow.
+    const big = try gpa.alloc(u8, 4 + 0xFFFF - 2 + jpeg.len);
+    defer gpa.free(big);
+    @memset(big, 0);
+    big[0..4].* = .{ 0xFF, 0xD8, 0xFF, 0xE2 };
+    big[4..6].* = .{ 0xFF, 0xFF };
+    @memcpy(big[2 + 2 + 0xFFFF ..], jpeg[2..]);
+    try std.testing.expectEqual(@as(u16, 6), exifOrientation(big));
     // 2x1 image [A B]; orientation 6 (rotate 90 clockwise) gives a 1x2 column [A; B].
     const src = try Image.init(gpa, 2, 1);
     defer src.deinit(gpa);
