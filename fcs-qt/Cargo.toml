@@ -2,6 +2,8 @@
 name = "fcs-qt"
 version = "0.1.0"
 edition = "2024"
+# Mirrors the root's rust-version: standalone, so it cannot inherit it.
+rust-version = "1.100"
 publish = false
 license = "MIT OR Apache-2.0"
 description = "Face Crop Studio — Qt Quick desktop app (Qt Bridge for Rust)."
