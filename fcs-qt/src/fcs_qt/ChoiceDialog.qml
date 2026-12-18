@@ -10,6 +10,9 @@ Dialog {
 
     property string message
     property var choices: []
+    // Set (e.g. Theme.bg1) to draw the buttons on a darker strip, as the About box does.
+    property color footerColor: "transparent"
+    readonly property bool footerStrip: footerColor.a > 0
     signal chosen(string value)
 
     anchors.centerIn: Overlay.overlay
@@ -36,6 +39,22 @@ Dialog {
         color: Theme.surface
         border.width: 1
         border.color: Theme.rule
+
+        // The strip sits in the background, inside the border, so the footer's buttons stay
+        // where they are and the rounded corners keep their outline.
+        Rectangle {
+            visible: root.footerStrip
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.margins: 1
+            height: root.footer ? root.footer.height : 0
+            color: root.footerColor
+            bottomLeftRadius: parent.radius - 1
+            bottomRightRadius: parent.radius - 1
+
+            Rectangle { width: parent.width; height: 1; color: Theme.rule }
+        }
     }
 
     // The title is drawn below, with the message; the style's own header bar would repeat it.
@@ -75,7 +94,8 @@ Dialog {
             delegate: AppButton {
                 required property var modelData
                 required property int index
-                Layout.bottomMargin: root.padding
+                Layout.topMargin: root.footerStrip ? root.padding - 4 : 0
+                Layout.bottomMargin: root.footerStrip ? root.padding - 4 : root.padding
                 Layout.rightMargin: index === root.choices.length - 1 ? root.padding : 0
                 variant: modelData.variant ?? "secondary"
                 text: modelData.label

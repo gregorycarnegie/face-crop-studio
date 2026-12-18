@@ -116,9 +116,65 @@ Rectangle {
     ChoiceDialog {
         id: aboutDialog
         title: qsTr("Face Crop Studio %1").arg(Studio.version)
-        message: qsTr("Face Crop Studio uses a neural network to detect faces and automatically crop portraits at scale. Detection runs on this computer; nothing is uploaded.")
-            + "\n\n" + (Qt.platform.os === "osx" ? qsTr("The macOS app is a preview: it has not been checked on a real Mac yet.") + " " : "")
-            + qsTr("Face Crop Studio uses Qt %1 under the GNU LGPL v3; the licence notices ship beside the program.").arg(Studio.qtVersion)
+        topPadding: 30
+        footerColor: Theme.bg1
+
+        // Centred, as an About box is: icon, wordmark and version first, the small print last.
+        contentItem: Column {
+            width: aboutDialog.availableWidth
+            spacing: 4
+
+            Image {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 88
+                height: 88
+                source: "image://fcs/app/icon"
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+                mipmap: true
+                Accessible.ignored: true
+            }
+            Item { width: 1; height: 10 }
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: "Face<font color=\"%1\">Crop</font> Studio".arg(Theme.accent)
+                textFormat: Text.StyledText
+                color: Theme.ink
+                font.pixelSize: Theme.display
+                font.weight: Font.DemiBold
+                Accessible.role: Accessible.Heading
+                Accessible.name: aboutDialog.title
+            }
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: qsTr("Version %1").arg(Studio.version)
+                color: Theme.ink2
+                font.pixelSize: Theme.body
+            }
+            Item { width: 1; height: 14 }
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: qsTr("Face Crop Studio uses a neural network to detect faces and automatically crop portraits at scale. Detection runs on this computer; nothing is uploaded.")
+                color: Theme.ink2
+                font.pixelSize: Theme.body
+                lineHeight: 1.3
+                wrapMode: Text.Wrap
+            }
+            Item { width: 1; height: 10 }
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: (Qt.platform.os === "osx" ? qsTr("The macOS app is a preview: it has not been checked on a real Mac yet.") + "\n" : "")
+                    + qsTr("Face Crop Studio uses Qt %1 under the GNU LGPL v3; the licence notices ship beside the program.").arg(Studio.qtVersion)
+                color: Theme.ink3
+                font.pixelSize: Theme.caption
+                lineHeight: 1.3
+                wrapMode: Text.Wrap
+            }
+        }
         choices: [
             { value: "close", label: qsTr("Close"), variant: "primary" },
             { value: "website", label: qsTr("facecropstudio.com"), variant: "ghost" }
