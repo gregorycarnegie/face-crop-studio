@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The DNG decoder's tile placement, lossless-JPEG reconstruction, Huffman decoding and TIFF
+  integer reads, and the sharpness score's Laplacian, are now machine-checked by Verus. The
+  sharpness variance is computed from an exact integer numerator, so it can no longer come out
+  negative from rounding. A lossless DNG whose Huffman table is malformed is now refused with an
+  error instead of being decoded into garbage.
+- Dependencies: libheif-rs 3.1 and cc 1.15.
+
+### Fixed
+
+- DNGs whose active area starts on an odd row or column loaded magenta. The colour filter
+  pattern is now aligned to the active area.
+- Linear DNGs that failed to load now decode: 8-bit lossless-JPEG tiles, as in Adobe's
+  reduced-size exports, and lossy DNGs (baseline-JPEG tiles).
+
 ## [3.3.0] - 2026-12-18
 
 ### Changed

@@ -5,7 +5,8 @@
 //! Only the pixels and the tags imagepipe needs are read here; colour stays imagepipe's.
 //! Every read is bounds-checked: the file is untrusted input.
 
-use super::tiles;
+use super::huffman::{Bits, Huffman};
+use super::{tiff_reads, tiles};
 use rawloader::{CFA, Orientation, RawImage, RawImageData};
 
 const LINEAR_RAW: u32 = 34892;
@@ -323,21 +324,11 @@ impl<'a> Tiff<'a> {
     }
 
     fn u16_at(&self, at: usize) -> Option<u16> {
-        let b: [u8; 2] = self.bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
-        Some(if self.little {
-            u16::from_le_bytes(b)
-        } else {
-            u16::from_be_bytes(b)
-        })
+        tiff_reads::word(self.bytes, at, 2, self.little).map(|v| v as u16)
     }
 
     fn u32_at(&self, at: usize) -> Option<u32> {
-        let b: [u8; 4] = self.bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        Some(if self.little {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        })
+        tiff_reads::word(self.bytes, at, 4, self.little)
     }
 
     fn ifd(&self, at: usize) -> Result<Ifd, String> {
@@ -345,67 +336,65 @@ impl<'a> Tiff<'a> {
         let n = self.u16_at(at).ok_or_else(bad)? as usize;
         (0..n)
             .map(|i| {
-                let e = at + 2 + i * 12;
+                // Saturating: a directory near usize::MAX is refused by the reads, not wrapped.
+                let e = at.saturating_add(2 + i * 12);
                 Ok(Entry {
                     tag: self.u16_at(e).ok_or_else(bad)?,
-                    kind: self.u16_at(e + 2).ok_or_else(bad)?,
-                    count: self.u32_at(e + 4).ok_or_else(bad)? as usize,
-                    field: e + 8,
+                    kind: self.u16_at(e.saturating_add(2)).ok_or_else(bad)?,
+                    count: self.u32_at(e.saturating_add(4)).ok_or_else(bad)? as usize,
+                    field: e.saturating_add(8),
                 })
             })
             .collect::<Result<_, _>>()
             .map(Ifd)
     }
 
-    /// A numeric tag's values; `None` when the tag is absent.
+    /// A numeric tag's values; `None` when the tag is absent. The verified `tiff_reads`
+    /// does every read; this only reinterprets its words by the tag's type.
     fn get(&self, ifd: &Ifd, tag: u16) -> Result<Option<Vec<f64>>, String> {
         let Some(e) = ifd.find(tag) else {
             return Ok(None);
         };
         let bad = || format!("DNG tag {tag} lies outside the file");
-        let size = match e.kind {
-            1 | 2 | 6 | 7 => 1usize,
-            3 | 8 => 2,
-            4 | 9 | 11 => 4,
-            5 | 10 | 12 => 8,
+        // Word width, and words per value: rationals and doubles are two 32-bit words.
+        let (width, per_value) = match e.kind {
+            1 | 2 | 6 | 7 => (1usize, 1usize),
+            3 | 8 => (2, 1),
+            4 | 9 | 11 => (4, 1),
+            5 | 10 | 12 => (4, 2),
             k => return Err(format!("DNG tag {tag} has unknown type {k}")),
         };
-        let len = size.checked_mul(e.count).ok_or_else(bad)?;
-        let start = if len <= 4 {
+        let n = e.count.checked_mul(per_value).ok_or_else(bad)?;
+        let start = if n.checked_mul(width).ok_or_else(bad)? <= 4 {
             e.field
         } else {
             self.u32_at(e.field).ok_or_else(bad)? as usize
         };
-        start
-            .checked_add(len)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(bad)?;
-        let values = (0..e.count).map(|i| {
-            let at = start + i * size;
-            // In range: the whole span was checked above.
-            let u16v = || self.u16_at(at).unwrap_or(0);
-            let u32v = |at| self.u32_at(at).unwrap_or(0);
-            match e.kind {
-                1 | 2 | 7 => f64::from(self.bytes[at]),
-                6 => f64::from(self.bytes[at] as i8),
-                3 => f64::from(u16v()),
-                8 => f64::from(u16v() as i16),
-                4 => f64::from(u32v(at)),
-                9 => f64::from(u32v(at) as i32),
-                11 => f64::from(f32::from_bits(u32v(at))),
-                5 => f64::from(u32v(at)) / f64::from(u32v(at + 4)),
-                10 => f64::from(u32v(at) as i32) / f64::from(u32v(at + 4) as i32),
-                _ => {
-                    let b: [u8; 8] = self.bytes[at..at + 8].try_into().unwrap_or_default();
-                    if self.little {
-                        f64::from_le_bytes(b)
+        let w = tiff_reads::words(self.bytes, start, width, n, self.little).ok_or_else(bad)?;
+        let pairs = w.as_chunks::<2>().0.iter();
+        let values: Vec<f64> = match e.kind {
+            1 | 2 | 3 | 4 | 7 => w.iter().map(|&v| f64::from(v)).collect(),
+            6 => w.iter().map(|&v| f64::from(v as u8 as i8)).collect(),
+            8 => w.iter().map(|&v| f64::from(v as u16 as i16)).collect(),
+            9 => w.iter().map(|&v| f64::from(v as i32)).collect(),
+            11 => w.iter().map(|&v| f64::from(f32::from_bits(v))).collect(),
+            5 => pairs.map(|p| f64::from(p[0]) / f64::from(p[1])).collect(),
+            10 => pairs
+                .map(|p| f64::from(p[0] as i32) / f64::from(p[1] as i32))
+                .collect(),
+            _ => pairs
+                .map(|p| {
+                    // The first word holds the low half in little-endian files, the high in big.
+                    let (low, high) = if self.little {
+                        (p[0], p[1])
                     } else {
-                        f64::from_be_bytes(b)
-                    }
-                }
-            }
-        });
-        Ok(Some(values.collect()))
+                        (p[1], p[0])
+                    };
+                    f64::from_bits(u64::from(high) << 32 | u64::from(low))
+                })
+                .collect(),
+        };
+        Ok(Some(values))
     }
 
     fn need(&self, ifd: &Ifd, tag: u16) -> Result<Vec<f64>, String> {
@@ -471,7 +460,10 @@ fn decode_lossless_jpeg(data: &[u8], expected: usize) -> Result<Vec<u16>, String
                         let slot = tables
                             .get_mut(usize::from(class_id & 15))
                             .ok_or("lossless JPEG table id out of range")?;
-                        *slot = Some(Huffman::new(&counts, symbols));
+                        *slot = Some(
+                            Huffman::new(&counts, symbols)
+                                .ok_or("lossless JPEG Huffman table is invalid")?,
+                        );
                     }
                     s = &rest[16 + n..];
                 }
@@ -568,7 +560,10 @@ fn decode_scan(
 
 /// One Huffman-coded difference, as T.81 Annex H codes it.
 fn decode_difference(table: &Huffman, bits: &mut Bits) -> Result<i32, String> {
-    Ok(match table.decode(bits)? {
+    let symbol = table
+        .decode_symbol(bits)
+        .ok_or("lossless JPEG holds an invalid Huffman code")?;
+    Ok(match symbol {
         0 => 0,
         16 => 32768,
         s @ 1..=15 => {
@@ -581,105 +576,6 @@ fn decode_difference(table: &Huffman, bits: &mut Bits) -> Result<i32, String> {
         }
         s => return Err(format!("lossless JPEG difference category {s} is invalid")),
     })
-}
-
-/// A canonical Huffman table, decoded by code length as T.81 Annex F describes.
-#[derive(Default)]
-struct Huffman {
-    /// Per code length 1..=16: the largest code of that length (or -1), and the index into
-    /// `symbols` minus the first code of that length.
-    max_code: [i32; 17],
-    offset: [i32; 17],
-    symbols: Vec<u8>,
-}
-
-impl Huffman {
-    fn new(counts: &[u8; 16], symbols: &[u8]) -> Self {
-        let mut table = Huffman {
-            symbols: symbols.to_vec(),
-            ..Default::default()
-        };
-        let (mut code, mut index) = (0i32, 0i32);
-        for len in 1..=16 {
-            let count = i32::from(counts[len - 1]);
-            table.offset[len] = index - code;
-            table.max_code[len] = if count > 0 { code + count - 1 } else { -1 };
-            code = (code + count) << 1;
-            index += count;
-        }
-        table
-    }
-
-    fn decode(&self, bits: &mut Bits) -> Result<u8, String> {
-        let peek = bits.peek16();
-        for len in 1..=16 {
-            let code = i32::from(peek >> (16 - len));
-            if code <= self.max_code[len] {
-                bits.consume(len as u32);
-                let index = (code + self.offset[len]) as usize;
-                return self
-                    .symbols
-                    .get(index)
-                    .copied()
-                    .ok_or_else(|| "lossless JPEG Huffman table is short".into());
-            }
-        }
-        Err("lossless JPEG holds an invalid Huffman code".into())
-    }
-}
-
-/// Entropy-coded bits with JPEG byte stuffing undone. Past the data (or at a marker) it
-/// reads zeros, so a truncated tile decodes to garbage instead of reading out of bounds.
-struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize,
-    buffer: u64,
-    count: u32,
-}
-
-impl<'a> Bits<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Bits {
-            data,
-            pos: 0,
-            buffer: 0,
-            count: 0,
-        }
-    }
-
-    fn refill(&mut self) {
-        while self.count <= 56 {
-            let mut byte = 0;
-            if let Some(&b) = self.data.get(self.pos) {
-                if b != 0xFF {
-                    byte = b;
-                    self.pos += 1;
-                } else if self.data.get(self.pos + 1) == Some(&0) {
-                    byte = 0xFF;
-                    self.pos += 2;
-                } // else a marker: stay on it and feed zeros
-            }
-            self.buffer |= u64::from(byte) << (56 - self.count);
-            self.count += 8;
-        }
-    }
-
-    fn peek16(&mut self) -> u16 {
-        self.refill();
-        (self.buffer >> 48) as u16
-    }
-
-    fn consume(&mut self, n: u32) {
-        self.buffer <<= n;
-        self.count -= n;
-    }
-
-    fn take(&mut self, n: u32) -> u32 {
-        self.refill();
-        let v = (self.buffer >> (64 - n)) as u32;
-        self.consume(n);
-        v
-    }
 }
 
 #[cfg(test)]

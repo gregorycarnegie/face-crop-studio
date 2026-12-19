@@ -179,9 +179,13 @@ fn load_heic_image(path: &Path) -> Result<DynamicImage> {
 #[cfg(any(feature = "heic", test))]
 use rows::pack_rows;
 #[cfg(feature = "raw")]
+mod huffman;
+#[cfg(feature = "raw")]
 mod linear_dng;
 #[cfg(any(feature = "heic", test))]
 mod rows;
+#[cfg(feature = "raw")]
+mod tiff_reads;
 #[cfg(feature = "raw")]
 mod tiles;
 mod unpack;

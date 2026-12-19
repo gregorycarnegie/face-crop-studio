@@ -47,16 +47,27 @@ not fit is refused without writing anything. `reconstruct_row` rebuilds a row of
 lossless JPEG from its decoded differences: each sample is the T.81 Annex H
 prediction (`predicted`, written from the standard: initial value, left, above, and
 the seven two-dimensional predictors with their round-down halving) plus its
-difference, modulo 2^16, and no other row changes. The Huffman decoding that
-produces the differences is outside the proof; the decoder's round-trip test
-covers it.
+difference, modulo 2^16, and no other row changes.
+
+[`fcs-utils/src/image_utils/huffman.rs`](../../fcs-utils/src/image_utils/huffman.rs)
+decodes those differences. Verus proves the bit reader delivers exactly the
+de-stuffed scan (0xFF 0x00 read as 0xFF, zeros from a marker or the end of the
+data on), bit for bit and without overflow, and that a canonical Huffman table
+(T.81 Annex C, written from the standard as `first` and `before`) decodes the
+code a window begins with, no shorter code matching, into its symbol, taking
+exactly that code's bits; a table whose codes do not fit their lengths is
+refused. [`fcs-utils/src/image_utils/tiff_reads.rs`](../../fcs-utils/src/image_utils/tiff_reads.rs)
+holds the TIFF parser's integer reads: each is the little- or big-endian value of
+its bytes, and a read past the file is `None`. What the tags mean, and their
+conversion to floats, is outside the proof; the decoder's tests cover it.
 
 [`fcs-utils/src/quality/laplacian.rs`](../../fcs-utils/src/quality/laplacian.rs)
-holds `laplacian_sums`, the integer core of the sharpness estimate. Verus proves
-every neighbour read is in bounds, the `i64` sums cannot overflow (images over
-2^32 pixels are refused), and the results equal the sum and sum of squares of the
-4-neighbour Laplacian over the interior pixels, as recursive specifications
-define them. The floating-point variance computed from them is outside the proof.
+holds `laplacian_variance_parts`, the integer core of the sharpness estimate.
+Verus proves every neighbour read is in bounds, nothing overflows (images over
+2^32 pixels are refused), and it returns the interior pixel count and the exact,
+never negative, variance numerator `count * sum_sq - sum * sum` of the
+4-neighbour Laplacian, as recursive specifications define the sums. Only the
+final division, in `f64`, is outside the proof.
 
 For any `T: Copy`, any input values, and an initially arbitrary output slice
 whose length is exactly twice the input length, Verus proves:
@@ -67,13 +78,15 @@ whose length is exactly twice the input length, Verus proves:
 - The output length is preserved. Empty rows are supported.
 
 The pinned `verus.exe` verifies the production source through a temporary Rust
-module wrapper per file with `--no-cheating`. The check then applies twenty-two
+module wrapper per file with `--no-cheating`. The check then applies twenty-eight
 mutants to temporary copies (skipped slots, columns or rows in each writer, the
 tiled rows running unchecked tiles or pixels outside `lo..hi`, the row and tile
 copies dropping a stride check or ignoring the stride or offset, the lossless
 prediction halving toward zero, reading the wrong sample or wrapping at the wrong
 modulus, and the Laplacian reading the wrong neighbour, skipping pixels or
-accepting images too large for exact sums) and
+accepting images too large for exact sums, a TIFF read in the wrong byte order or
+with overlapping values, the bit reader keeping a stuffed zero byte or the wrong
+bits, and a Huffman table whose codes overflow or a decoder that skips a code) and
 requires Verus to reject each one. The
 wrappers and mutation diagnostics stay in the ignored `cache/verus` directory.
 Normal Cargo builds use the pinned `vstd` crate dependency to expand `verus!`;

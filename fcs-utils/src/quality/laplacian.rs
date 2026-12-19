@@ -1,4 +1,5 @@
-//! The Laplacian sums behind the sharpness estimate, checked by tools/verus.
+//! The exact integer part of the sharpness estimate's Laplacian variance, checked by
+//! tools/verus.
 
 use vstd::prelude::*;
 
@@ -35,15 +36,44 @@ pub open spec fn total(raw: Seq<u8>, width: int, y: int, squared: bool) -> int
     }
 }
 
-/// The sum and the sum of squares of the Laplacian over the interior of a `width` x
-/// `height` greyscale image. `None` when the image has no interior, `raw` does not hold
-/// exactly its pixels, or it has over 2^32 pixels, past which the sums might not be exact.
-pub fn laplacian_sums(raw: &[u8], width: usize, height: usize) -> (sums: Option<(i64, i64)>)
+/// Adding one more value `x` to `n` values whose sum is `s` and sum of squares `q` keeps
+/// `n * q >= s * s` (Cauchy-Schwarz), so a variance's numerator never goes negative.
+proof fn lemma_numerator_step(n: int, q: int, s: int, x: int)
+    requires
+        0 <= n,
+        0 <= q,
+        n * q >= s * s,
     ensures
-        sums is Some <==> (3 <= width && 3 <= height && width * height == raw.len()
+        (n + 1) * (q + x * x) >= (s + x) * (s + x),
+{
+    let e = q - 2 * s * x + n * x * x;
+    if n == 0 {
+        assert(s == 0) by (nonlinear_arith)
+            requires n == 0, n * q >= s * s;
+    } else {
+        // n * e >= s * s - 2 * n * s * x + n * n * x * x == (s - n * x)^2 >= 0
+        assert(n * e - (s - n * x) * (s - n * x) == n * q - s * s) by (nonlinear_arith)
+            requires e == q - 2 * s * x + n * x * x;
+        assert((s - n * x) * (s - n * x) >= 0) by (nonlinear_arith);
+        assert(e >= 0) by (nonlinear_arith)
+            requires n * e >= 0, n >= 1;
+    }
+    assert((n + 1) * (q + x * x) - (s + x) * (s + x) == (n * q - s * s) + e) by (nonlinear_arith)
+        requires e == q - 2 * s * x + n * x * x;
+}
+
+/// The Laplacian's variance over the interior of a `width` x `height` greyscale image, as
+/// an exact numerator `count * sum_sq - sum * sum` (never negative) and the pixel `count`,
+/// so the caller's one float division cannot cancel. `None` when the image has no interior,
+/// `raw` does not hold exactly its pixels, or it has over 2^32 pixels.
+pub fn laplacian_variance_parts(raw: &[u8], width: usize, height: usize) -> (parts: Option<(u128, u64)>)
+    ensures
+        parts is Some <==> (3 <= width && 3 <= height && width * height == raw.len()
             && raw.len() <= u32::MAX),
-        sums matches Some((sum, sum_sq)) ==> sum == total(raw@, width as int, height - 1, false)
-            && sum_sq == total(raw@, width as int, height - 1, true),
+        parts matches Some((numerator, count)) ==> count == (width - 2) * (height - 2)
+            && numerator == count * total(raw@, width as int, height - 1, true)
+                - total(raw@, width as int, height - 1, false)
+                * total(raw@, width as int, height - 1, false),
 {
     if width < 3 || height < 3 || raw.len() > u32::MAX as usize {
         return None;
@@ -71,6 +101,8 @@ pub fn laplacian_sums(raw: &[u8], width: usize, height: usize) -> (sums: Option<
             -1020 * done <= sum <= 1020 * done,
             0 <= sum_sq <= 1040400 * done,
             0 <= done <= row_offset,
+            done == (y - 1) * (width - 2),
+            done * sum_sq >= sum * sum,
         decreases height - 1 - y,
     {
         proof {
@@ -97,6 +129,8 @@ pub fn laplacian_sums(raw: &[u8], width: usize, height: usize) -> (sums: Option<
                 -1020 * done <= sum <= 1020 * done,
                 0 <= sum_sq <= 1040400 * done,
                 0 <= done < row_offset + x,
+                done == (y - 1) * (width - 2) + (x - 1),
+                done * sum_sq >= sum * sum,
             decreases width - 1 - x,
         {
             let idx = row_offset + x;
@@ -114,17 +148,44 @@ pub fn laplacian_sums(raw: &[u8], width: usize, height: usize) -> (sums: Option<
             sum += lap;
             sum_sq += lap * lap;
             proof {
+                lemma_numerator_step(done, sum_sq - lap * lap, sum - lap, lap as int);
                 done = done + 1;
             }
             x += 1;
         }
         proof {
             assert((y + 1) * width == y * width + width) by (nonlinear_arith);
+            assert(y * (width - 2) == (y - 1) * (width - 2) + (width - 2)) by (nonlinear_arith);
         }
         y += 1;
         row_offset += width;
     }
-    Some((sum, sum_sq))
+    proof {
+        assert((height - 2) * (width - 2) == (width - 2) * (height - 2)) by (nonlinear_arith);
+        assert(done <= width * height) by (nonlinear_arith)
+            requires done == (y - 1) * (width - 2), y <= height, width >= 3;
+        assert(done * sum_sq <= 1040400 * 0x1_0000_0000 * 0x1_0000_0000) by (nonlinear_arith)
+            requires 0 <= done <= 0x1_0000_0000, 0 <= sum_sq <= 1040400 * done;
+        assert(sum * sum <= 1020 * 1020 * 0x1_0000_0000 * 0x1_0000_0000) by (nonlinear_arith)
+            requires 0 <= done <= 0x1_0000_0000, -1020 * done <= sum <= 1020 * done;
+    }
+    let count = ((width - 2) * (height - 2)) as u64;
+    let (c, q, t) = (count as i128, sum_sq as i128, sum as i128);
+    proof {
+        assert(c * q <= 1040400 * 0x1_0000_0000 * 0x1_0000_0000 && c * q - t * t >= 0)
+            by (nonlinear_arith)
+            requires
+                c == done,
+                q == sum_sq,
+                t == sum,
+                done * sum_sq <= 1040400 * 0x1_0000_0000 * 0x1_0000_0000,
+                done * sum_sq >= sum * sum;
+        assert(t * t <= 1020 * 1020 * 0x1_0000_0000 * 0x1_0000_0000 && t * t >= 0)
+            by (nonlinear_arith)
+            requires t == sum, sum * sum <= 1020 * 1020 * 0x1_0000_0000 * 0x1_0000_0000;
+    }
+    let numerator = c * q - t * t;
+    Some((numerator as u128, count))
 }
 
 }
@@ -136,19 +197,28 @@ mod tests {
     #[test]
     fn sums_cover_the_interior_and_refuse_what_has_none() {
         // 4x3 with one bright interior pixel at (1, 1): its Laplacian is -400, its right
-        // neighbour's is 100.
+        // neighbour's is 100: sum -300, sum of squares 170000, over 2 pixels the numerator
+        // is 2 * 170000 - 300^2.
         let mut raw = vec![0u8; 12];
         raw[5] = 100;
-        assert_eq!(laplacian_sums(&raw, 4, 3), Some((-300, 170_000)));
-        assert_eq!(laplacian_sums(&raw, 2, 6), None, "no interior columns");
-        assert_eq!(laplacian_sums(&raw, 6, 2), None, "no interior rows");
+        assert_eq!(laplacian_variance_parts(&raw, 4, 3), Some((250_000, 2)));
         assert_eq!(
-            laplacian_sums(&raw, 3, 3),
+            laplacian_variance_parts(&raw, 2, 6),
+            None,
+            "no interior columns"
+        );
+        assert_eq!(
+            laplacian_variance_parts(&raw, 6, 2),
+            None,
+            "no interior rows"
+        );
+        assert_eq!(
+            laplacian_variance_parts(&raw, 3, 3),
             None,
             "raw longer than the image"
         );
         assert_eq!(
-            laplacian_sums(&raw, 4, usize::MAX),
+            laplacian_variance_parts(&raw, 4, usize::MAX),
             None,
             "overflowing size"
         );

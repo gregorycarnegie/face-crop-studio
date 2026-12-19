@@ -11,6 +11,8 @@ on:
       - fcs-utils/Cargo.toml
       - fcs-utils/src/image_utils/unpack.rs
       - fcs-utils/src/image_utils/tiles.rs
+      - fcs-utils/src/image_utils/tiff_reads.rs
+      - fcs-utils/src/image_utils/huffman.rs
       - fcs-utils/src/quality/laplacian.rs
       - tools/safety/**
       - tools/verus/**
@@ -24,6 +26,8 @@ on:
       - fcs-utils/Cargo.toml
       - fcs-utils/src/image_utils/unpack.rs
       - fcs-utils/src/image_utils/tiles.rs
+      - fcs-utils/src/image_utils/tiff_reads.rs
+      - fcs-utils/src/image_utils/huffman.rs
       - fcs-utils/src/quality/laplacian.rs
       - tools/safety/**
       - tools/verus/**

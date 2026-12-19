@@ -16,6 +16,8 @@ $files = @{
     unpack = @('fcs-utils/src/image_utils/unpack.rs', 'image_utils', 'unpack')
     tiles = @('fcs-utils/src/image_utils/tiles.rs', 'image_utils', 'tiles')
     laplacian = @('fcs-utils/src/quality/laplacian.rs', 'quality', 'laplacian')
+    tiff_reads = @('fcs-utils/src/image_utils/tiff_reads.rs', 'image_utils', 'tiff_reads')
+    huffman = @('fcs-utils/src/image_utils/huffman.rs', 'image_utils', 'huffman')
 }
 $log = Join-Path $cache 'mutation.log'
 function Write-Wrapper([string] $name, [string] $modulePath) {
@@ -64,7 +66,13 @@ try {
         @('tiles', '% 65536) as u16;', '% 65535) as u16;', 'reconstruction that wraps at the wrong modulus'),
         @('laplacian', 'let p_d = raw[idx + width] as i16;', 'let p_d = raw[idx + 1] as i16;', 'Laplacian that reads the wrong neighbour'),
         @('laplacian', '            x += 1;', '            x += 2;', 'Laplacian that skips pixels'),
-        @('laplacian', 'if width < 3 || height < 3 || raw.len() > u32::MAX as usize {', 'if width < 3 || height < 3 {', 'Laplacian that accepts images too large for exact sums')
+        @('laplacian', 'if width < 3 || height < 3 || raw.len() > u32::MAX as usize {', 'if width < 3 || height < 3 {', 'Laplacian that accepts images too large for exact sums'),
+        @('tiff_reads', 'let b = if little { bytes[at + width - 1 - k] } else { bytes[at + k] };', 'let b = if little { bytes[at + k] } else { bytes[at + width - 1 - k] };', 'TIFF read in the wrong byte order'),
+        @('tiff_reads', 'let at = start + i * width;', 'let at = start + i;', 'TIFF array read whose values overlap'),
+        @('huffman', 'self.pos += 2;', 'self.pos += 1;', 'bit reader that keeps the stuffed zero byte'),
+        @('huffman', '&= (1u64 << (k as u64)) - 1;', '&= 1u64 << (k as u64);', 'bit reader that keeps the wrong bits'),
+        @('huffman', 'if code + count > limit {', 'if code + count > limit * 2 {', 'Huffman table whose codes overflow their lengths'),
+        @('huffman', 'if code <= self.max_code[len as usize] {', 'if code < self.max_code[len as usize] {', 'Huffman decoder that skips the last code of a length')
     )
     foreach ($m in $mutants) {
         $source = [IO.File]::ReadAllText((Join-Path $root $files[$m[0]][0])).Replace("`r`n", "`n")
