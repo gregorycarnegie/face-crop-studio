@@ -14,17 +14,21 @@
   🌐 <a href="https://facecropstudio.com">facecropstudio.com</a>
 </p>
 
+<div align="center">
+
 ![Rust](https://img.shields.io/badge/rust-2024-orange?logo=rust)
 [![Qt](https://img.shields.io/badge/Qt-6.10%2B-41CD52?logo=qt&logoColor=white)](fcs-qt/README.md)
 ![WESL](https://img.shields.io/badge/WESL-GPU%20Compute-blue?logo=webgpu)
 [![Lean](https://img.shields.io/github/actions/workflow/status/gregorycarnegie/face-crop-studio/lean.yml?branch=master&event=push&label=Lean%20%C2%B7%20Formal%20Proofs)](tools/verification/README.md)
-[![Verus](https://img.shields.io/github/actions/workflow/status/gregorycarnegie/face-crop-studio/verus.yml?branch=master&event=push&label=Verus%20%C2%B7%20Output%20Initialization)](tools/verus/README.md)
+[![Verus](https://img.shields.io/github/actions/workflow/status/gregorycarnegie/face-crop-studio/verus.yml?branch=master&event=push&label=Verus%20%C2%B7%20Verified%20Rust)](tools/verus/README.md)
 [![CUDA](https://img.shields.io/badge/CUDA-Experimental-76B900?logo=nvidia)](docs/CUDA.md)
 [![SCRFD-80k](https://img.shields.io/badge/SCRFD-80k-purple)](tools/dataset/docs/SCRFD_80K.md)
 ![License](https://img.shields.io/badge/code-MIT%20OR%20Apache--2.0-green)
 [![Models](https://img.shields.io/badge/models-CC%20BY%204.0-green)](models/README.md#licence)
 [![CI](https://github.com/gregorycarnegie/face-crop-studio/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/gregorycarnegie/face-crop-studio/actions/workflows/ci.yml)
 [![Release](https://github.com/gregorycarnegie/face-crop-studio/actions/workflows/release.yml/badge.svg)](https://github.com/gregorycarnegie/face-crop-studio/actions/workflows/release.yml)
+
+</div>
 
 Face Crop Studio is a Rust workspace that wraps a face detector with deterministic cropping, quality analysis, enhancement, and export tooling. The project ships both a command-line workflow and a Qt Quick desktop application, backed by shared utilities for image processing, metadata handling, and configuration. Preprocessing runs on the CPU; inference and enhancement support both built-in CPU paths and GPU acceleration via wgpu/WGSL compute shaders.
 
