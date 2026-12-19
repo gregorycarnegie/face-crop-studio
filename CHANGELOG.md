@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern is now aligned to the active area.
 - Linear DNGs that failed to load now decode: 8-bit lossless-JPEG tiles, as in Adobe's
   reduced-size exports, and lossy DNGs (baseline-JPEG tiles).
+- AVIFs that list their rotation or mirror before the image size failed to load, and a rotated
+  or mirrored AVIF loaded as stored. Both are now read, and the image comes out upright. The
+  in-place rewrite of the file this needs is checked by Verus.
 
 ## [3.3.0] - 2026-12-18
 

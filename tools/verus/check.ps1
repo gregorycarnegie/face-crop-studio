@@ -18,6 +18,7 @@ $files = @{
     laplacian = @('fcs-utils/src/quality/laplacian.rs', 'quality', 'laplacian')
     tiff_reads = @('fcs-utils/src/image_utils/tiff_reads.rs', 'image_utils', 'tiff_reads')
     huffman = @('fcs-utils/src/image_utils/huffman.rs', 'image_utils', 'huffman')
+    avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
 }
 $log = Join-Path $cache 'mutation.log'
 function Write-Wrapper([string] $name, [string] $modulePath) {
@@ -72,7 +73,12 @@ try {
         @('huffman', 'self.pos += 2;', 'self.pos += 1;', 'bit reader that keeps the stuffed zero byte'),
         @('huffman', '&= (1u64 << (k as u64)) - 1;', '&= 1u64 << (k as u64);', 'bit reader that keeps the wrong bits'),
         @('huffman', 'if code + count > limit {', 'if code + count > limit * 2 {', 'Huffman table whose codes overflow their lengths'),
-        @('huffman', 'if code <= self.max_code[len as usize] {', 'if code < self.max_code[len as usize] {', 'Huffman decoder that skips the last code of a length')
+        @('huffman', 'if code <= self.max_code[len as usize] {', 'if code < self.max_code[len as usize] {', 'Huffman decoder that skips the last code of a length'),
+        @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
+        @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
+        @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),
+        @('avif_boxes', 'while r < 4', 'while r < 3', 'association sort that drops the last rank'),
+        @('avif_boxes', 'out.push(b[a + 1]);', 'out.push(b[a]);', 'association sort that splits two-byte entries')
     )
     foreach ($m in $mutants) {
         $source = [IO.File]::ReadAllText((Join-Path $root $files[$m[0]][0])).Replace("`r`n", "`n")
@@ -83,7 +89,7 @@ try {
         & $verus --crate-type lib --no-cheating $mutantWrapperPath *> $log
         $ErrorActionPreference = 'Stop'
         if ($LASTEXITCODE -eq 0) { throw "Verus accepted a $($m[3])" }
-        if (!(Select-String -Path $log -Pattern 'invariant not satisfied|postcondition not satisfied|precondition not satisfied|assertion failed|callee\.requires' -Quiet)) {
+        if (!(Select-String -Path $log -Pattern 'invariant not satisfied|postcondition not satisfied|precondition not satisfied|precondition not met: index in bounds|assertion failed|callee\.requires' -Quiet)) {
             Get-Content $log
             throw "Mutation failed for an unexpected reason: $($m[3])"
         }

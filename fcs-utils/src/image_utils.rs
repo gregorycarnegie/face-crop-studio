@@ -2,7 +2,9 @@
 //! JPEGs, and the optional RAW and HEIC decoders.
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, metadata::Orientation};
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, metadata::Orientation,
+};
 use std::path::Path;
 
 /// Filename extensions recognized as decodable raster images across CLI and GUI.
@@ -178,6 +180,45 @@ fn load_heic_image(path: &Path) -> Result<DynamicImage> {
 
 #[cfg(any(feature = "heic", test))]
 use rows::pack_rows;
+
+fn is_avif(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
+}
+
+/// Decode an AVIF with its rotation and mirror applied. Like HEIC's, they are part of the
+/// image rather than metadata, so `load_image_raw` applies them too.
+fn load_avif(path: &Path) -> Result<DynamicImage> {
+    let mut bytes =
+        std::fs::read(path).with_context(|| format!("failed to open image {}", path.display()))?;
+    let (transforms, _) = avif_boxes::prepare(&mut bytes);
+    let image = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Avif)
+        .decode()
+        .with_context(|| format!("failed to decode image {}", path.display()))?;
+    Ok(apply_avif_transforms(image, &transforms))
+}
+
+/// `image` with `transforms` applied in order.
+fn apply_avif_transforms(
+    mut image: DynamicImage,
+    transforms: &[avif_boxes::Transform],
+) -> DynamicImage {
+    use avif_boxes::Transform;
+
+    for t in transforms {
+        image = match t {
+            Transform::Rotate(1) => image.rotate270(), // a quarter turn anticlockwise
+            Transform::Rotate(2) => image.rotate180(),
+            Transform::Rotate(3) => image.rotate90(),
+            Transform::Mirror(0) => image.flipv(),
+            Transform::Mirror(_) => image.fliph(),
+            Transform::Rotate(_) => image,
+        };
+    }
+    image
+}
+mod avif_boxes;
 #[cfg(feature = "raw")]
 mod huffman;
 #[cfg(feature = "raw")]
@@ -241,6 +282,10 @@ pub fn load_image<P: AsRef<Path>>(path: P) -> Result<DynamicImage> {
         .is_some_and(is_heic_extension)
     {
         return load_heic_image(path_ref);
+    }
+
+    if is_avif(path_ref) {
+        return load_avif(path_ref);
     }
 
     let reader = ImageReader::open(path_ref)
@@ -356,6 +401,10 @@ pub fn load_image_raw<P: AsRef<Path>>(path: P) -> Result<DynamicImage> {
         .is_some_and(is_heic_extension)
     {
         return load_heic_image(path_ref);
+    }
+
+    if is_avif(path_ref) {
+        return load_avif(path_ref);
     }
 
     ImageReader::open(path_ref)
@@ -490,6 +539,34 @@ mod tests {
         // Unconditional, unlike the raw/heic cases below — no feature gate.
         assert!(is_supported_image_path(Path::new("portrait.avif")));
         assert!(is_supported_image_path(Path::new("PORTRAIT.AVIF")));
+    }
+
+    #[test]
+    fn avif_transforms_turn_anticlockwise_and_axis_0_swaps_top_and_bottom() {
+        use super::avif_boxes::Transform;
+        use image::GrayImage;
+        // 1 2
+        // 3 4
+        let image = DynamicImage::ImageLuma8(GrayImage::from_raw(2, 2, vec![1, 2, 3, 4]).unwrap());
+        let pixels = |t: &[Transform]| {
+            super::apply_avif_transforms(image.clone(), t)
+                .into_luma8()
+                .into_raw()
+        };
+        assert_eq!(pixels(&[Transform::Rotate(1)]), [2, 4, 1, 3]);
+        assert_eq!(pixels(&[Transform::Rotate(2)]), [4, 3, 2, 1]);
+        assert_eq!(pixels(&[Transform::Rotate(3)]), [3, 1, 4, 2]);
+        assert_eq!(pixels(&[Transform::Mirror(0)]), [3, 4, 1, 2]);
+        assert_eq!(pixels(&[Transform::Mirror(1)]), [2, 1, 4, 3]);
+        // Order matters: the kimono sample's rotate-then-mirror, and the reverse.
+        assert_eq!(
+            pixels(&[Transform::Rotate(1), Transform::Mirror(0)]),
+            [1, 3, 2, 4]
+        );
+        assert_eq!(
+            pixels(&[Transform::Mirror(0), Transform::Rotate(1)]),
+            [4, 2, 3, 1]
+        );
     }
 
     #[test]

@@ -61,6 +61,14 @@ holds the TIFF parser's integer reads: each is the little- or big-endian value o
 its bytes, and a read past the file is `None`. What the tags mean, and their
 conversion to floats, is outside the proof; the decoder's tests cover it.
 
+[`fcs-utils/src/image_utils/avif_boxes.rs`](../../fcs-utils/src/image_utils/avif_boxes.rs)
+rewrites an untrusted AVIF in place before the `image` crate decodes it, moving each
+item's image size ahead of its rotation and mirror. For any bytes, Verus proves
+nothing is read out of bounds or overflows, no byte outside the `ipma` box body
+changes, and each association list becomes exactly its entries stably sorted by
+rank (`by_rank`). Which transforms it reports, and how the loader applies them, is
+outside the proof; unit tests cover both.
+
 [`fcs-utils/src/quality/laplacian.rs`](../../fcs-utils/src/quality/laplacian.rs)
 holds `laplacian_variance_parts`, the integer core of the sharpness estimate.
 Verus proves every neighbour read is in bounds, nothing overflows (images over
@@ -78,7 +86,7 @@ whose length is exactly twice the input length, Verus proves:
 - The output length is preserved. Empty rows are supported.
 
 The pinned `verus.exe` verifies the production source through a temporary Rust
-module wrapper per file with `--no-cheating`. The check then applies twenty-eight
+module wrapper per file with `--no-cheating`. The check then applies thirty-three
 mutants to temporary copies (skipped slots, columns or rows in each writer, the
 tiled rows running unchecked tiles or pixels outside `lo..hi`, the row and tile
 copies dropping a stride check or ignoring the stride or offset, the lossless
@@ -86,7 +94,9 @@ prediction halving toward zero, reading the wrong sample or wrapping at the wron
 modulus, and the Laplacian reading the wrong neighbour, skipping pixels or
 accepting images too large for exact sums, a TIFF read in the wrong byte order or
 with overlapping values, the bit reader keeping a stuffed zero byte or the wrong
-bits, and a Huffman table whose codes overflow or a decoder that skips a code) and
+bits, a Huffman table whose codes overflow or a decoder that skips a code, and the
+AVIF rewrite accepting a box smaller than its header, reading or writing past the
+`ipma` box, dropping a rank or splitting two-byte entries) and
 requires Verus to reject each one. The
 wrappers and mutation diagnostics stay in the ignored `cache/verus` directory.
 Normal Cargo builds use the pinned `vstd` crate dependency to expand `verus!`;
