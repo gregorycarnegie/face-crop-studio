@@ -1488,6 +1488,7 @@ dependencies = [
  "nokhwa",
  "proptest",
  "ravif",
+ "rawloader",
  "rayon",
  "rgb",
  "rstest",

@@ -1462,6 +1462,7 @@ dependencies = [
  "mozjpeg",
  "nokhwa",
  "ravif",
+ "rawloader",
  "rayon",
  "rgb",
  "serde",

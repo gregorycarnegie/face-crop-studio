@@ -79,8 +79,32 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         .build()
         .context("failed to build RAW decode thread pool")?;
 
+    let is_dng = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pool.install(|| imagepipe::simple_decode_8bit(path, 0, 0))
+        pool.install(|| -> std::result::Result<_, String> {
+            let raw = if is_dng {
+                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                match linear_dng::decode(&bytes)? {
+                    Some(raw) => raw,
+                    None => {
+                        let mut raw = rawloader::decode(&mut std::io::Cursor::new(&bytes))
+                            .map_err(|e| e.to_string())?;
+                        raw.cfa = anchor_dng_cfa(&raw.cfa, raw.crops);
+                        raw
+                    }
+                }
+            } else {
+                rawloader::decode_file(path).map_err(|e| e.to_string())?
+            };
+            let mut pipeline =
+                imagepipe::Pipeline::new_from_source(imagepipe::ImageSource::Raw(raw))?;
+            pipeline.globals.settings.maxwidth = 0;
+            pipeline.globals.settings.maxheight = 0;
+            pipeline.output_8bit(None)
+        })
     }))
     .map_err(|_| {
         anyhow::anyhow!(
@@ -98,6 +122,20 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
             )
         })?;
     Ok(DynamicImage::ImageRgb8(buffer))
+}
+
+/// The DNG spec anchors `CFAPattern` at the ActiveArea origin, but rawloader 0.37 reads it
+/// as anchored at (0,0) and stores the ActiveArea as `crops`, so imagepipe's
+/// `cropped_cfa()` shifts it a second time. An odd ActiveArea offset (e.g. Canon 7D DNGs
+/// start 51 rows down) then swaps green with red/blue and the photo comes out magenta.
+/// Shifting back by the offset makes `cropped_cfa()` return the tag's pattern.
+#[cfg(feature = "raw")]
+fn anchor_dng_cfa(cfa: &rawloader::CFA, crops: [usize; 4]) -> rawloader::CFA {
+    if !cfa.is_valid() {
+        return cfa.clone();
+    }
+    let (top, left) = (crops[0], crops[3]);
+    cfa.shift(cfa.width - left % cfa.width, cfa.height - top % cfa.height)
 }
 
 /// Returns `true` if `ext` (case-insensitive) is a HEIC/HEIF container routed through
@@ -140,6 +178,8 @@ fn load_heic_image(path: &Path) -> Result<DynamicImage> {
 
 #[cfg(any(feature = "heic", test))]
 use rows::pack_rows;
+#[cfg(feature = "raw")]
+mod linear_dng;
 #[cfg(any(feature = "heic", test))]
 mod rows;
 mod unpack;
@@ -488,6 +528,22 @@ mod tests {
         assert!(is_supported_image_path(Path::new("shot.cr2")));
         assert!(is_raw_extension("NeF"));
         assert!(!is_raw_extension("png"));
+    }
+
+    #[cfg(feature = "raw")]
+    #[test]
+    fn dng_cfa_is_anchored_at_the_active_area_origin() {
+        let tag = rawloader::CFA::new("RGGB");
+        for crops in [[51, 0, 0, 158], [0, 0, 0, 0], [52, 0, 0, 157], [1, 0, 0, 1]] {
+            let anchored = anchor_dng_cfa(&tag, crops);
+            assert_eq!(
+                anchored.shift(crops[3], crops[0]).to_string(),
+                "RGGB",
+                "crops {crops:?}"
+            );
+        }
+        // Linear DNGs have no CFA; must not divide by a zero pattern size.
+        assert!(!anchor_dng_cfa(&rawloader::CFA::new(""), [51, 0, 0, 158]).is_valid());
     }
 
     #[cfg(feature = "raw")]
