@@ -33,10 +33,10 @@ at a threshold of 0.343 matched to shipped's false-positive rate, it halved miss
 - [x] Balanced negatives on top (`ZLN_full_seed0`), then zoom 0.35 (`ZLNZ35_full_seed0`): both
   fail 3 of 9 gates; the user's rule was one more run, then keep shipped.
 - [x] Crop test, shipped vs ZLNZ35 through `fcs-cli --crop`.
-- [ ] Next release candidate: ZLNZ35 at 0.343. Before changing the default, test it with shipped
-  as a fallback when it returns no crop, on new fresh photos with the current build, and review
-  every extra group crop for usability. Shipping it also means a default confidence of about
-  0.34 and handling saved settings at 0.5. Only when the user resumes it.
+- [x] Release-candidate check and a third round (junk mined from group photos as negatives):
+  the negatives did not help, and on 600 held-back photos ZLNZ35 at 0.40 missed 71 group faces
+  against shipped's 114 for 22 junk crops against 4 and two lost portraits. **Closed
+  2026-12-19: shipped stays the default.**
 
 ## CUDA kernel optimisation
 

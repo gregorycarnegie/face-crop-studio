@@ -1,4 +1,4 @@
-# Face-free hard negatives for SCRFD-80k: none shipped yet
+# Hard negatives for SCRFD-80k: none shipped
 
 November 2026. The question: SCRFD-80k fires 5-6x as often as RetinaFace on COCO photographs
 with nobody in them -- animal faces, clocks, plates, wheels (`docs/MODEL_COMPARISON.md`). Its
@@ -6,8 +6,9 @@ with nobody in them -- animal faces, clocks, plates, wheels (`docs/MODEL_COMPARI
 without losing faces?
 
 **Short answer: it fixes the false positives and costs faces, and the cost does not stay put.**
-The shipped model is unchanged; zoom crops plus negatives (ZLNZ35, end of this file) is the next
-release candidate.
+The shipped model is unchanged. Zoom crops plus negatives (ZLNZ35) was the release candidate; a
+third round mined junk detections from group photos as negatives, did not help, and the effort
+closed on 2026-12-19 with the shipped model kept (end of this file).
 
 ## The negatives
 
@@ -427,3 +428,94 @@ The lower threshold is part of the candidate: at 0.5 it is worse on both counts.
 0.343 (`zig_runs\proxy\ZLNZ35_full_seed0\model_e100.onnx`) is the next release candidate. Before
 a default changes: test it with shipped as a fallback when it returns no crop, on new fresh
 photos with the current build, and review every extra group crop for usability.
+
+## Round 3: junk from group photos as negatives, 2026-12-18 to 19
+
+The candidate only beats shipped below 0.5, and there it makes junk crops in group photos. A
+second crop test (`crop_test2`, 600 new photos drawn the same way, current build) confirmed both
+halves: at 0.343 it again missed fewer portraits and group faces than shipped, and by eye 98 of
+its crops were junk against shipped's 14. Raising its threshold to **0.40** kept zero portrait
+regressions and 76 group faces missed (shipped 120). The aim of round 3: teach the model what that
+junk looks like, so a higher threshold keeps the group gain with less junk. Mining scripts and
+data live outside the repository, in `Downloads\face-data\mining3` (scripts in `scripts\`); the
+crop-test scripts are in `crop_test2\scripts`.
+
+**A junk measure that needs no eyes.** An unmatched crop (no Open Images face box at IoU >= 0.3)
+that RetinaFace does not confirm at 0.9 counts as junk. Against 156 crops labelled by eye on
+crop_test2 it flags 79 of 112 junk crops and keeps 34 of 44 real ones: good enough to compare
+runs, not to replace a person on finalists. Shipped @0.5 scores 6, the candidate @0.40 36; the
+round-3 pass line was **<= 20** with group misses **<= 76**.
+
+**Mining.** Every Open Images train photo with at least three real faces, `Rotation` 0.0, and in
+none of the 80k, the large-face positives or the crop tests: 63,548. The candidate at 0.30 found
+36,877 detections in 18,362 of them that overlap no face box (IoU < 0.3) and do not sit inside a
+group-of or depiction box (IoF < 0.5). RetinaFace decided which are unlabelled real faces. At its
+default 0.7, a person reviewing 200 random "junk" hits called 22 of them real faces (11%), mostly
+tiny or blurred; lowering the line to **0.3** rescues 14 of those 22 for 60 of 178 true junk, so
+about 7% of what remains is real. Hits RetinaFace confirms at 0.3 (23,853) become ignore regions;
+the rest are junk: **13,024 junk hits in 10,085 photos.** `oi_to_labelv2 train --manifest
+--detections` labels those photos like the 80k: 98,743 face boxes (about ten per photo), 1,788
+group-of or depiction ignores, 34,135 RetinaFace ignores on no box. The junk itself is left
+unlabelled, so it trains as background.
+
+(Mining also found a bug: `image.zig`'s EXIF walk added a segment length to its index in `u16`,
+so a 65,534-byte segment such as an ICC profile overflowed and RetinaFace crashed on some photos.
+Fixed in 311cd9f.)
+
+**Training.** Four 100-epoch runs of the ZLNZ35 recipe on the current trainer (~1,000 images/s,
+about 3 h each): C is the 80k with the balanced negatives as before, M adds the 10,085 mined
+photos; seeds 0 and 1 of each. Run folders `zig_runs\round3`. Gate, test half:
+
+| | Shipped | ZLNZ35 | C0 | C1 | M0 | M1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Large faces, pooled 622 | 86.5 | 84.1 | 83.9 | 82.4 | 84.7 | **63.3** |
+| OI recall at 0.1 unmatched/image | 78.2 | 79.1 | 78.9 | 79.2 | 79.8 | 78.5 |
+| COCO recall at 0.01 FP per photo | 81.9 | 87.9 | 86.7 | 88.3 | 88.6 | 87.9 |
+| COCO recall at 0.05 FP per photo | 86.9 | 90.8 | 90.0 | 90.7 | 91.8 | 90.8 |
+
+C0 repeats ZLNZ35's recipe and seed but not its numbers (1.2 points lower on COCO at 0.01):
+the faster trainer is not bit-identical, so C, not ZLNZ35, is the control. M1 lost large faces
+the way the lucky-draw runs above did; one seed in two cannot say whether ten-face group photos
+make that likelier.
+
+**Crop test 2, every threshold from 0.30 to 0.60** (`crop_test2\scripts\sweep.py`, RetinaFace
+run on all 600 photos). Each model at the highest threshold with at most 5 portraits missed and
+none that shipped finds:
+
+| | Threshold | Group faces missed | Junk measure |
+|---|---:|---:|---:|
+| Shipped | 0.50 | 120 | 6 |
+| ZLNZ35 | 0.40 | 76 | 36 |
+| C0 | none qualifies | | |
+| C1 | 0.32 | 63 | 104 |
+| M0 | 0.35 | 64 | 59 |
+| M1 | none qualifies | | |
+
+No model meets both pass lines. Read at equal junk instead (about 20), every model misses 82-86
+group faces, with or without the mined photos: **the negatives did not move the trade-off between
+missed group faces and junk.** For a 0.5 GFLOP model, junk and small real faces in a crowd look
+alike, and more examples of the junk do not separate them. Under the plan's stop rule (M no better
+than C by more than the seed spread) training stopped; what remained was ZLNZ35 at 0.40 or shipped.
+
+**Crop test 3, the final check.** 600 more fresh photos, drawn when round 3 began and held back
+until now (5 rotated photos left out):
+
+| | Shipped @ 0.5 | ZLNZ35 @ 0.40 |
+|---|---:|---:|
+| Portraits missed (of 296) | 8 | 8 |
+| Group faces missed (of 1,057) | 114 | **71** |
+| Group photos better / worse than shipped | | 35 / 1 |
+| Crops matching no labelled face | 23 | 73 |
+| Of those, junk by eye | **4** | 22 |
+
+The by-eye column comes from a blind review page, crops of both models shuffled together with
+each crop beside its photo; another AI assistant proposed the labels and a person checked every
+one. A real human face counts as good even when blurred, in profile or half hidden; mascots,
+backs of heads and featureless dark shapes are junk. Most of the candidate's extra crops (51 of
+73) were real people Open Images left unboxed. It traded portraits evenly but not cleanly: it
+finds three shipped misses and misses a sun-flared selfie in sunglasses, an upside-down face and
+a clown figurine that shipped finds -- two genuine regressions under the agreed rule.
+
+**Decision (2026-12-19): the shipped model stays the default, and this effort is closed.** The
+candidate at 0.40 finds about 40% of the group faces shipped misses, on two fresh test sets, for
+roughly 3 extra junk crops per 100 photos and two lost portraits; the user kept shipped.
