@@ -19,6 +19,7 @@ $files = @{
     tiff_reads = @('fcs-utils/src/image_utils/tiff_reads.rs', 'image_utils', 'tiff_reads')
     huffman = @('fcs-utils/src/image_utils/huffman.rs', 'image_utils', 'huffman')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
+    turn = @('fcs-video/src/turn.rs', 'video', 'turn')
 }
 $log = Join-Path $cache 'mutation.log'
 function Write-Wrapper([string] $name, [string] $modulePath) {
@@ -78,7 +79,12 @@ try {
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),
         @('avif_boxes', 'while r < 4', 'while r < 3', 'association sort that drops the last rank'),
-        @('avif_boxes', 'out.push(b[a + 1]);', 'out.push(b[a]);', 'association sort that splits two-byte entries')
+        @('avif_boxes', 'out.push(b[a + 1]);', 'out.push(b[a]);', 'association sort that splits two-byte entries'),
+        @('turn', '            (sy, h - 1 - tx)', '            (h - 1 - tx, sy)', 'quarter turn that reads the wrong pixel'),
+        @('turn', 'let tx = if mirror { sw - 1 - sx } else { sx };', 'let tx = sx;', 'turn that ignores the mirror'),
+        @('turn', 'copy_from_slice(&rows[sy][0..rw])', 'copy_from_slice(&rows[0][0..rw])', 'unturned copy that repeats the first row'),
+        @('turn', 'if out.len() != w * h * 4 {', 'if out.len() < w * h * 4 {', 'frame fill that accepts an output of the wrong size'),
+        @('turn', '        sy += 1;', '        sy += 2;', 'frame fill that skips rows')
     )
     foreach ($m in $mutants) {
         $source = [IO.File]::ReadAllText((Join-Path $root $files[$m[0]][0])).Replace("`r`n", "`n")

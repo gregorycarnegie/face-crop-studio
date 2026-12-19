@@ -1481,6 +1481,7 @@ dependencies = [
  "image",
  "pkg-config",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]

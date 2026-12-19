@@ -19,6 +19,7 @@ mod ffi {
 }
 mod geometry;
 mod select;
+mod turn;
 
 use ffi::*;
 use geometry::{MAX_PIXELS, Orientation, orient, seconds};
@@ -463,7 +464,8 @@ impl Video {
                     scaled.data[0].offset(y as isize * scaled.linesize[0] as isize),
                     width as usize * 4,
                 )
-            });
+            })
+            .ok_or(VideoError::FrameSizeMismatch)?;
             let (out_width, out_height) = if orientation.sideways() {
                 (height, width)
             } else {

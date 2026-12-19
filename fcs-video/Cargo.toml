@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 image.workspace = true
 thiserror.workspace = true
+vstd.workspace = true
 
 [build-dependencies]
 bindgen = { version = "0.73.2", default-features = false, features = ["runtime"] }

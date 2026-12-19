@@ -14,6 +14,8 @@ on:
       - fcs-utils/src/image_utils/tiff_reads.rs
       - fcs-utils/src/image_utils/huffman.rs
       - fcs-utils/src/image_utils/avif_boxes.rs
+      - fcs-video/Cargo.toml
+      - fcs-video/src/turn.rs
       - fcs-utils/src/quality/laplacian.rs
       - tools/safety/**
       - tools/verus/**
@@ -30,6 +32,8 @@ on:
       - fcs-utils/src/image_utils/tiff_reads.rs
       - fcs-utils/src/image_utils/huffman.rs
       - fcs-utils/src/image_utils/avif_boxes.rs
+      - fcs-video/Cargo.toml
+      - fcs-video/src/turn.rs
       - fcs-utils/src/quality/laplacian.rs
       - tools/safety/**
       - tools/verus/**

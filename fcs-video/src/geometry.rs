@@ -4,6 +4,7 @@
 
 /// The largest frame, in pixels, either side of scaling may allocate.
 pub(crate) const MAX_PIXELS: i64 = 64 * 1024 * 1024;
+const _: () = assert!(MAX_PIXELS as usize == crate::turn::LIMIT);
 
 /// How a frame is shown upright: turned `turns` quarter turns clockwise, then
 /// mirrored left to right if `mirror`.
@@ -51,42 +52,27 @@ impl Orientation {
 
 /// The packed RGBA of a `width`×`height` picture shown as `orientation` says.
 /// `row(y)` yields at least row `y`'s `width * 4` bytes, wherever its stride
-/// puts it.
+/// puts it; `None` if one is short or the picture exceeds `MAX_PIXELS`.
 pub(crate) fn orient<'a>(
     width: usize,
     height: usize,
     orientation: Orientation,
     row: impl Fn(usize) -> &'a [u8],
-) -> Vec<u8> {
-    let out_width = if orientation.sideways() {
-        height
-    } else {
-        width
-    };
-    let mut rgba = vec![0; width * height * 4];
-    for y in 0..height {
-        let row = &row(y)[..width * 4];
-        if orientation == Orientation::default() {
-            rgba[y * row.len()..(y + 1) * row.len()].copy_from_slice(row);
-            continue;
-        }
-        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
-            let (ox, oy) = match orientation.turns % 4 {
-                0 => (x, y),
-                1 => (height - 1 - y, x),
-                2 => (width - 1 - x, height - 1 - y),
-                _ => (y, width - 1 - x),
-            };
-            let ox = if orientation.mirror {
-                out_width - 1 - ox
-            } else {
-                ox
-            };
-            let offset = (oy * out_width + ox) * 4;
-            rgba[offset..offset + 4].copy_from_slice(pixel);
-        }
-    }
-    rgba
+) -> Option<Vec<u8>> {
+    let rows: Vec<&[u8]> = (0..height).map(row).collect();
+    let pixels = width
+        .checked_mul(height)
+        .filter(|&n| n <= crate::turn::LIMIT)?;
+    let mut rgba = vec![0; pixels * 4];
+    crate::turn::orient_into(
+        &mut rgba,
+        &rows,
+        width,
+        height,
+        orientation.turns % 4,
+        orientation.mirror,
+    )
+    .then_some(rgba)
 }
 
 /// `ticks` of a `num/den` second time base in seconds; None for a time base
@@ -226,7 +212,7 @@ mod tests {
         #[case] expected: [(u8, u8); 6],
     ) {
         let (data, stride) = picture;
-        let rgba = orient(3, 2, orientation, |y| &data[y * stride..]);
+        let rgba = orient(3, 2, orientation, |y| &data[y * stride..]).unwrap();
         assert_eq!(pixels(&rgba), expected);
         assert!(rgba.chunks(4).all(|p| p[2..] == [9, 255]), "padding leaked");
     }
@@ -234,16 +220,19 @@ mod tests {
     #[rstest]
     fn four_quarter_turns_are_the_identity_and_two_mirrors_cancel(picture: (Vec<u8>, usize)) {
         let (data, stride) = picture;
-        let stored = orient(3, 2, Orientation::default(), |y| &data[y * stride..]);
+        let stored = orient(3, 2, Orientation::default(), |y| &data[y * stride..]).unwrap();
         let mut rgba = stored.clone();
         let (mut width, mut height) = (3, 2);
         for _ in 0..4 {
-            rgba = orient(width, height, shown(1, false), |y| &rgba[y * width * 4..]);
+            rgba = orient(width, height, shown(1, false), |y| &rgba[y * width * 4..]).unwrap();
             (width, height) = (height, width);
         }
         assert_eq!(rgba, stored);
-        let once = orient(3, 2, shown(0, true), |y| &stored[y * 12..]);
-        assert_eq!(orient(3, 2, shown(0, true), |y| &once[y * 12..]), stored);
+        let once = orient(3, 2, shown(0, true), |y| &stored[y * 12..]).unwrap();
+        assert_eq!(
+            orient(3, 2, shown(0, true), |y| &once[y * 12..]).unwrap(),
+            stored
+        );
     }
 
     #[rstest]
@@ -283,7 +272,7 @@ mod tests {
 
     /// `orient` over packed rows of a `width`-wide picture.
     fn oriented(rgba: &[u8], width: usize, height: usize, orientation: Orientation) -> Vec<u8> {
-        orient(width, height, orientation, |y| &rgba[y * width * 4..])
+        orient(width, height, orientation, |y| &rgba[y * width * 4..]).unwrap()
     }
 
     /// The size `orientation` shows a `width`×`height` picture at.

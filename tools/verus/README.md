@@ -69,6 +69,14 @@ changes, and each association list becomes exactly its entries stably sorted by
 rank (`by_rank`). Which transforms it reports, and how the loader applies them, is
 outside the proof; unit tests cover both.
 
+[`fcs-video/src/turn.rs`](../../fcs-video/src/turn.rs) turns every decoded video
+frame upright. For any rows and size, Verus proves `orient_into` reads and writes
+in bounds without overflow, and that each shown pixel is exactly the stored pixel
+`stored_at` names for the frame's quarter turns and mirror; `lemma_each_pixel_once`
+proves `stored_at` and `shown_at` undo each other, so every stored pixel is shown
+once and none is lost. The row slices it reads come from FFmpeg's frame buffer,
+whose layout is FFmpeg's contract.
+
 [`fcs-utils/src/quality/laplacian.rs`](../../fcs-utils/src/quality/laplacian.rs)
 holds `laplacian_variance_parts`, the integer core of the sharpness estimate.
 Verus proves every neighbour read is in bounds, nothing overflows (images over
@@ -86,7 +94,7 @@ whose length is exactly twice the input length, Verus proves:
 - The output length is preserved. Empty rows are supported.
 
 The pinned `verus.exe` verifies the production source through a temporary Rust
-module wrapper per file with `--no-cheating`. The check then applies thirty-three
+module wrapper per file with `--no-cheating`. The check then applies thirty-eight
 mutants to temporary copies (skipped slots, columns or rows in each writer, the
 tiled rows running unchecked tiles or pixels outside `lo..hi`, the row and tile
 copies dropping a stride check or ignoring the stride or offset, the lossless
@@ -96,7 +104,9 @@ accepting images too large for exact sums, a TIFF read in the wrong byte order o
 with overlapping values, the bit reader keeping a stuffed zero byte or the wrong
 bits, a Huffman table whose codes overflow or a decoder that skips a code, and the
 AVIF rewrite accepting a box smaller than its header, reading or writing past the
-`ipma` box, dropping a rank or splitting two-byte entries) and
+`ipma` box, dropping a rank or splitting two-byte entries, and the frame turn reading
+the wrong pixel, ignoring the mirror, repeating a row, accepting a wrong-sized output
+or skipping rows) and
 requires Verus to reject each one. The
 wrappers and mutation diagnostics stay in the ignored `cache/verus` directory.
 Normal Cargo builds use the pinned `vstd` crate dependency to expand `verus!`;

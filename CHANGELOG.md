@@ -10,10 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The DNG decoder's tile placement, lossless-JPEG reconstruction, Huffman decoding and TIFF
-  integer reads, and the sharpness score's Laplacian, are now machine-checked by Verus. The
-  sharpness variance is computed from an exact integer numerator, so it can no longer come out
-  negative from rounding. A lossless DNG whose Huffman table is malformed is now refused with an
-  error instead of being decoded into garbage.
+  integer reads, the turning of video frames upright, and the sharpness score's Laplacian, are
+  now machine-checked by Verus, and the DNG decoder is fuzzed in CI. The sharpness variance is
+  computed from an exact integer numerator, so it can no longer come out negative from
+  rounding. A lossless DNG whose Huffman table is malformed is now refused with an error
+  instead of being decoded into garbage.
 - Dependencies: libheif-rs 3.1 and cc 1.15.
 
 ### Fixed
@@ -25,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AVIFs that list their rotation or mirror before the image size failed to load, and a rotated
   or mirrored AVIF loaded as stored. Both are now read, and the image comes out upright. The
   in-place rewrite of the file this needs is checked by Verus.
+- A crafted DNG of a few hundred bytes could claim tiles billions of samples large, and the
+  failed allocation aborted the app. Tiles larger than their data can hold, or than their
+  declared size, are now refused with an error.
 
 ## [3.3.0] - 2026-12-18
 

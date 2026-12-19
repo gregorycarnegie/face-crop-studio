@@ -208,8 +208,10 @@ cargo +nightly-2026-08-24 fuzz run metadata fuzz/corpus/metadata fuzz/seeds/meta
 The 2 GiB process limit includes sanitizer and corpus bookkeeping; any individual
 allocation is still capped at 512 MiB.
 
-Replace `metadata` with `metadata_roundtrip`, `onnx_initializers` or `color` to
-exercise the other parsers. `metadata` only checks the EXIF walkers never panic;
+Replace `metadata` with `metadata_roundtrip`, `onnx_initializers`, `color` or `dng` to
+exercise the other parsers. `dng` runs the linear-DNG decoder (TIFF, Huffman, lossless
+JPEG, tiles) with a 1-megapixel image limit; lossy tiles stop at a mozjpeg stub, as the
+fuzz crate builds no C codecs. `metadata` only checks the EXIF walkers never panic;
 `metadata_roundtrip` builds valid JPEG and PNG files around a fuzzed EXIF payload
 and checks the walkers return it exactly. Synthetic seeds cover float payloads,
 malformed shapes, EXIF orientation, and color syntax. CI restores each target's

@@ -45,6 +45,11 @@ const ACTIVE_AREA: u16 = 50829;
 /// Decode `bytes` if it is a DNG of the kind described above; `Ok(None)` leaves it to
 /// rawloader, so files rawloader already reads keep going through it unchanged.
 pub(super) fn decode(bytes: &[u8]) -> Result<Option<RawImage>, String> {
+    decode_within(bytes, MAX_PIXELS)
+}
+
+/// [`decode`], refusing images over `max_pixels`; the fuzz target sets a small limit.
+pub(super) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Option<RawImage>, String> {
     let Some(tiff) = Tiff::new(bytes) else {
         return Ok(None);
     };
@@ -69,7 +74,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Option<RawImage>, String> {
             "linear DNG with {cpp} samples per pixel is not supported"
         ));
     }
-    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_PIXELS {
+    if width == 0 || height == 0 || width.saturating_mul(height) > max_pixels {
         return Err(format!("linear DNG has unsupported size {width}x{height}"));
     }
 
@@ -178,6 +183,11 @@ fn read_tiles(
     if tile_w == 0 || tile_h == 0 {
         return Err("linear DNG has a zero tile size".into());
     }
+    let tile_samples = tile_w
+        .checked_mul(tile_h)
+        .filter(|&pixels| pixels <= MAX_PIXELS)
+        .ok_or("linear DNG tile is too large")?
+        * 3;
     let across = width.div_ceil(tile_w);
     let down = height.div_ceil(tile_h);
     if offsets.len() < across * down || counts.len() < across * down {
@@ -196,9 +206,9 @@ fn read_tiles(
             let (samples, row_len) = if compression == LOSSLESS_JPEG {
                 // A tile's lossless stream is its samples in row order, however the
                 // encoder split them into JPEG rows and components.
-                (decode_lossless_jpeg(tile, tile_w * tile_h * 3)?, tile_w * 3)
+                (decode_lossless_jpeg(tile, tile_samples)?, tile_w * 3)
             } else {
-                decode_baseline_jpeg(tile)?
+                decode_baseline_jpeg(tile, tile_w, tile_h)?
             };
 
             let (x0, y0) = (tx * tile_w, ty * tile_h);
@@ -213,12 +223,18 @@ fn read_tiles(
     Ok(data)
 }
 
-fn decode_baseline_jpeg(tile: &[u8]) -> Result<(Vec<u16>, usize), String> {
+fn decode_baseline_jpeg(
+    tile: &[u8],
+    tile_w: usize,
+    tile_h: usize,
+) -> Result<(Vec<u16>, usize), String> {
     let failed = |e: std::io::Error| format!("lossy DNG tile: {e}");
-    let mut started = mozjpeg::Decompress::new_mem(tile)
-        .map_err(failed)?
-        .rgb()
-        .map_err(failed)?;
+    let header = mozjpeg::Decompress::new_mem(tile).map_err(failed)?;
+    // Decoding allocates the JPEG's own size, which a crafted file can make enormous.
+    if header.width() > tile_w || header.height() > tile_h {
+        return Err("lossy DNG tile is larger than its declared size".into());
+    }
+    let mut started = header.rgb().map_err(failed)?;
     let width = started.width();
     let pixels: Vec<u8> = started.read_scanlines().map_err(failed)?;
     started.finish().map_err(failed)?;
@@ -428,6 +444,11 @@ impl<'a> Tiff<'a> {
 /// whole image one interleaved scan, as DNG requires. Errors unless it holds exactly
 /// `expected` samples.
 fn decode_lossless_jpeg(data: &[u8], expected: usize) -> Result<Vec<u16>, String> {
+    // Every sample costs at least a one-bit Huffman code. Without this a crafted tile could
+    // claim billions of samples, and failing to allocate them aborts instead of erroring.
+    if expected / 8 > data.len() {
+        return Err("lossless JPEG claims more samples than its data can hold".into());
+    }
     let short = || "lossless JPEG is truncated".to_string();
     if data.get(0..2) != Some(&[0xFF, 0xD8][..]) {
         return Err("lossless JPEG lacks its start marker".into());
@@ -832,5 +853,34 @@ mod tests {
             bytes.truncate(bytes.len() - 20);
             assert!(decode(&bytes).is_err());
         }
+    }
+
+    #[test]
+    fn crafted_sizes_are_refused_before_allocating() {
+        // A tile size whose sample count overflows. TILE_WIDTH and TILE_LENGTH are the
+        // eighth and ninth IFD entries; each value sits 8 bytes into its entry.
+        let mut bytes = tiny_dng(5, 3, 2, false);
+        for entry in [7, 8] {
+            let at = 10 + 12 * entry + 8;
+            bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let err = decode(&bytes).unwrap_err();
+        assert!(err.contains("tile is too large"), "{err}");
+
+        // A lossless stream whose header claims 65535x65535 pixels: refused instead of
+        // allocating 51 GB, which would abort the process.
+        let mut stream = encode(&[0; 12], 2, 3, 8, 1);
+        let sof = stream.windows(2).position(|w| w == [0xFF, 0xC3]).unwrap();
+        stream[sof + 5..sof + 9].copy_from_slice(&[0xFF; 4]);
+        let err = decode_lossless_jpeg(&stream, 65535 * 65535 * 3).unwrap_err();
+        assert!(err.contains("more samples"), "{err}");
+
+        // A lossy tile larger than its declared tile size is refused before decoding.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[128; 16 * 16 * 3], 16, 16, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(decode_baseline_jpeg(&jpeg, 16, 16).is_ok());
+        assert!(decode_baseline_jpeg(&jpeg, 8, 16).is_err());
     }
 }
