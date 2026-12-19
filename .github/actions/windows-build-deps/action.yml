@@ -1,0 +1,57 @@
+name: Windows native build dependencies
+description: >-
+  pkg-config, plus dav1d and libheif from a pinned vcpkg, cached per triplet. Exporting the
+  build environment is left to the caller: ci.yml writes it to GITHUB_ENV, release.yml sets it
+  on the build step only.
+
+inputs:
+  vcpkg-triplet:
+    description: >-
+      x64-windows-static or arm64-windows-static for crt-static builds; x64-windows-static-md for
+      fcs-qt, which links Qt and so the dynamic CRT (see fcs-qt/README.md).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install pkg-config
+      shell: pwsh
+      run: |
+        choco install pkgconfiglite --no-progress -y
+        echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    - name: Cache vcpkg
+      uses: actions/cache@v6
+      with:
+        path: C:\vcpkg\installed
+        # Triplet, not runner.os, so an arch-blind key cannot hand an arm64 leg x64 static libs.
+        # "nohevc" marks the package set below: the cache service prefix-matches keys, so a key
+        # must not be able to match a cache built from a different package set. The 74f5ea45 is
+        # the vcpkg commit pinned below; bump both together.
+        key: vcpkg-74f5ea45-dav1d-libheif-nohevc-de265-${{ inputs.vcpkg-triplet }}
+
+    - name: Install dav1d + libheif (vcpkg)
+      shell: pwsh
+      env:
+        TRIPLET: ${{ inputs.vcpkg-triplet }}
+      run: |
+        # Pinned, not the runner image's C:\vcpkg: an image update brought dav1d 1.5.4, whose
+        # MSVC stdatomic.h fails on VS 18 (C7780 __has_include_next). 74f5ea45ca has dav1d 1.5.5.
+        $vcpkgCommit = '74f5ea45ca78988784b810ad9bbb148ea7ff76d8'
+        if (-not (Test-Path "C:\vcpkg\.git")) { git clone https://github.com/microsoft/vcpkg C:\vcpkg }
+        git -C C:\vcpkg fetch --quiet origin $vcpkgCommit
+        git -C C:\vcpkg checkout --quiet --force $vcpkgCommit
+        if ((git -C C:\vcpkg rev-parse HEAD) -ne $vcpkgCommit) { throw "vcpkg is not at $vcpkgCommit" }
+        & C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+        # libheif[core,libde265] means "no default features, plus libde265".
+        # The defaults are `hevc` (HEVC *encoding* via x265) and `libde265`
+        # (the HEVC decoder). The app only ever decodes HEIC (fcs-utils
+        # load_heic_image), so it needs libde265 and not x265. libde265 was a
+        # base dependency of the port until vcpkg's 2026 libheif updates made
+        # it a feature, after which plain [core] built a libheif that cannot
+        # decode HEIC at all. Pulling x265 in also breaks the link outright:
+        # x265's threadpool.cpp calls Win32 registry APIs and nothing in the
+        # graph links Advapi32, giving LNK2019 on __imp_RegQueryValueExA.
+        # This matches installer-side Linux, which already builds with
+        # -DWITH_LIBDE265=ON -DWITH_X265=OFF.
+        & C:\vcpkg\vcpkg.exe install "dav1d:$env:TRIPLET" "libheif[core,libde265]:$env:TRIPLET"

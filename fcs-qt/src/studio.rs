@@ -1265,4 +1265,166 @@ mod tests {
             path.display()
         );
     }
+
+    /// Studio.qmltypes is written by hand (qtbridge emits no type info) and qmllint only warns
+    /// about members it does not know, so nothing else notices when the two drift apart.
+    #[test]
+    fn the_qmltypes_file_matches_the_qobject_impl() {
+        use std::collections::{BTreeSet, HashMap};
+
+        fn qml_type(rust: &str) -> &'static str {
+            match rust {
+                "bool" => "bool",
+                "i32" => "int",
+                "f64" => "double",
+                "String" => "QString",
+                "Value" => "QVariant",
+                "Vec<Value>" => "QVariantList",
+                "Vec<String>" => "QStringList",
+                other => panic!("no QML type for {other}: add it here"),
+            }
+        }
+        fn camel_case(snake: &str) -> String {
+            let mut words = snake.split('_');
+            let first = words.next().unwrap_or_default().to_owned();
+            words.fold(first, |mut out, word| {
+                let mut chars = word.chars();
+                if let Some(head) = chars.next() {
+                    out.extend(head.to_uppercase());
+                    out.push_str(chars.as_str());
+                }
+                out
+            })
+        }
+
+        // Both sides become lines like "method conflicts(folderUrl: QString): int".
+        let src = include_str!("studio.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        let fields: HashMap<&str, &str> = src
+            .split_once("pub struct Studio {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(',')?.split_once(": "))
+            .collect();
+        let flat = src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut signals = HashMap::new();
+        let mut ours = BTreeSet::new();
+        for (attr, kind) in [("#[qsignal", "signal"), ("#[qslot", "method")] {
+            for chunk in flat.split(attr).skip(1) {
+                let (args, rest) = chunk.split_once(']').unwrap();
+                let (head, ret) = rest
+                    .split(['{', ';'])
+                    .next()
+                    .unwrap()
+                    .split_once(')')
+                    .unwrap();
+                let (name, params) = head
+                    .trim()
+                    .strip_prefix("fn ")
+                    .unwrap()
+                    .split_once('(')
+                    .unwrap();
+                let qml = args
+                    .split_once("qml_name = \"")
+                    .map_or(name, |(_, rest)| rest.split('"').next().unwrap());
+                let params: Vec<String> = params
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|param| !param.is_empty() && !param.ends_with("self"))
+                    .map(|param| {
+                        let (name, ty) = param.split_once(": ").unwrap();
+                        format!("{}: {}", camel_case(name), qml_type(ty))
+                    })
+                    .collect();
+                let ret = ret
+                    .trim()
+                    .strip_prefix("-> ")
+                    .map_or(String::new(), |ty| format!(": {}", qml_type(ty)));
+                ours.insert(format!("{kind} {qml}({}){ret}", params.join(", ")));
+                if kind == "signal" {
+                    signals.insert(name, qml);
+                }
+            }
+        }
+        for chunk in flat.split("qproperty!(").skip(1) {
+            let parts: Vec<&str> = chunk
+                .split_once(");")
+                .unwrap()
+                .0
+                .split(',')
+                .map(str::trim)
+                .collect();
+            let member = parts
+                .iter()
+                .find_map(|p| p.strip_prefix("Member = "))
+                .unwrap();
+            let change = match parts.iter().find_map(|p| p.strip_prefix("Notify = ")) {
+                Some(signal) => format!("notify {}", signals[signal]),
+                None if parts.contains(&"Constant") => "constant".into(),
+                None => String::new(),
+            };
+            let name = parts[0].trim_matches('"');
+            ours.insert(format!(
+                "property {name}: {} {change}",
+                qml_type(fields[member])
+            ));
+        }
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fcs_qt/Studio.qmltypes");
+        let text = fs::read_to_string(&path).unwrap();
+        let quoted = |line: &str, key: &str| {
+            let (_, rest) = line.split_once(&format!("{key}: \""))?;
+            rest.split('"').next().map(str::to_owned)
+        };
+        let mut theirs = BTreeSet::new();
+        let mut block: Option<(&str, String, String, Vec<String>)> = None;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with("Property {") {
+                let change = match quoted(line, "notify") {
+                    Some(signal) => format!("notify {signal}"),
+                    None if line.contains("isPropertyConstant: true") => "constant".into(),
+                    None => String::new(),
+                };
+                let (name, ty) = (quoted(line, "name").unwrap(), quoted(line, "type").unwrap());
+                theirs.insert(format!("property {name}: {ty} {change}"));
+                continue;
+            }
+            for (open, kind) in [("Signal {", "signal"), ("Method {", "method")] {
+                if line.starts_with(open) {
+                    block = Some((kind, String::new(), String::new(), Vec::new()));
+                }
+            }
+            let Some((kind, name, ret, params)) = block.as_mut() else {
+                continue;
+            };
+            if line.starts_with("Parameter {") {
+                let (name, ty) = (quoted(line, "name").unwrap(), quoted(line, "type").unwrap());
+                params.push(format!("{name}: {ty}"));
+                continue;
+            }
+            if let Some(found) = quoted(line, "name") {
+                *name = found;
+            }
+            if let Some(ty) = quoted(line, "type") {
+                *ret = format!(": {ty}");
+            }
+            if line.ends_with('}') {
+                theirs.insert(format!("{kind} {name}({}){ret}", params.join(", ")));
+                block = None;
+            }
+        }
+
+        let only_rust: Vec<_> = ours.difference(&theirs).collect();
+        let only_qmltypes: Vec<_> = theirs.difference(&ours).collect();
+        assert!(
+            only_rust.is_empty() && only_qmltypes.is_empty(),
+            "{} is out of step with studio.rs\nonly in studio.rs: {only_rust:#?}\nonly in Studio.qmltypes: {only_qmltypes:#?}",
+            path.display()
+        );
+        assert!(ours.len() > 50, "parsed only {} members", ours.len());
+    }
 }

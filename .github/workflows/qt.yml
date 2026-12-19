@@ -112,36 +112,13 @@ jobs:
           aqtsource: "git+https://github.com/miurahr/aqtinstall.git@5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7"
 
       # ── Native dependencies ──────────────────────────────────────────────
-      - name: Install pkg-config (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install pkgconfiglite --no-progress -y
-          echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
       # x64-windows-static-md, not ci.yml's static triplet: fcs-qt links Qt, which uses the
       # dynamic CRT, so its C libraries have to as well (see fcs-qt/README.md).
-      - name: Cache vcpkg (Windows)
+      - name: Install native dependencies (Windows)
         if: runner.os == 'Windows'
-        uses: actions/cache@v6
+        uses: ./.github/actions/windows-build-deps
         with:
-          path: C:\vcpkg\installed
-          key: vcpkg-74f5ea45-dav1d-libheif-nohevc-de265-x64-windows-static-md
-
-      - name: Install dav1d + libheif (Windows, vcpkg)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # Pinned, not the runner image's C:\vcpkg: an image update brought dav1d 1.5.4, whose
-          # MSVC stdatomic.h fails on VS 18 (C7780 __has_include_next). 74f5ea45ca has dav1d 1.5.5.
-          # ci.yml, qt.yml and release.yml pin the same commit; bump all three and the cache keys.
-          $vcpkgCommit = '74f5ea45ca78988784b810ad9bbb148ea7ff76d8'
-          if (-not (Test-Path "C:\vcpkg\.git")) { git clone https://github.com/microsoft/vcpkg C:\vcpkg }
-          git -C C:\vcpkg fetch --quiet origin $vcpkgCommit
-          git -C C:\vcpkg checkout --quiet --force $vcpkgCommit
-          if ((git -C C:\vcpkg rev-parse HEAD) -ne $vcpkgCommit) { throw "vcpkg is not at $vcpkgCommit" }
-          & C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
-          & C:\vcpkg\vcpkg.exe install "dav1d:x64-windows-static-md" "libheif[core,libde265]:x64-windows-static-md"
+          vcpkg-triplet: x64-windows-static-md
 
       - name: Install native dependencies (macOS)
         if: runner.os == 'macOS'
