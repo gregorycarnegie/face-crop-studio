@@ -38,6 +38,26 @@ panics (and aborts) across the C boundary. The `QImage` bytes reach it through
 contract; the C++ side zero-fills the image first, so the slice covers
 initialized bytes.
 
+[`fcs-utils/src/image_utils/tiles.rs`](../../fcs-utils/src/image_utils/tiles.rs)
+holds the two writes of the linear-DNG decoder, which reads untrusted files.
+`copy_rows` places each decoded tile in the image: Verus proves every sample lands
+at its image position, nothing beside a tile's rows or outside its rectangle
+changes (so neighbouring tiles cannot overwrite each other), and a tile that does
+not fit is refused without writing anything. `reconstruct_row` rebuilds a row of a
+lossless JPEG from its decoded differences: each sample is the T.81 Annex H
+prediction (`predicted`, written from the standard: initial value, left, above, and
+the seven two-dimensional predictors with their round-down halving) plus its
+difference, modulo 2^16, and no other row changes. The Huffman decoding that
+produces the differences is outside the proof; the decoder's round-trip test
+covers it.
+
+[`fcs-utils/src/quality/laplacian.rs`](../../fcs-utils/src/quality/laplacian.rs)
+holds `laplacian_sums`, the integer core of the sharpness estimate. Verus proves
+every neighbour read is in bounds, the `i64` sums cannot overflow (images over
+2^32 pixels are refused), and the results equal the sum and sum of squares of the
+4-neighbour Laplacian over the interior pixels, as recursive specifications
+define them. The floating-point variance computed from them is outside the proof.
+
 For any `T: Copy`, any input values, and an initially arbitrary output slice
 whose length is exactly twice the input length, Verus proves:
 
@@ -47,10 +67,13 @@ whose length is exactly twice the input length, Verus proves:
 - The output length is preserved. Empty rows are supported.
 
 The pinned `verus.exe` verifies the production source through a temporary Rust
-module wrapper per file with `--no-cheating`. The check then applies twelve
+module wrapper per file with `--no-cheating`. The check then applies twenty-two
 mutants to temporary copies (skipped slots, columns or rows in each writer, the
-tiled rows running unchecked tiles or pixels outside `lo..hi`, and the row copy
-dropping its stride check or ignoring the stride) and
+tiled rows running unchecked tiles or pixels outside `lo..hi`, the row and tile
+copies dropping a stride check or ignoring the stride or offset, the lossless
+prediction halving toward zero, reading the wrong sample or wrapping at the wrong
+modulus, and the Laplacian reading the wrong neighbour, skipping pixels or
+accepting images too large for exact sums) and
 requires Verus to reject each one. The
 wrappers and mutation diagnostics stay in the ignored `cache/verus` directory.
 Normal Cargo builds use the pinned `vstd` crate dependency to expand `verus!`;

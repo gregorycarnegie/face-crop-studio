@@ -5,6 +5,7 @@
 //! Only the pixels and the tags imagepipe needs are read here; colour stays imagepipe's.
 //! Every read is bounds-checked: the file is untrusted input.
 
+use super::tiles;
 use rawloader::{CFA, Orientation, RawImage, RawImageData};
 
 const LINEAR_RAW: u32 = 34892;
@@ -202,12 +203,9 @@ fn read_tiles(
             let (x0, y0) = (tx * tile_w, ty * tile_h);
             let rows = tile_h.min(height - y0);
             let cols = tile_w.min(width - x0) * 3;
-            if cols > row_len || rows * row_len > samples.len() {
+            let offset = (y0 * width + x0) * 3;
+            if !tiles::copy_rows(&samples, row_len, &mut data, offset, width * 3, rows, cols) {
                 return Err("linear DNG tile decoded smaller than its declared size".into());
-            }
-            for r in 0..rows {
-                let dst = ((y0 + r) * width + x0) * 3;
-                data[dst..dst + cols].copy_from_slice(&samples[r * row_len..r * row_len + cols]);
             }
         }
     }
@@ -524,7 +522,7 @@ fn decode_lossless_jpeg(data: &[u8], expected: usize) -> Result<Vec<u16>, String
                         width * height * n
                     ));
                 }
-                let initial = 1i32 << (u32::from(precision) - point_transform - 1);
+                let initial = 1u16 << (u32::from(precision) - point_transform - 1);
                 return decode_scan(
                     &mut Bits::new(&data[pos.min(data.len())..]),
                     &comp_tables,
@@ -547,51 +545,42 @@ fn decode_scan(
     width: usize,
     total: usize,
     predictor: u8,
-    initial: i32,
+    initial: u16,
     point_transform: u32,
 ) -> Result<Vec<u16>, String> {
     let n = tables.len();
     let stride = width * n;
     let mut out = vec![0u16; total];
-    for i in 0..total {
-        let (row, col) = (i / stride, i % stride / n);
-        let at = |j: usize| i32::from(out[j]);
-        let prediction = match (row, col) {
-            (0, 0) => initial,
-            (0, _) => at(i - n),
-            (_, 0) => at(i - stride),
-            _ => {
-                let (a, b, c) = (at(i - n), at(i - stride), at(i - stride - n));
-                match predictor {
-                    1 => a,
-                    2 => b,
-                    3 => c,
-                    4 => a + b - c,
-                    5 => a + ((b - c) >> 1),
-                    6 => b + ((a - c) >> 1),
-                    _ => (a + b) >> 1,
-                }
-            }
-        };
-        let diff = match tables[i % n].decode(bits)? {
-            0 => 0,
-            16 => 32768,
-            s @ 1..=15 => {
-                let v = bits.take(u32::from(s)) as i32;
-                if v < 1 << (s - 1) {
-                    v - (1 << s) + 1
-                } else {
-                    v
-                }
-            }
-            s => return Err(format!("lossless JPEG difference category {s} is invalid")),
-        };
-        out[i] = ((prediction + diff) & 0xFFFF) as u16;
+    // A row's differences are decoded first, then its samples rebuilt by the verified
+    // `reconstruct_row`; the categories below keep every difference in (-32768, 32768].
+    let mut diffs = vec![0i32; stride];
+    for row in 0..total / stride {
+        for (k, slot) in diffs.iter_mut().enumerate() {
+            *slot = decode_difference(tables[k % n], bits)?;
+        }
+        tiles::reconstruct_row(&mut out, row, stride, n, predictor, initial, &diffs);
     }
     if point_transform > 0 {
         out.iter_mut().for_each(|v| *v <<= point_transform);
     }
     Ok(out)
+}
+
+/// One Huffman-coded difference, as T.81 Annex H codes it.
+fn decode_difference(table: &Huffman, bits: &mut Bits) -> Result<i32, String> {
+    Ok(match table.decode(bits)? {
+        0 => 0,
+        16 => 32768,
+        s @ 1..=15 => {
+            let v = bits.take(u32::from(s)) as i32;
+            if v < 1 << (s - 1) {
+                v - (1 << s) + 1
+            } else {
+                v
+            }
+        }
+        s => return Err(format!("lossless JPEG difference category {s} is invalid")),
+    })
 }
 
 /// A canonical Huffman table, decoded by code length as T.81 Annex F describes.
@@ -854,5 +843,98 @@ mod tests {
     #[test]
     fn non_tiff_bytes_are_left_to_rawloader() {
         assert!(matches!(decode(b"not a tiff at all"), Ok(None)));
+    }
+
+    /// A little-endian linear DNG of `width` x `height` RGB pixels in `tile` x `tile` 8-bit
+    /// lossless-JPEG tiles, sample (x, y, c) holding `(y * width + x) * 3 + c`; `with_table`
+    /// adds a linearization table that doubles every value.
+    fn tiny_dng(width: usize, height: usize, tile: usize, with_table: bool) -> Vec<u8> {
+        let mut tiles = Vec::new();
+        for ty in 0..height.div_ceil(tile) {
+            for tx in 0..width.div_ceil(tile) {
+                let mut samples = vec![0u16; tile * tile * 3];
+                for (i, s) in samples.iter_mut().enumerate() {
+                    let (x, y, c) = (tx * tile + i / 3 % tile, ty * tile + i / 3 / tile, i % 3);
+                    if x < width && y < height {
+                        *s = ((y * width + x) * 3 + c) as u16;
+                    }
+                }
+                tiles.push(encode(&samples, tile, 3, 8, 1));
+            }
+        }
+
+        let entries = 11 + usize::from(with_table);
+        let offsets_at = 8 + 2 + 12 * entries + 4;
+        let counts_at = offsets_at + 4 * tiles.len();
+        let table_at = counts_at + 4 * tiles.len();
+        let mut data_at = table_at + 512;
+        let tile_at: Vec<u32> = tiles
+            .iter()
+            .map(|t| {
+                data_at += t.len();
+                (data_at - t.len()) as u32
+            })
+            .collect();
+
+        let n = tiles.len() as u32;
+        // (tag, type, count, value or offset), in ascending tag order as TIFF requires.
+        let mut fields = vec![
+            (NEW_SUBFILE_TYPE, 4u16, 1u32, 0u32),
+            (IMAGE_WIDTH, 4, 1, width as u32),
+            (IMAGE_LENGTH, 4, 1, height as u32),
+            (BITS_PER_SAMPLE, 3, 1, 8),
+            (COMPRESSION, 3, 1, LOSSLESS_JPEG),
+            (PHOTOMETRIC, 3, 1, LINEAR_RAW),
+            (SAMPLES_PER_PIXEL, 3, 1, 3),
+            (TILE_WIDTH, 4, 1, tile as u32),
+            (TILE_LENGTH, 4, 1, tile as u32),
+            (TILE_OFFSETS, 4, n, offsets_at as u32),
+            (TILE_BYTE_COUNTS, 4, n, counts_at as u32),
+        ];
+        if with_table {
+            fields.push((LINEARIZATION_TABLE, 3, 256, table_at as u32));
+        }
+
+        let mut out = b"II*\0\x08\0\0\0".to_vec();
+        out.extend((entries as u16).to_le_bytes());
+        for (tag, kind, count, value) in fields {
+            out.extend(tag.to_le_bytes());
+            out.extend(kind.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        out.extend([0; 4]); // no next IFD
+        out.extend(tile_at.iter().flat_map(|at| at.to_le_bytes()));
+        out.extend(tiles.iter().flat_map(|t| (t.len() as u32).to_le_bytes()));
+        out.extend((0..256u16).flat_map(|v| (v * 2).to_le_bytes()));
+        tiles.iter().for_each(|t| out.extend(t));
+        out
+    }
+
+    #[test]
+    fn tiles_are_stitched_clipped_and_linearized() {
+        // 5x3 in 2x2 tiles: a 3x2 grid whose last column and row are clipped.
+        let (width, height) = (5, 3);
+        let stored: Vec<u16> = (0..width * height * 3).map(|v| v as u16).collect();
+        for (with_table, expected) in [
+            (false, stored.clone()),
+            (true, stored.iter().map(|v| v * 2).collect()),
+        ] {
+            let mut bytes = tiny_dng(width, height, 2, with_table);
+            let raw = decode(&bytes)
+                .unwrap()
+                .expect("a linear DNG this decoder takes");
+            assert_eq!((raw.width, raw.height, raw.cpp), (width, height, 3));
+            let RawImageData::Integer(data) = &raw.data else {
+                panic!("integer samples expected");
+            };
+            assert_eq!(*data, expected, "with_table {with_table}");
+            // Without a table the white level is the 8-bit maximum; with one, the table's top.
+            assert_eq!(raw.whitelevels[0], if with_table { 510 } else { 255 });
+
+            // A tile cut short of its declared length is an error, not a panic.
+            bytes.truncate(bytes.len() - 20);
+            assert!(decode(&bytes).is_err());
+        }
     }
 }

@@ -13,6 +13,8 @@
 //! such as auto-selecting the sharpest face or applying filename suffixes.
 
 use image::{DynamicImage, GenericImageView, GrayImage};
+
+mod laplacian;
 use serde::{Deserialize, Serialize};
 
 /// Laplacian variance threshold for high quality images.
@@ -197,41 +199,12 @@ pub fn laplacian_variance(img: &DynamicImage) -> f64 {
     let gray: GrayImage = img_to_process.to_luma8();
     let (width, height) = gray.dimensions();
 
-    if width < 3 || height < 3 {
+    // `None` for an image without interior pixels; never too large after the downscale.
+    let Some((sum, sum_sq)) =
+        laplacian::laplacian_sums(gray.as_raw(), width as usize, height as usize)
+    else {
         return 0.0;
-    }
-
-    let raw = gray.as_raw();
-    let stride = width as usize;
-
-    let mut sum: i64 = 0;
-    let mut sum_sq: i64 = 0;
-
-    // Single-pass Laplacian calculation using integer arithmetic
-    // Kernel:
-    //  0  1  0
-    //  1 -4  1
-    //  0  1  0
-
-    // Iterate over the inner pixels
-    for y in 1..height - 1 {
-        let row_offset = (y as usize) * stride;
-        for x in 1..width - 1 {
-            let idx = row_offset + (x as usize);
-
-            // Direct buffer access (safe because we are within bounds)
-            let p_c = raw[idx] as i16;
-            let p_u = raw[idx - stride] as i16;
-            let p_d = raw[idx + stride] as i16;
-            let p_l = raw[idx - 1] as i16;
-            let p_r = raw[idx + 1] as i16;
-
-            let lap = (p_u + p_d + p_l + p_r - 4 * p_c) as i64;
-
-            sum += lap;
-            sum_sq += lap * lap;
-        }
-    }
+    };
 
     let count = ((width - 2) * (height - 2)) as f64;
     let mean = (sum as f64) / count;

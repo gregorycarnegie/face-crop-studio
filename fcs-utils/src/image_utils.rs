@@ -182,6 +182,8 @@ use rows::pack_rows;
 mod linear_dng;
 #[cfg(any(feature = "heic", test))]
 mod rows;
+#[cfg(feature = "raw")]
+mod tiles;
 mod unpack;
 pub use unpack::unpack_rows;
 

@@ -14,6 +14,8 @@ function Update-SourceOnce([string] $source, [string] $before, [string] $after) 
 $files = @{
     output = @('fcs-core/src/cpu/output.rs', 'cpu', 'output')
     unpack = @('fcs-utils/src/image_utils/unpack.rs', 'image_utils', 'unpack')
+    tiles = @('fcs-utils/src/image_utils/tiles.rs', 'image_utils', 'tiles')
+    laplacian = @('fcs-utils/src/quality/laplacian.rs', 'quality', 'laplacian')
 }
 $log = Join-Path $cache 'mutation.log'
 function Write-Wrapper([string] $name, [string] $modulePath) {
@@ -52,7 +54,17 @@ try {
         @('unpack', 'if stride < row_bytes {', 'if false {', 'row copy that lets rows overlap'),
         @('unpack', 'if height == 0 {', 'if height <= 1 {', 'row copy that skips a one-row image'),
         @('unpack', 'y += 1;', 'y += 2;', 'row copy that skips rows'),
-        @('unpack', 'let at = y * stride;', 'let at = y * row_bytes;', 'row copy that ignores the stride')
+        @('unpack', 'let at = y * stride;', 'let at = y * row_bytes;', 'row copy that ignores the stride'),
+        @('tiles', 'if src_stride < cols || dst_stride < cols {', 'if src_stride < cols {', 'tile copy whose rows run into the next'),
+        @('tiles', '        r += 1;', '        r += 2;', 'tile copy that skips rows'),
+        @('tiles', 'let at = offset + r * dst_stride;', 'let at = r * dst_stride;', 'tile copy that ignores its offset'),
+        @('tiles', '-((b - a + 1) / 2)', '-((b - a) / 2)', 'prediction that halves toward zero'),
+        @('tiles', 'let c = out[i - stride - n] as i32;', 'let c = out[i - stride] as i32;', 'prediction that reads the wrong corner sample'),
+        @('tiles', 'let a = out[i - n] as i32;', 'let a = out[i - 1] as i32;', 'prediction that takes its left sample from another component'),
+        @('tiles', '% 65536) as u16;', '% 65535) as u16;', 'reconstruction that wraps at the wrong modulus'),
+        @('laplacian', 'let p_d = raw[idx + width] as i16;', 'let p_d = raw[idx + 1] as i16;', 'Laplacian that reads the wrong neighbour'),
+        @('laplacian', '            x += 1;', '            x += 2;', 'Laplacian that skips pixels'),
+        @('laplacian', 'if width < 3 || height < 3 || raw.len() > u32::MAX as usize {', 'if width < 3 || height < 3 {', 'Laplacian that accepts images too large for exact sums')
     )
     foreach ($m in $mutants) {
         $source = [IO.File]::ReadAllText((Join-Path $root $files[$m[0]][0])).Replace("`r`n", "`n")

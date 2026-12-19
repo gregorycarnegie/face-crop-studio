@@ -10,6 +10,8 @@ on:
       - fcs-core/src/cpu/**
       - fcs-utils/Cargo.toml
       - fcs-utils/src/image_utils/unpack.rs
+      - fcs-utils/src/image_utils/tiles.rs
+      - fcs-utils/src/quality/laplacian.rs
       - tools/safety/**
       - tools/verus/**
       - .github/workflows/verus.yml
@@ -21,6 +23,8 @@ on:
       - fcs-core/src/cpu/**
       - fcs-utils/Cargo.toml
       - fcs-utils/src/image_utils/unpack.rs
+      - fcs-utils/src/image_utils/tiles.rs
+      - fcs-utils/src/quality/laplacian.rs
       - tools/safety/**
       - tools/verus/**
       - .github/workflows/verus.yml
