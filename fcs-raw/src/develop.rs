@@ -57,6 +57,12 @@ impl Raw {
         };
 
         let to_srgb = color::srgb_from_camera(self.xyz_to_cam.as_ref());
+        // With a hue/saturation map: camera to linear ProPhoto, the map, then sRGB.
+        let mapped = self.hue_sat_map.as_ref().map(|map| {
+            let to_prophoto = color::prophoto_from_srgb();
+            let back = color::inverse(&to_prophoto).unwrap_or(color::IDENTITY);
+            (map, color::mul(&to_prophoto, &to_srgb), back)
+        });
         let curve = color::srgb_curve();
         let top = (color::CURVE_SIZE - 1) as f32;
         let (cx, cy, cw, ch) = self.crop;
@@ -68,7 +74,13 @@ impl Raw {
         for y in cy..cy + ch {
             let row = &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3];
             for px in row.as_chunks::<3>().0 {
-                for v in color::apply(&to_srgb, *px) {
+                let rgb = match &mapped {
+                    Some((map, into, back)) => {
+                        color::apply(back, map.apply(color::apply(into, *px)))
+                    }
+                    None => color::apply(&to_srgb, *px),
+                };
+                for v in rgb {
                     pixels.push(curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize]);
                 }
             }
@@ -113,8 +125,33 @@ mod tests {
             white: [1000.0; 3],
             neutral: [1.0; 3],
             xyz_to_cam: None,
+            hue_sat_map: None,
             orientation: 1,
         }
+    }
+
+    #[test]
+    fn a_hue_sat_map_is_applied_between_camera_and_srgb() {
+        let mut r = raw(3, None, vec![600, 300, 150], 1, 1);
+        let plain = r.develop().unwrap().pixels;
+        let map = |entry| crate::HueSatMap {
+            divisions: [6, 2, 1],
+            srgb_value: false,
+            entries: vec![entry; 12],
+        };
+        // A map that changes nothing changes nothing.
+        r.hue_sat_map = Some(map([0.0, 1.0, 1.0]));
+        let same = r.develop().unwrap().pixels;
+        for (a, b) in plain.iter().zip(&same) {
+            assert_that!(a.abs_diff(*b), le(1));
+        }
+        // One that takes all saturation leaves grey.
+        r.hue_sat_map = Some(map([0.0, 0.0, 1.0]));
+        let grey = r.develop().unwrap().pixels;
+        assert_that!(
+            grey,
+            elements_are![gt(&plain[1]), eq(&grey[0]), eq(&grey[0])]
+        );
     }
 
     #[test]

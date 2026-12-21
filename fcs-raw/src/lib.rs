@@ -26,6 +26,7 @@ mod tiff;
 mod tiff_reads;
 mod tiles;
 
+pub use color::HueSatMap;
 pub use develop::Rgb8;
 pub use dng::{Black, MAX_PIXELS, Raw, decode_within};
 pub use geometry::Rect;

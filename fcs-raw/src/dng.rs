@@ -1,7 +1,7 @@
 //! DNG files (Adobe DNG specification 1.7): the full-resolution image's samples and the
 //! tags needed to develop them. Every read and size is checked: the file is untrusted.
 
-use crate::color::{self, IDENTITY};
+use crate::color::{self, HueSatMap, IDENTITY};
 use crate::geometry::{self, Rect};
 use crate::tiff::{Ifd, Tiff};
 use crate::{Result, jpeg, packed, tiles};
@@ -44,7 +44,11 @@ const AS_SHOT_WHITE_XY: u16 = 50729;
 const CALIBRATION_ILLUMINANT: [u16; 2] = [50778, 50779];
 const ACTIVE_AREA: u16 = 50829;
 const FORWARD_MATRIX: [u16; 2] = [50964, 50965];
+const PROFILE_HUE_SAT_MAP_DIMS: u16 = 50937;
 const PROFILE_HUE_SAT_MAP_DATA: [u16; 2] = [50938, 50939];
+const PROFILE_HUE_SAT_MAP_ENCODING: u16 = 51107;
+/// Hue/saturation map divisions refused beyond: Adobe's profiles use a few thousand.
+const MAX_MAP_DIVISIONS: usize = 1 << 20;
 const OPCODE_LISTS: [u16; 3] = [51008, 51009, 51022];
 
 const CFA: u32 = 32803;
@@ -83,6 +87,8 @@ pub struct Raw {
     pub neutral: [f32; 3],
     /// XYZ (under D65) to camera colour, when the file has a colour matrix.
     pub xyz_to_cam: Option<[[f32; 3]; 3]>,
+    /// The colour profile's hue/saturation/value map, blended for the shot, when it has one.
+    pub hue_sat_map: Option<HueSatMap>,
     /// EXIF orientation, 1 to 8.
     pub orientation: u16,
 }
@@ -183,8 +189,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     let black = black_levels(&tiff, &raw, cpp, area)?;
     let white = per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, white_default)?;
-    let (xyz_to_cam, neutral) = if cpp == 1 && cfa.is_none() {
-        (None, [1.0; 3])
+    let (xyz_to_cam, neutral, hue_sat_map) = if cpp == 1 && cfa.is_none() {
+        (None, [1.0; 3], None)
     } else {
         colour(&tiff, &ifd0)?
     };
@@ -201,6 +207,7 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         white,
         neutral,
         xyz_to_cam,
+        hue_sat_map,
         orientation: if (1..=8).contains(&orientation) {
             orientation as u16
         } else {
@@ -349,13 +356,52 @@ fn matrix(values: &[f64]) -> Option<Matrix> {
         .then(|| std::array::from_fn(|r| std::array::from_fn(|c| values[r * 3 + c] as f32)))
 }
 
-/// One colour calibration: its illuminant's colour temperature, and its ColorMatrix,
-/// CameraCalibration and ForwardMatrix.
+/// One colour calibration: its illuminant's colour temperature, its ColorMatrix,
+/// CameraCalibration and ForwardMatrix, and its hue/saturation map's entries.
 struct Calibration {
     kelvin: f32,
     cm: Matrix,
     cc: Matrix,
     fm: Option<Matrix>,
+    map: Option<Vec<[f32; 3]>>,
+}
+
+/// The hue/saturation map's divisions and value encoding, when they make a usable map.
+fn map_shape(tiff: &Tiff, ifd0: &Ifd) -> Result<Option<([usize; 3], bool)>> {
+    let dims = match tiff.get(ifd0, PROFILE_HUE_SAT_MAP_DIMS)?.as_deref() {
+        Some(&[h, s]) => [h, s, 1.0],
+        Some(&[h, s, v]) => [h, s, v],
+        _ => return Ok(None),
+    }
+    .map(|d| d as usize);
+    let usable = dims[0] >= 1
+        && dims[1] >= 2
+        && dims[2] >= 1
+        && dims[0]
+            .checked_mul(dims[1])
+            .and_then(|n| n.checked_mul(dims[2]))
+            .is_some_and(|n| n <= MAX_MAP_DIVISIONS);
+    let srgb = tiff.uint_or(ifd0, PROFILE_HUE_SAT_MAP_ENCODING, 0)? == 1;
+    Ok(usable.then_some((dims, srgb)))
+}
+
+/// A map table of `divisions` entries, when it has them all and every one is finite with
+/// non-negative scales.
+fn map_entries(
+    tiff: &Tiff,
+    ifd0: &Ifd,
+    tag: u16,
+    divisions: usize,
+) -> Result<Option<Vec<[f32; 3]>>> {
+    let fine = |e: &[f32; 3]| e.iter().all(|x| x.is_finite()) && e[1] >= 0.0 && e[2] >= 0.0;
+    Ok(tiff
+        .get(ifd0, tag)?
+        .filter(|v| v.len() == divisions * 3)
+        .map(|v| -> Vec<[f32; 3]> {
+            let (entries, _) = v.as_chunks::<3>();
+            entries.iter().map(|e| e.map(|x| x as f32)).collect()
+        })
+        .filter(|entries| entries.iter().all(fine)))
 }
 
 /// Three positive values, or `None`.
@@ -369,20 +415,18 @@ fn positive(values: Option<Vec<f64>>) -> Option<[f32; 3]> {
 /// maps camera colour. The two calibrations are interpolated by inverse colour temperature
 /// at the shot's white, found from AsShotNeutral by iteration or given by AsShotWhiteXY;
 /// AnalogBalance and CameraCalibration are applied. The ForwardMatrix is used when every
-/// calibration taken has one and the profile has no hue/saturation map: one fitted to
-/// precede a map is not colorimetric on its own (Adobe's profiles move much of their
-/// saturation into the map). Otherwise the matrix is adapted (Bradford) from the shot's
-/// white to D65. A calibration under a non-standard illuminant is used only when there is no
+/// calibration taken has one; otherwise the matrix is adapted (Bradford) from the shot's
+/// white to D65. The hue/saturation maps are blended alike, for develop to apply. A calibration under a non-standard illuminant is used only when there is no
 /// standard one, and is read as D65's (Adobe's linear DNG exports). A shot without either
 /// as-shot tag is read as lit by D65.
-/// shortcut: ProfileHueSatMap is unapplied, CameraCalibration is applied whatever its
-/// signature, and DNG 1.6's third illuminant is unread; apply the map to use the
-/// ForwardMatrices that precede one, and check CameraCalibrationSignature and read
-/// IlluminantData when a file needs them.
-fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
+/// shortcut: CameraCalibration is applied whatever its signature, DNG 1.6's third
+/// illuminant is unread, and the look table and tone curve are not applied; check
+/// CameraCalibrationSignature, read IlluminantData, and apply ProfileLookTable and
+/// ProfileToneCurve when files need them.
+fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3], Option<HueSatMap>)> {
     let read =
         |tag| -> Result<Option<Matrix>> { Ok(tiff.get(ifd0, tag)?.as_deref().and_then(matrix)) };
-    let mapped = PROFILE_HUE_SAT_MAP_DATA.iter().any(|&tag| ifd0.has(tag));
+    let shape = map_shape(tiff, ifd0)?;
     let mut found = Vec::new();
     for i in 0..2 {
         let Some(cm) = read(COLOR_MATRIX[i])? else {
@@ -393,10 +437,12 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
             kelvin: color::temperature(white.unwrap_or(color::D65)),
             cm,
             cc: read(CAMERA_CALIBRATION[i])?.unwrap_or(IDENTITY),
-            fm: if mapped {
-                None
-            } else {
-                read(FORWARD_MATRIX[i])?
+            fm: read(FORWARD_MATRIX[i])?,
+            map: match shape {
+                Some((d, _)) => {
+                    map_entries(tiff, ifd0, PROFILE_HUE_SAT_MAP_DATA[i], d.iter().product())?
+                }
+                None => None,
             },
         };
         found.push((white.is_some(), calibration));
@@ -407,7 +453,7 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
         (&[a, b], _) => (a, b),
         (&[a], _) => (a, a),
         (_, Some((_, a))) => (a, a),
-        (_, None) => return Ok((None, as_shot.unwrap_or([1.0; 3]))),
+        (_, None) => return Ok((None, as_shot.unwrap_or([1.0; 3]), None)),
     };
 
     let ab = color::diag(
@@ -418,7 +464,7 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
             .map_or([1.0; 3], |v| [v[0] as f32, v[1] as f32, v[2] as f32]),
     );
     // At a white of chromaticity `xy`: XYZ to camera, AnalogBalance times CameraCalibration,
-    // and the ForwardMatrix.
+    // the ForwardMatrix, and the weight of calibration one.
     let at = |xy: [f32; 2]| {
         let g = color::weight(
             color::temperature(color::xy_to_xyz(xy)),
@@ -431,6 +477,7 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
             color::mul(&abcc, &color::lerp(&one.cm, &two.cm, g)),
             abcc,
             fm,
+            g,
         )
     };
     // The neutral a white of chromaticity `xy` gives, when it is a usable one.
@@ -465,7 +512,7 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
         .or_else(|| lit_by(color::D65_XY))
         .unwrap_or((color::D65_XY, [1.0; 3]));
 
-    let (xyz_to_cam, abcc, fm) = at(xy);
+    let (xyz_to_cam, abcc, fm, g) = at(xy);
     // With a ForwardMatrix, camera to XYZ (D50) is FM * D * inverse(AB * CC), D scaling the
     // reference neutral to one; the inverse, taking D65 XYZ, is XYZ (D65) to camera.
     let forward = fm.and_then(|fm| {
@@ -486,7 +533,24 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
     let xyz_to_cam = forward.unwrap_or_else(|| {
         color::mul(&xyz_to_cam, &color::adapt(color::D65, color::xy_to_xyz(xy)))
     });
-    Ok((Some(xyz_to_cam), neutral))
+    // Both calibrations' maps blended by the same weight, or whichever one there is.
+    let entries = match (&one.map, &two.map) {
+        (Some(a), Some(b)) => Some(
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| std::array::from_fn(|k| a[k] * g + b[k] * (1.0 - g)))
+                .collect(),
+        ),
+        (a, b) => a.clone().or_else(|| b.clone()),
+    };
+    let hue_sat_map = shape
+        .zip(entries)
+        .map(|((divisions, srgb_value), entries)| HueSatMap {
+            divisions,
+            srgb_value,
+            entries,
+        });
+    Ok((Some(xyz_to_cam), neutral, hue_sat_map))
 }
 
 /// How the main image is cut up: tiles, or strips as full-width tiles.
@@ -1249,12 +1313,117 @@ mod tests {
         ];
         let with_both = decode_with(both.to_vec()).unwrap();
         assert_that!((with_both[0][0] - without[0][0]).abs(), gt(1e-2));
-        // Unless either hue/saturation map follows them.
-        for map in PROFILE_HUE_SAT_MAP_DATA {
-            let mut fields = both.to_vec();
-            fields.push(Field(map, 4, vec![0; 3]));
-            assert_close(decode_with(fields), without);
+        // A hue/saturation map after them does not stop them being used.
+        let mut fields = both.to_vec();
+        fields.extend(hue_sat_map([6, 2], &[[10.0, 1.0, 1.0]; 12], &[]));
+        assert_close(decode_with(fields), with_both);
+    }
+
+    /// FLOAT values.
+    fn floats(tag: u16, values: &[f32]) -> Field {
+        Field(tag, 11, values.iter().map(|v| v.to_bits()).collect())
+    }
+
+    /// Hue/saturation map tags: `dims`, and the two tables, either left out when empty.
+    fn hue_sat_map(dims: [u32; 2], one: &[[f32; 3]], two: &[[f32; 3]]) -> Vec<Field> {
+        let mut fields = vec![Field(PROFILE_HUE_SAT_MAP_DIMS, 4, dims.to_vec())];
+        for (tag, table) in PROFILE_HUE_SAT_MAP_DATA.into_iter().zip([one, two]) {
+            if !table.is_empty() {
+                fields.push(floats(tag, table.as_flattened()));
+            }
         }
+        fields
+    }
+
+    /// Decode a camera calibrated under A and D65 with `extra`, shot under D50.
+    fn under_d50(extra: Vec<Field>) -> Raw {
+        let [x, y] = color::D50_XY;
+        let mut fields = two_calibrations();
+        fields.push(Field(
+            AS_SHOT_WHITE_XY,
+            5,
+            ratios(
+                &[(x * 1e6).round() as u32, (y * 1e6).round() as u32],
+                1_000_000,
+            ),
+        ));
+        fields.extend(extra);
+        decode(&cfa_dng(12, true, fields).0).unwrap()
+    }
+
+    #[gtest]
+    fn hue_sat_maps_are_blended_like_the_matrices() {
+        let raw = under_d50(hue_sat_map(
+            [6, 2],
+            &[[10.0, 1.0, 1.0]; 12],
+            &[[30.0, 2.0, 0.5]; 12],
+        ));
+        let map = raw.hue_sat_map.unwrap();
+        expect_that!(map.divisions, eq([6, 2, 1]));
+        expect_that!(map.srgb_value, eq(false));
+        // D50 takes about a quarter of the A calibration, the first.
+        let g = blend_at(color::D50)[0][0] / 2.0 - 0.5;
+        let want = [
+            10.0 * g + 30.0 * (1.0 - g),
+            g + 2.0 * (1.0 - g),
+            g + 0.5 * (1.0 - g),
+        ];
+        for e in &map.entries {
+            for k in 0..3 {
+                expect_that!(e[k], near(want[k], 1e-4));
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::only_the_first(&[[10.0, 1.0, 1.0]; 12], &[], 10.0)]
+    #[case::only_the_second(&[], &[[30.0, 1.0, 1.0]; 12], 30.0)]
+    fn a_lone_hue_sat_map_is_taken_as_it_is(
+        #[case] one: &[[f32; 3]],
+        #[case] two: &[[f32; 3]],
+        #[case] shift: f32,
+    ) {
+        let map = under_d50(hue_sat_map([6, 2], one, two))
+            .hue_sat_map
+            .unwrap();
+        assert_that!(map.entries, each(eq(&[shift, 1.0, 1.0])));
+    }
+
+    #[gtest]
+    fn a_hue_sat_map_reads_its_value_divisions_and_encoding() {
+        let mut fields = hue_sat_map([2, 2], &[[0.0, 1.0, 1.0]; 12], &[]);
+        fields[0] = Field(PROFILE_HUE_SAT_MAP_DIMS, 4, vec![2, 2, 3]);
+        fields.push(Field(PROFILE_HUE_SAT_MAP_ENCODING, 4, vec![1]));
+        let map = under_d50(fields).hue_sat_map.unwrap();
+        expect_that!(map.divisions, eq([2, 2, 3]));
+        expect_that!(map.srgb_value, eq(true));
+    }
+
+    #[rstest]
+    #[case::no_hue_divisions(vec![0, 2], 0)]
+    #[case::one_saturation_division(vec![12, 1], 12)]
+    #[case::no_value_divisions(vec![6, 2, 0], 12)]
+    #[case::one_dimension(vec![12], 12)]
+    #[case::too_many_divisions(vec![1 << 11, 1 << 10], 12)]
+    #[case::too_few_entries(vec![6, 2], 11)]
+    #[case::too_many_entries(vec![6, 2], 13)]
+    fn malformed_hue_sat_maps_are_ignored(#[case] dims: Vec<u32>, #[case] entries: usize) {
+        let mut fields = hue_sat_map([0, 0], &vec![[0.0, 1.0, 1.0]; entries], &[]);
+        fields[0] = Field(PROFILE_HUE_SAT_MAP_DIMS, 4, dims);
+        assert_that!(under_d50(fields).hue_sat_map, none());
+    }
+
+    #[rstest]
+    #[case::not_finite([f32::NAN, 1.0, 1.0])]
+    #[case::negative_saturation([0.0, -1.0, 1.0])]
+    #[case::negative_value([0.0, 1.0, -1.0])]
+    fn hue_sat_maps_with_bad_entries_are_ignored(#[case] bad: [f32; 3]) {
+        let mut table = [[0.0, 1.0, 1.0]; 12];
+        table[7] = bad;
+        assert_that!(
+            under_d50(hue_sat_map([6, 2], &table, &[])).hue_sat_map,
+            none()
+        );
     }
 
     #[rstest]

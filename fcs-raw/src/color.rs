@@ -150,16 +150,119 @@ pub const CURVE_SIZE: usize = 1 << 14;
 /// The sRGB transfer curve from linear [0, 1], sampled at [`CURVE_SIZE`] points.
 pub fn srgb_curve() -> Vec<u8> {
     (0..CURVE_SIZE)
-        .map(|i| {
-            let v = i as f32 / (CURVE_SIZE - 1) as f32;
-            let encoded = if v <= 0.003_130_8 {
-                12.92 * v
-            } else {
-                1.055 * v.powf(1.0 / 2.4) - 0.055
-            };
-            (encoded * 255.0 + 0.5) as u8
-        })
+        .map(|i| (srgb_encode(i as f32 / (CURVE_SIZE - 1) as f32) * 255.0 + 0.5) as u8)
         .collect()
+}
+
+/// The sRGB transfer function, linear [0, 1] to encoded [0, 1].
+fn srgb_encode(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Linear ProPhoto (ROMM) RGB to XYZ under D50, from ISO 22028-2's primaries.
+const XYZ_D50_FROM_PROPHOTO: Matrix = [
+    [0.797_674_9, 0.135_191_7, 0.031_353_4],
+    [0.288_040_2, 0.711_874_1, 0.000_085_7],
+    [0.0, 0.0, 0.825_21],
+];
+
+/// Linear sRGB to linear ProPhoto RGB: sRGB to XYZ, Bradford from D65 to D50, ProPhoto.
+pub fn prophoto_from_srgb() -> Matrix {
+    let from_xyz = inverse(&XYZ_D50_FROM_PROPHOTO).unwrap_or(IDENTITY);
+    mul(&from_xyz, &mul(&adapt(D65, D50), &XYZ_FROM_SRGB))
+}
+
+/// A DNG profile's hue/saturation/value map (ProfileHueSatMap), blended for the shot: for
+/// each division of hue, saturation and value, a hue shift in degrees and scales for
+/// saturation and value, applied in linear ProPhoto RGB as chapter 6 of the DNG
+/// specification describes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HueSatMap {
+    /// Divisions of hue (around the circle), saturation and value: at least 1, 2 and 1.
+    pub divisions: [usize; 3],
+    /// Whether value is looked up sRGB-encoded (ProfileHueSatMapEncoding 1), not linear.
+    pub srgb_value: bool,
+    /// `[hue shift, saturation scale, value scale]` per division: value outermost, then hue,
+    /// then saturation.
+    pub entries: Vec<[f32; 3]>,
+}
+
+impl HueSatMap {
+    /// Linear ProPhoto RGB through the map, interpolating between divisions: hue wraps around
+    /// the circle, saturation and value are held to their last division.
+    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let [hd, sd, vd] = self.divisions;
+        let (h, s, v) = hsv(rgb.map(|c| c.max(0.0)));
+        let hs = h * hd as f32 / 6.0;
+        let h0 = (hs as usize).min(hd - 1);
+        let (h1, hf) = ((h0 + 1) % hd, hs - h0 as f32);
+        let ss = s * (sd - 1) as f32;
+        let s0 = (ss as usize).min(sd - 2);
+        let sf = ss - s0 as f32;
+        let (v0, vf) = if vd < 2 {
+            (0, 0.0)
+        } else {
+            let v = v.min(1.0);
+            let vs = if self.srgb_value { srgb_encode(v) } else { v } * (vd - 1) as f32;
+            let v0 = (vs as usize).min(vd - 2);
+            (v0, vs - v0 as f32)
+        };
+        let mut e = [0.0f32; 3];
+        for (vi, vw) in [(v0, 1.0 - vf), (v0 + 1, vf)] {
+            for (hi, hw) in [(h0, 1.0 - hf), (h1, hf)] {
+                for (si, sw) in [(s0, 1.0 - sf), (s0 + 1, sf)] {
+                    let w = vw * hw * sw;
+                    if w > 0.0 {
+                        let x = self.entries[(vi * hd + hi) * sd + si];
+                        e.iter_mut().zip(x).for_each(|(e, x)| *e += w * x);
+                    }
+                }
+            }
+        }
+        rgb_of(h + e[0] / 60.0, (s * e[1]).min(1.0), v * e[2])
+    }
+}
+
+/// Hue in [0, 6), saturation and value of non-negative RGB.
+fn hsv([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
+    let v = r.max(g).max(b);
+    let gap = v - r.min(g).min(b);
+    if gap <= 0.0 {
+        return (0.0, 0.0, v);
+    }
+    let h = if r == v {
+        let h = (g - b) / gap;
+        if h < 0.0 { h + 6.0 } else { h }
+    } else if g == v {
+        2.0 + (b - r) / gap
+    } else {
+        4.0 + (r - g) / gap
+    };
+    (h, gap / v, v)
+}
+
+/// RGB of hue `h` (any multiple of 6 apart is the same), saturation and value.
+fn rgb_of(h: f32, s: f32, v: f32) -> [f32; 3] {
+    if s <= 0.0 {
+        return [v; 3];
+    }
+    let h = h.rem_euclid(6.0);
+    // rem_euclid can round a tiny negative hue up to 6 itself.
+    let i = (h as usize).min(5);
+    let f = h - i as f32;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    match i {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +395,95 @@ mod tests {
         assert_that!(white_of(255), none());
     }
 
+    fn flat(divisions: [usize; 3], entry: [f32; 3]) -> HueSatMap {
+        HueSatMap {
+            divisions,
+            srgb_value: false,
+            entries: vec![entry; divisions.iter().product()],
+        }
+    }
+
+    fn assert_rgb(got: [f32; 3], want: [f32; 3]) {
+        for (g, w) in got.iter().zip(want) {
+            assert_that!(*g, near(w, 1e-5), "{got:?} against {want:?}");
+        }
+    }
+
+    #[rstest]
+    #[case::a_hue_shift_turns_red_green([120.0, 1.0, 1.0], [0.8, 0.0, 0.0], [0.0, 0.8, 0.0])]
+    #[case::back_past_red([-120.0, 1.0, 1.0], [0.8, 0.0, 0.0], [0.0, 0.0, 0.8])]
+    #[case::no_saturation_is_grey([0.0, 0.0, 1.0], [0.8, 0.4, 0.2], [0.8; 3])]
+    #[case::saturation_stops_at_one([0.0, 3.0, 1.0], [0.8, 0.4, 0.4], [0.8, 0.0, 0.0])]
+    #[case::value_scales([0.0, 1.0, 0.5], [0.8, 0.4, 0.2], [0.4, 0.2, 0.1])]
+    #[case::negatives_count_as_zero([0.0, 1.0, 1.0], [0.8, -0.1, 0.2], [0.8, 0.0, 0.2])]
+    fn flat_maps_shift_and_scale(
+        #[case] entry: [f32; 3],
+        #[case] rgb: [f32; 3],
+        #[case] want: [f32; 3],
+    ) {
+        assert_rgb(flat([6, 2, 1], entry).apply(rgb), want);
+    }
+
+    #[rstest]
+    // Hue 1.5 lies between divisions 1 and 2 (10 and 20 degrees); 5.5 between the last, 50,
+    // and the first, 0, around the circle.
+    #[case::between_divisions(1.5, 1.5 + 15.0 / 60.0)]
+    #[case::around_the_circle(5.5, 5.5 + 25.0 / 60.0)]
+    #[case::on_a_division(3.0, 3.5)]
+    fn hue_shifts_interpolate_around_the_circle(#[case] hue: f32, #[case] shifted: f32) {
+        let map = HueSatMap {
+            divisions: [6, 2, 1],
+            srgb_value: false,
+            entries: (0..12).map(|i| [(i / 2) as f32 * 10.0, 1.0, 1.0]).collect(),
+        };
+        let (h, s, v) = hsv(map.apply(rgb_of(hue, 0.5, 0.8)));
+        assert_that!(h, near(shifted, 1e-4));
+        assert_that!(s, near(0.5, 1e-5));
+        assert_that!(v, near(0.8, 1e-5));
+    }
+
+    #[rstest]
+    // Saturation scales of 1, 1.2 and 2 at saturations 0, 0.5 and 1.
+    #[case::first_span(0.25, 0.25 * 1.1)]
+    #[case::second_span(0.6, 0.6 * 1.36)]
+    #[case::the_last_division(1.0, 1.0)]
+    fn saturation_scales_interpolate(#[case] s: f32, #[case] scaled: f32) {
+        let map = HueSatMap {
+            divisions: [1, 3, 1],
+            srgb_value: false,
+            entries: vec![[0.0, 1.0, 1.0], [0.0, 1.2, 1.0], [0.0, 2.0, 1.0]],
+        };
+        let (_, got, _) = hsv(map.apply(rgb_of(2.5, s, 0.6)));
+        assert_that!(got, near(scaled, 1e-5));
+    }
+
+    #[rstest]
+    // Value scales of 1 at value 0 and 0.5 at value 1, linear or sRGB-encoded.
+    #[case::linear(false, 0.5, 0.5 * 0.75)]
+    #[case::encoded(true, 0.5, 0.5 * (1.0 - 0.5 * 0.735_357))]
+    #[case::above_white(false, 2.0, 1.0)]
+    #[case::black(false, 0.0, 0.0)]
+    fn value_scales_interpolate(#[case] srgb_value: bool, #[case] v: f32, #[case] scaled: f32) {
+        let map = HueSatMap {
+            divisions: [1, 2, 2],
+            srgb_value,
+            entries: vec![[0.0, 1.0, 1.0]; 2]
+                .into_iter()
+                .chain(vec![[0.0, 1.0, 0.5]; 2])
+                .collect(),
+        };
+        let (_, _, got) = hsv(map.apply(rgb_of(4.0, 0.3, v)));
+        assert_that!(got, near(scaled, 1e-5));
+    }
+
+    #[test]
+    fn prophoto_keeps_white_and_holds_srgb() {
+        let m = prophoto_from_srgb();
+        assert_rgb(apply(&m, [1.0; 3]), [1.0; 3]);
+        // sRGB lies inside ProPhoto's gamut: no primary needs a negative amount.
+        assert_that!(m.iter().flatten().all(|&v| v >= 0.0), eq(true));
+    }
+
     #[gtest]
     fn curve_hits_both_ends_and_rises() {
         let curve = srgb_curve();
@@ -312,6 +504,27 @@ mod tests {
                 + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
             prop_assume!(det.abs() > 0.5);
             prop_assert!(close(&mul(&m, &inverse(&m).unwrap()), &IDENTITY));
+        }
+
+        #[test]
+        fn hsv_round_trips(rgb in proptest::array::uniform3(0.0f32..2.0)) {
+            let (h, s, v) = hsv(rgb);
+            for (got, want) in rgb_of(h, s, v).iter().zip(rgb) {
+                prop_assert!((got - want).abs() < 1e-5);
+            }
+        }
+
+        #[test]
+        fn an_identity_map_changes_nothing(
+            rgb in proptest::array::uniform3(0.0f32..1.0),
+            hues in 1usize..12,
+            sats in 2usize..6,
+            values in 1usize..4,
+        ) {
+            let got = flat([hues, sats, values], [0.0, 1.0, 1.0]).apply(rgb);
+            for (got, want) in got.iter().zip(rgb) {
+                prop_assert!((got - want).abs() < 1e-5);
+            }
         }
 
         #[test]
