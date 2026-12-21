@@ -10,8 +10,13 @@ use crate::{Result, tiles};
 /// Decode one lossless (SOF3) Huffman JPEG into its samples in stream order: rows of
 /// interleaved components. Any precision from 2 to 16 bits; sampling must be 1x1 and the
 /// whole image one interleaved scan, as DNG requires. Errors unless the number of samples
-/// it holds is in `expected`.
-pub(crate) fn decode_lossless(data: &[u8], expected: RangeInclusive<usize>) -> Result<Vec<u16>> {
+/// it holds is in `expected`. `dng_1_0` is for files of DNGVersion 1.0, whose encoders
+/// followed the 32768 difference with 16 bits T.81 does not have (DNG 1.1 dropped them).
+pub(crate) fn decode_lossless(
+    data: &[u8],
+    expected: RangeInclusive<usize>,
+    dng_1_0: bool,
+) -> Result<Vec<u16>> {
     let short = || "lossless JPEG is truncated";
     if data.get(0..2) != Some(&[0xFF, 0xD8][..]) {
         return Err("lossless JPEG lacks its start marker".into());
@@ -139,6 +144,7 @@ pub(crate) fn decode_lossless(data: &[u8], expected: RangeInclusive<usize>) -> R
                         stride,
                         predictor,
                         initial,
+                        dng_1_0,
                     )?;
                 }
                 if point_transform > 0 {
@@ -161,6 +167,7 @@ fn decode_rows(
     stride: usize,
     predictor: u8,
     initial: u16,
+    dng_1_0: bool,
 ) -> Result<()> {
     let n = tables.len();
     // A row's differences are decoded first, then its samples rebuilt by the verified
@@ -168,21 +175,27 @@ fn decode_rows(
     let mut diffs = vec![0i32; stride];
     for row in 0..out.len() / stride.max(1) {
         for (k, slot) in diffs.iter_mut().enumerate() {
-            *slot = decode_difference(tables[k % n], bits)?;
+            *slot = decode_difference(tables[k % n], bits, dng_1_0)?;
         }
         tiles::reconstruct_row(out, row, stride, n, predictor, initial, &diffs);
     }
     Ok(())
 }
 
-/// One Huffman-coded difference, as T.81 Annex H codes it.
-fn decode_difference(table: &Huffman, bits: &mut Bits) -> Result<i32> {
+/// One Huffman-coded difference, as T.81 Annex H codes it, or with DNG 1.0's 16 bits after
+/// the 32768 difference.
+fn decode_difference(table: &Huffman, bits: &mut Bits, dng_1_0: bool) -> Result<i32> {
     let symbol = table
         .decode_symbol(bits)
         .ok_or("lossless JPEG holds an invalid Huffman code")?;
     Ok(match symbol {
         0 => 0,
-        16 => 32768,
+        16 => {
+            if dng_1_0 {
+                bits.take(16);
+            }
+            32768
+        }
         s @ 1..=15 => {
             let v = bits.take(u32::from(s)) as i32;
             if v < 1 << (s - 1) {
@@ -235,17 +248,19 @@ pub(crate) mod tests {
         precision: u8,
         predictor: u8,
     ) -> Vec<u8> {
-        encode_restarting(samples, width, comps, precision, predictor, 0)
+        encode_restarting(samples, width, comps, precision, predictor, 0, false)
     }
 
-    /// [`encode`], restarting every `rows` rows (never when 0), as T.81 H.1.2.1 has it.
-    fn encode_restarting(
+    /// [`encode`], restarting every `rows` rows (never when 0), as T.81 H.1.2.1 has it, and
+    /// with `dng_1_0` writing 16 zero bits after each 32768 difference as DNG 1.0 encoders did.
+    pub(crate) fn encode_restarting(
         samples: &[u16],
         width: usize,
         comps: usize,
         precision: u8,
         predictor: u8,
         rows: usize,
+        dng_1_0: bool,
     ) -> Vec<u8> {
         let height = samples.len() / (width * comps);
         let mut out = vec![0xFF, 0xD8];
@@ -315,6 +330,9 @@ pub(crate) mod tests {
                     }
                     let category = 32 - diff.unsigned_abs().leading_zeros();
                     w.put(category, 5);
+                    if category == 16 && dng_1_0 {
+                        w.put(0, 16);
+                    }
                     if (1..16).contains(&category) {
                         let extra = if diff > 0 {
                             diff
@@ -385,7 +403,7 @@ pub(crate) mod tests {
         samples[1] = 0;
         let encoded = encode(&samples, width, comps, precision, predictor);
         assert_that!(
-            decode_lossless(&encoded, samples.len()..=samples.len()),
+            decode_lossless(&encoded, samples.len()..=samples.len(), false),
             ok(eq(&samples))
         );
     }
@@ -412,7 +430,7 @@ pub(crate) mod tests {
                 })
                 .collect();
             let encoded = encode(&samples, width, comps, precision, predictor);
-            prop_assert_eq!(decode_lossless(&encoded, samples.len()..=samples.len()).unwrap(), samples);
+            prop_assert_eq!(decode_lossless(&encoded, samples.len()..=samples.len(), false).unwrap(), samples);
         }
 
         /// Arbitrary bytes after a start marker error or decode; they never panic.
@@ -420,7 +438,7 @@ pub(crate) mod tests {
         fn lossless_never_panics(tail in proptest::collection::vec(any::<u8>(), 0..256)) {
             let mut data = vec![0xFF, 0xD8];
             data.extend(tail);
-            let _ = decode_lossless(&data, 12..=12);
+            let _ = decode_lossless(&data, 12..=12, false);
         }
     }
 
@@ -428,12 +446,12 @@ pub(crate) mod tests {
     fn malformed_lossless_errors_instead_of_panicking() {
         let samples = pseudo_random(4 * 3 * 3, 255);
         let encoded = encode(&samples, 4, 3, 8, 1);
-        assert!(decode_lossless(&encoded, samples.len() + 1..=samples.len() + 1).is_err());
+        assert!(decode_lossless(&encoded, samples.len() + 1..=samples.len() + 1, false).is_err());
         // Every cut inside the headers must fail; past them it is truncated entropy data,
         // which decodes to garbage but must still not panic.
         let scan = encoded.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap() + 2 + 12;
         for cut in 0..encoded.len() {
-            let result = decode_lossless(&encoded[..cut], samples.len()..=samples.len());
+            let result = decode_lossless(&encoded[..cut], samples.len()..=samples.len(), false);
             if cut < scan {
                 assert!(result.is_err(), "cut {cut}");
             }
@@ -447,7 +465,7 @@ pub(crate) mod tests {
         let mut stream = encode(&[0; 12], 2, 3, 8, 1);
         let sof = stream.windows(2).position(|w| w == [0xFF, 0xC3]).unwrap();
         stream[sof + 5..sof + 9].copy_from_slice(&[0xFF; 4]);
-        let err = decode_lossless(&stream, 0..=usize::MAX).unwrap_err();
+        let err = decode_lossless(&stream, 0..=usize::MAX, false).unwrap_err();
         assert_that!(err.to_string(), contains_substring("more samples"));
     }
 
@@ -482,7 +500,7 @@ pub(crate) mod tests {
     }
 
     fn decode_exactly(stream: &[u8], len: usize) -> crate::Result<Vec<u16>> {
-        decode_lossless(stream, len..=len)
+        decode_lossless(stream, len..=len, false)
     }
 
     #[gtest]
@@ -513,14 +531,25 @@ pub(crate) mod tests {
     ) {
         // Five rows: with two or four to an interval the last interval is short.
         let samples = pseudo_random(7 * 5 * 3, 4095);
-        let encoded = encode_restarting(&samples, 7, 3, 12, predictor, rows);
+        let encoded = encode_restarting(&samples, 7, 3, 12, predictor, rows, false);
         assert_that!(decode_exactly(&encoded, samples.len()), ok(eq(&samples)));
+    }
+
+    #[test]
+    fn dng_1_0_streams_carry_16_bits_after_the_32768_difference() {
+        // 0 after the 16-bit initial prediction 32768, and 32768 after 0: two such differences.
+        let samples = [0, 32768, 0, 5, 32773, 5].repeat(2);
+        let old = encode_restarting(&samples, 2, 3, 16, 1, 0, true);
+        assert_that!(decode_lossless(&old, 12..=12, true), ok(eq(&samples)));
+        assert_that!(decode_lossless(&old, 12..=12, false), not(ok(eq(&samples))));
+        let new = encode(&samples, 2, 3, 16, 1);
+        assert_that!(decode_lossless(&new, 12..=12, false), ok(eq(&samples)));
     }
 
     #[test]
     fn a_missing_restart_marker_is_refused() {
         let samples = pseudo_random(7 * 5 * 3, 4095);
-        let encoded = encode_restarting(&samples, 7, 3, 12, 1, 2);
+        let encoded = encode_restarting(&samples, 7, 3, 12, 1, 2, false);
         let rst = encoded.windows(2).rposition(|w| w == [0xFF, 0xD1]).unwrap();
         let cut = [&encoded[..rst], &encoded[rst + 2..]].concat();
         let err = decode_exactly(&cut, samples.len()).unwrap_err();

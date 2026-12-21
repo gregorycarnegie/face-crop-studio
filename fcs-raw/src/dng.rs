@@ -169,7 +169,22 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 
     let compression = tiff.uint_or(&raw, COMPRESSION, UNCOMPRESSED)?;
     let layout = Layout::of(&tiff, &raw, w, h, max_pixels)?;
-    let mut data = read_tiles(&tiff, &layout, w, h, cpp, compression, bits, photometric)?;
+    // DNG 1.0 writers coded the 32768 difference differently (see `jpeg::decode_lossless`).
+    let version = tiff.get(&ifd0, DNG_VERSION)?.unwrap_or_default();
+    let dng_1_0 = version
+        .get(..2)
+        .is_some_and(|v| v[0] < 1.0 || (v[0] == 1.0 && v[1] < 1.0));
+    let mut data = read_tiles(
+        &tiff,
+        &layout,
+        w,
+        h,
+        cpp,
+        compression,
+        bits,
+        photometric,
+        dng_1_0,
+    )?;
 
     let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
     let mut white_default = ((1u32 << bits) - 1) as f32;
@@ -734,6 +749,7 @@ fn read_tiles(
     compression: u32,
     bits: u32,
     photometric: u32,
+    dng_1_0: bool,
 ) -> Result<Vec<u16>> {
     let total = width
         .checked_mul(height)
@@ -755,7 +771,10 @@ fn read_tiles(
                 // split them into JPEG rows and components. A last strip may hold only the
                 // rows left in the image.
                 let full = row_len * layout.tile_h;
-                (jpeg::decode_lossless(tile, row_len * rows..=full)?, row_len)
+                (
+                    jpeg::decode_lossless(tile, row_len * rows..=full, dng_1_0)?,
+                    row_len,
+                )
             }
             LOSSY_JPEG if photometric == LINEAR_RAW && cpp == 3 && bits == 8 => {
                 jpeg::decode_baseline(tile, layout.tile_w, layout.tile_h)?
@@ -826,7 +845,9 @@ mod tests {
         } else {
             (STRIP_OFFSETS, STRIP_BYTE_COUNTS)
         };
-        fields.push(Field(DNG_VERSION, 1, vec![1, 4, 0, 0]));
+        if !fields.iter().any(|f| f.0 == DNG_VERSION) {
+            fields.push(Field(DNG_VERSION, 1, vec![1, 4, 0, 0]));
+        }
         fields.push(Field(offsets, 4, vec![0; tiles.len()]));
         fields.push(Field(
             counts,
@@ -1839,6 +1860,23 @@ mod tests {
         let mut fields = image_fields(5, 7, 8, LOSSLESS_JPEG, LINEAR_RAW, 3);
         fields.push(Field(ROWS_PER_STRIP, 4, vec![4]));
         (build(fields, &strips, false, true), samples)
+    }
+
+    #[rstest]
+    #[case::dng_1_0(vec![1, 0, 0, 0], true)]
+    #[case::dng_1_1(vec![1, 1, 0, 0], false)]
+    #[case::dng_1_4(vec![1, 4, 0, 0], false)]
+    fn dng_1_0_codes_the_32768_difference_its_own_way(
+        #[case] version: Vec<u32>,
+        #[case] extra_bits: bool,
+    ) {
+        // 16-bit samples whose differences include 32768, coded the way `version` writes them.
+        let samples: Vec<u16> = [0, 32768, 0, 5, 32773, 5].repeat(4);
+        let strip = crate::jpeg::tests::encode_restarting(&samples, 2, 3, 16, 1, 0, extra_bits);
+        let mut fields = image_fields(2, 4, 16, LOSSLESS_JPEG, LINEAR_RAW, 3);
+        fields.push(Field(DNG_VERSION, 1, version));
+        let bytes = build(fields, &[strip], false, true);
+        assert_that!(decode(&bytes).map(|r| r.data), ok(eq(&samples)));
     }
 
     #[gtest]
