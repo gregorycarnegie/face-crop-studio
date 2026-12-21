@@ -36,11 +36,7 @@ wgpu.workspace = true
 workspace = true
 optional = true
 
-[dependencies.imagepipe]
-workspace = true
-optional = true
-
-[dependencies.rawloader]
+[dependencies.rawler]
 workspace = true
 optional = true
 
@@ -50,7 +46,7 @@ optional = true
 
 [features]
 webcam = ["dep:nokhwa"]
-raw = ["dep:imagepipe", "dep:rawloader"]
+raw = ["dep:rawler"]
 heic = ["dep:libheif-rs"]
 
 [dev-dependencies]

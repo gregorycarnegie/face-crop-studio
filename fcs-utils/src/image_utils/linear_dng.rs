@@ -1,17 +1,22 @@
-//! Linear (already demosaiced) DNGs that rawloader 0.37 cannot read: 8-bit lossless-JPEG
-//! tiles (its decoder only takes 12-16 bit precision) and lossy DNG (compression 34892,
-//! baseline-JPEG tiles). Adobe's reduced-size and lossy DNG exports are both of this kind.
+//! Linear (already demosaiced) DNGs that rawler 0.8 gets wrong: 8-bit lossless-JPEG tiles,
+//! which it refuses ("ljpeg: sof.precision 8"), and lossy DNG (compression 34892,
+//! baseline-JPEG tiles), whose brightest colours it decodes as green specks. Adobe's
+//! reduced-size and lossy DNG exports are of these kinds.
 //!
-//! Only the pixels and the tags imagepipe needs are read here; colour stays imagepipe's.
-//! Every read is bounds-checked: the file is untrusted input.
+//! The tiles are decoded here and written back into a copy of the file uncompressed, so
+//! rawler still reads the other tags, the colour and the levels itself. A linearization
+//! table is applied here too: rawler dithers between table entries, and at a top entry near
+//! 65535 the dither overflows 16 bits, so a saturated channel wraps to black and bright
+//! yellow comes out as green specks. Every read and write is
+//! bounds-checked: the file is untrusted input.
 
 use super::huffman::{Bits, Huffman};
 use super::{tiff_reads, tiles};
-use rawloader::{CFA, Orientation, RawImage, RawImageData};
 
 const LINEAR_RAW: u32 = 34892;
 const LOSSLESS_JPEG: u32 = 7;
 const LOSSY_JPEG: u32 = 34892;
+const UNCOMPRESSED: u32 = 1;
 /// Refuse absurd dimensions before allocating: the largest pixel-shift cameras are ~400 MP.
 const MAX_PIXELS: usize = 600_000_000;
 
@@ -21,10 +26,7 @@ const IMAGE_LENGTH: u16 = 257;
 const BITS_PER_SAMPLE: u16 = 258;
 const COMPRESSION: u16 = 259;
 const PHOTOMETRIC: u16 = 262;
-const MAKE: u16 = 271;
-const MODEL: u16 = 272;
 const STRIP_OFFSETS: u16 = 273;
-const ORIENTATION: u16 = 274;
 const SAMPLES_PER_PIXEL: u16 = 277;
 const ROWS_PER_STRIP: u16 = 278;
 const STRIP_BYTE_COUNTS: u16 = 279;
@@ -34,22 +36,18 @@ const TILE_OFFSETS: u16 = 324;
 const TILE_BYTE_COUNTS: u16 = 325;
 const SUB_IFDS: u16 = 330;
 const LINEARIZATION_TABLE: u16 = 50712;
-const BLACK_LEVEL: u16 = 50714;
-const WHITE_LEVEL: u16 = 50717;
-const COLOR_MATRIX_1: u16 = 50721;
-const COLOR_MATRIX_2: u16 = 50722;
-const AS_SHOT_NEUTRAL: u16 = 50728;
-const AS_SHOT_WHITE_XY: u16 = 50729;
-const ACTIVE_AREA: u16 = 50829;
 
-/// Decode `bytes` if it is a DNG of the kind described above; `Ok(None)` leaves it to
-/// rawloader, so files rawloader already reads keep going through it unchanged.
-pub(super) fn decode(bytes: &[u8]) -> Result<Option<RawImage>, String> {
-    decode_within(bytes, MAX_PIXELS)
+/// `bytes` rewritten with uncompressed tiles if it is a DNG of the kind described above;
+/// `Ok(None)` leaves it to rawler unchanged.
+pub(super) fn uncompress(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    uncompress_within(bytes, MAX_PIXELS)
 }
 
-/// [`decode`], refusing images over `max_pixels`; the fuzz target sets a small limit.
-pub(super) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Option<RawImage>, String> {
+/// [`uncompress`], refusing images over `max_pixels`; the fuzz target sets a small limit.
+pub(super) fn uncompress_within(
+    bytes: &[u8],
+    max_pixels: usize,
+) -> Result<Option<Vec<u8>>, String> {
     let Some(tiff) = Tiff::new(bytes) else {
         return Ok(None);
     };
@@ -59,9 +57,9 @@ pub(super) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Option<Ra
     };
 
     let compression = tiff.uint(&raw, COMPRESSION)?;
-    let bits = tiff.uint(&raw, BITS_PER_SAMPLE)?;
     let ours = tiff.uint(&raw, PHOTOMETRIC)? == LINEAR_RAW
-        && (compression == LOSSY_JPEG || (compression == LOSSLESS_JPEG && bits == 8));
+        && tiff.uint(&raw, BITS_PER_SAMPLE)? == 8
+        && (compression == LOSSY_JPEG || compression == LOSSLESS_JPEG);
     if !ours {
         return Ok(None);
     }
@@ -78,60 +76,25 @@ pub(super) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Option<Ra
         return Err(format!("linear DNG has unsupported size {width}x{height}"));
     }
 
-    let mut data = read_tiles(&tiff, &raw, width, height, compression)?;
+    let layout = Layout::of(&tiff, &raw, width, height)?;
+    let mut data = read_tiles(&tiff, &layout, width, height, compression)?;
 
     let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
+    let linearized = !table.is_empty();
     if let Some(&last) = table.last() {
         for v in &mut data {
             *v = table.get(*v as usize).copied().unwrap_or(last) as u16;
         }
     }
-
-    let black = per_channel(tiff.get(&raw, BLACK_LEVEL)?, 0.0);
-    let default_white = if table.is_empty() {
-        f64::from((1u32 << bits.min(16)) - 1)
-    } else {
-        table.iter().copied().fold(0.0, f64::max)
-    };
-    let white = per_channel(tiff.get(&raw, WHITE_LEVEL)?, default_white);
-
-    let xyz_to_cam = color_matrix(&tiff, &ifd0)?;
-    let wb_coeffs = white_balance(&tiff, &ifd0, &xyz_to_cam)?;
-
-    let crops = match tiff.get(&raw, ACTIVE_AREA)? {
-        Some(a) if a.len() >= 4 => [
-            a[0] as usize,
-            width.saturating_sub(a[3] as usize),
-            height.saturating_sub(a[2] as usize),
-            a[1] as usize,
-        ],
-        _ => [0; 4],
-    };
-    let orientation = tiff
-        .get(&ifd0, ORIENTATION)?
-        .and_then(|v| v.first().copied())
-        .map_or(Orientation::Normal, |o| Orientation::from_u16(o as u16));
-    let make = tiff.ascii(&ifd0, MAKE);
-    let model = tiff.ascii(&ifd0, MODEL);
-
-    Ok(Some(RawImage {
-        clean_make: make.clone(),
-        clean_model: model.clone(),
-        make,
-        model,
-        width,
-        height,
-        cpp,
-        wb_coeffs,
-        whitelevels: white,
-        blacklevels: black,
-        xyz_to_cam,
-        cfa: CFA::new(""),
-        crops,
-        blackareas: Vec::new(),
-        orientation,
-        data: RawImageData::Integer(data),
-    }))
+    let mut out = write_uncompressed(&tiff, &raw, &layout, width, height, &data, linearized)?;
+    if linearized {
+        // The samples now hold the table's 16-bit output; an empty table is not applied again.
+        for i in 0..tiff.need(&raw, BITS_PER_SAMPLE)?.len() {
+            tiff.put(&mut out, &raw, BITS_PER_SAMPLE, i, 16)?;
+        }
+        tiff.clear(&mut out, &raw, LINEARIZATION_TABLE)?;
+    }
+    Ok(Some(out))
 }
 
 /// The full-resolution image: IFD0 or one of its SubIFDs, whichever has NewSubFileType 0.
@@ -152,72 +115,104 @@ fn main_image(tiff: &Tiff, ifd0: &Ifd) -> Result<Option<Ifd>, String> {
     Ok(None)
 }
 
+/// How the main image is cut up: tiles, or strips as full-width tiles.
+struct Layout {
+    tile_w: usize,
+    tile_h: usize,
+    across: usize,
+    down: usize,
+    offsets: Vec<f64>,
+    counts: Vec<f64>,
+    strips: bool,
+}
+
+impl Layout {
+    fn of(tiff: &Tiff, raw: &Ifd, width: usize, height: usize) -> Result<Self, String> {
+        let (tile_w, tile_h, offsets, counts, strips) = match tiff.get(raw, TILE_OFFSETS)? {
+            Some(offsets) => (
+                tiff.uint(raw, TILE_WIDTH)? as usize,
+                tiff.uint(raw, TILE_LENGTH)? as usize,
+                offsets,
+                tiff.need(raw, TILE_BYTE_COUNTS)?,
+                false,
+            ),
+            None => {
+                let rows = tiff
+                    .get(raw, ROWS_PER_STRIP)?
+                    .and_then(|v| v.first().copied())
+                    .map_or(height, |r| r as usize);
+                (
+                    width,
+                    rows.min(height),
+                    tiff.need(raw, STRIP_OFFSETS)?,
+                    tiff.need(raw, STRIP_BYTE_COUNTS)?,
+                    true,
+                )
+            }
+        };
+        if tile_w == 0 || tile_h == 0 {
+            return Err("linear DNG has a zero tile size".into());
+        }
+        if tile_w
+            .checked_mul(tile_h)
+            .is_none_or(|pixels| pixels > MAX_PIXELS)
+        {
+            return Err("linear DNG tile is too large".into());
+        }
+        let across = width.div_ceil(tile_w);
+        let down = height.div_ceil(tile_h);
+        if offsets.len() < across * down || counts.len() < across * down {
+            return Err("linear DNG lists fewer tiles than its size needs".into());
+        }
+        Ok(Self {
+            tile_w,
+            tile_h,
+            across,
+            down,
+            offsets,
+            counts,
+            strips,
+        })
+    }
+
+    /// Tile `t`'s position, and the rows and samples per row of it inside the image.
+    fn place(&self, t: usize, width: usize, height: usize) -> (usize, usize, usize, usize) {
+        let (x0, y0) = (t % self.across * self.tile_w, t / self.across * self.tile_h);
+        let rows = self.tile_h.min(height - y0);
+        let cols = self.tile_w.min(width - x0) * 3;
+        (x0, y0, rows, cols)
+    }
+}
+
 /// Decode every tile (or strip) into one interleaved RGB buffer of raw sample values.
 fn read_tiles(
     tiff: &Tiff,
-    raw: &Ifd,
+    layout: &Layout,
     width: usize,
     height: usize,
     compression: u32,
 ) -> Result<Vec<u16>, String> {
-    let (tile_w, tile_h, offsets, counts) = match tiff.get(raw, TILE_OFFSETS)? {
-        Some(offsets) => (
-            tiff.uint(raw, TILE_WIDTH)? as usize,
-            tiff.uint(raw, TILE_LENGTH)? as usize,
-            offsets,
-            tiff.need(raw, TILE_BYTE_COUNTS)?,
-        ),
-        None => {
-            let rows = tiff
-                .get(raw, ROWS_PER_STRIP)?
-                .and_then(|v| v.first().copied())
-                .map_or(height, |r| r as usize);
-            (
-                width,
-                rows.min(height),
-                tiff.need(raw, STRIP_OFFSETS)?,
-                tiff.need(raw, STRIP_BYTE_COUNTS)?,
-            )
-        }
-    };
-    if tile_w == 0 || tile_h == 0 {
-        return Err("linear DNG has a zero tile size".into());
-    }
-    let tile_samples = tile_w
-        .checked_mul(tile_h)
-        .filter(|&pixels| pixels <= MAX_PIXELS)
-        .ok_or("linear DNG tile is too large")?
-        * 3;
-    let across = width.div_ceil(tile_w);
-    let down = height.div_ceil(tile_h);
-    if offsets.len() < across * down || counts.len() < across * down {
-        return Err("linear DNG lists fewer tiles than its size needs".into());
-    }
-
+    let tile_samples = layout.tile_w * layout.tile_h * 3;
     let mut data = vec![0u16; width * height * 3];
-    for ty in 0..down {
-        for tx in 0..across {
-            let t = ty * across + tx;
-            let (start, len) = (offsets[t] as usize, counts[t] as usize);
-            let tile = start
-                .checked_add(len)
-                .and_then(|end| tiff.bytes.get(start..end))
-                .ok_or("linear DNG tile lies outside the file")?;
-            let (samples, row_len) = if compression == LOSSLESS_JPEG {
-                // A tile's lossless stream is its samples in row order, however the
-                // encoder split them into JPEG rows and components.
-                (decode_lossless_jpeg(tile, tile_samples)?, tile_w * 3)
-            } else {
-                decode_baseline_jpeg(tile, tile_w, tile_h)?
-            };
+    for t in 0..layout.across * layout.down {
+        let (start, len) = (layout.offsets[t] as usize, layout.counts[t] as usize);
+        let tile = start
+            .checked_add(len)
+            .and_then(|end| tiff.bytes.get(start..end))
+            .ok_or("linear DNG tile lies outside the file")?;
+        let (samples, row_len) = if compression == LOSSLESS_JPEG {
+            // A tile's lossless stream is its samples in row order, however the encoder
+            // split them into JPEG rows and components.
+            let samples = decode_lossless_jpeg(tile, tile_samples)?;
+            (samples, layout.tile_w * 3)
+        } else {
+            decode_baseline_jpeg(tile, layout.tile_w, layout.tile_h)?
+        };
 
-            let (x0, y0) = (tx * tile_w, ty * tile_h);
-            let rows = tile_h.min(height - y0);
-            let cols = tile_w.min(width - x0) * 3;
-            let offset = (y0 * width + x0) * 3;
-            if !tiles::copy_rows(&samples, row_len, &mut data, offset, width * 3, rows, cols) {
-                return Err("linear DNG tile decoded smaller than its declared size".into());
-            }
+        let (x0, y0, rows, cols) = layout.place(t, width, height);
+        let offset = (y0 * width + x0) * 3;
+        if !tiles::copy_rows(&samples, row_len, &mut data, offset, width * 3, rows, cols) {
+            return Err("linear DNG tile decoded smaller than its declared size".into());
         }
     }
     Ok(data)
@@ -241,55 +236,49 @@ fn decode_baseline_jpeg(
     Ok((pixels.into_iter().map(u16::from).collect(), width * 3))
 }
 
-/// One value per RGB channel, as rawloader lays levels out (the fourth slot is unused).
-fn per_channel(values: Option<Vec<f64>>, default: f64) -> [u16; 4] {
-    let v = values.unwrap_or_default();
-    let at = |i: usize| v.get(i).or(v.first()).copied().unwrap_or(default) as u16;
-    [at(0), at(1), at(2), at(0)]
-}
-
-/// ColorMatrix2 over ColorMatrix1, sRGB if neither, as rawloader's DNG decoder chooses.
-fn color_matrix(tiff: &Tiff, ifd0: &Ifd) -> Result<[[f32; 3]; 4], String> {
-    let found = match tiff.get(ifd0, COLOR_MATRIX_2)? {
-        Some(m) => Some(m),
-        None => tiff.get(ifd0, COLOR_MATRIX_1)?,
-    };
-    let Some(m) = found else {
-        return Ok([
-            [0.412453, 0.357580, 0.180423],
-            [0.212671, 0.715160, 0.072169],
-            [0.019334, 0.119193, 0.950227],
-            [0.0, 0.0, 0.0],
-        ]);
-    };
-    if m.len() != 9 {
-        return Err(format!("linear DNG colour matrix has {} entries", m.len()));
-    }
-    let mut out = [[0.0; 3]; 4];
-    for (i, v) in m.iter().enumerate() {
-        out[i / 3][i % 3] = *v as f32;
-    }
-    Ok(out)
-}
-
-/// Multipliers that make the as-shot white neutral: from AsShotNeutral, or from
-/// AsShotWhiteXY through the colour matrix. NaN lets imagepipe pick its default.
-fn white_balance(tiff: &Tiff, ifd0: &Ifd, xyz_to_cam: &[[f32; 3]; 4]) -> Result<[f32; 4], String> {
-    let neutral = if let Some(n) = tiff.get(ifd0, AS_SHOT_NEUTRAL)?.filter(|n| n.len() >= 3) {
-        [n[0] as f32, n[1] as f32, n[2] as f32]
-    } else if let Some(xy) = tiff.get(ifd0, AS_SHOT_WHITE_XY)?.filter(|xy| xy.len() >= 2) {
-        let (x, y) = (xy[0] as f32, xy[1] as f32);
-        let xyz = [x / y, 1.0, (1.0 - x - y) / y];
-        [0, 1, 2].map(|i| xyz_to_cam[i].iter().zip(xyz).map(|(m, v)| m * v).sum())
+/// A copy of the file with `data` appended as uncompressed tiles, 16-bit in the file's byte
+/// order if `wide` and 8-bit otherwise, the tile offsets and byte counts pointed at them and
+/// Compression set to none. Tiles are padded to full size;
+/// strips stop at the image's last row, as TIFF readers expect.
+fn write_uncompressed(
+    tiff: &Tiff,
+    raw: &Ifd,
+    layout: &Layout,
+    width: usize,
+    height: usize,
+    data: &[u16],
+    wide: bool,
+) -> Result<Vec<u8>, String> {
+    let (offsets_tag, counts_tag) = if layout.strips {
+        (STRIP_OFFSETS, STRIP_BYTE_COUNTS)
     } else {
-        return Ok([f32::NAN; 4]);
+        (TILE_OFFSETS, TILE_BYTE_COUNTS)
     };
-    Ok([
-        neutral[0].recip(),
-        neutral[1].recip(),
-        neutral[2].recip(),
-        f32::NAN,
-    ])
+    let row_len = layout.tile_w * 3 * if wide { 2 } else { 1 };
+    let mut out = tiff.bytes.to_vec();
+    for t in 0..layout.across * layout.down {
+        let (x0, y0, rows, cols) = layout.place(t, width, height);
+        let stored_rows = if layout.strips { rows } else { layout.tile_h };
+        let start = out.len();
+        for r in 0..stored_rows {
+            let at = ((y0 + r) * width + x0) * 3;
+            if r < rows {
+                for &v in &data[at..at + cols] {
+                    match (wide, tiff.little) {
+                        (false, _) => out.push(v as u8),
+                        (true, true) => out.extend(v.to_le_bytes()),
+                        (true, false) => out.extend(v.to_be_bytes()),
+                    }
+                }
+            }
+            out.resize(start + (r + 1) * row_len, 0);
+        }
+        let len = out.len() - start;
+        tiff.put(&mut out, raw, offsets_tag, t, start)?;
+        tiff.put(&mut out, raw, counts_tag, t, len)?;
+    }
+    tiff.put(&mut out, raw, COMPRESSION, 0, UNCOMPRESSED as usize)?;
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -425,17 +414,66 @@ impl<'a> Tiff<'a> {
             .ok_or_else(|| format!("DNG tag {tag} is empty"))
     }
 
-    fn ascii(&self, ifd: &Ifd, tag: u16) -> String {
-        let text: Vec<u8> = self
-            .get(ifd, tag)
+    /// Set `tag`'s value count to zero in `out`, this file's rewritten copy, so it reads as empty.
+    fn clear(&self, out: &mut [u8], ifd: &Ifd, tag: u16) -> Result<(), String> {
+        let e = ifd
+            .find(tag)
+            .ok_or_else(|| format!("linear DNG lacks tag {tag}"))?;
+        e.field
+            .checked_sub(4)
+            .and_then(|at| out.get_mut(at..at + 4))
+            .ok_or_else(|| format!("DNG tag {tag} lies outside the file"))?
+            .fill(0);
+        Ok(())
+    }
+
+    /// Overwrite value `index` of the integer tag `tag` in `out`, this file's rewritten copy,
+    /// keeping the tag's type; a value its type cannot hold is an error.
+    fn put(
+        &self,
+        out: &mut [u8],
+        ifd: &Ifd,
+        tag: u16,
+        index: usize,
+        value: usize,
+    ) -> Result<(), String> {
+        let e = ifd
+            .find(tag)
+            .ok_or_else(|| format!("linear DNG lacks tag {tag}"))?;
+        let bad = || format!("DNG tag {tag} lies outside the file");
+        let width = match e.kind {
+            3 => 2,
+            4 => 4,
+            k => return Err(format!("DNG tag {tag} has type {k}, not SHORT or LONG")),
+        };
+        if index >= e.count {
+            return Err(bad());
+        }
+        let start = if e.count.saturating_mul(width) <= 4 {
+            e.field
+        } else {
+            self.u32_at(e.field).ok_or_else(bad)? as usize
+        };
+        let value = u32::try_from(value)
             .ok()
-            .flatten()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|b| b as u8)
-            .take_while(|&b| b != 0)
-            .collect();
-        String::from_utf8_lossy(&text).into_owned()
+            .filter(|&v| width == 4 || v <= u32::from(u16::MAX))
+            .ok_or_else(|| format!("DNG tag {tag} cannot hold {value}"))?;
+        let word = if self.little {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        };
+        let word = match (width, self.little) {
+            (4, _) => &word[..],
+            (_, true) => &word[..2],
+            _ => &word[2..],
+        };
+        start
+            .checked_add(index * width)
+            .and_then(|at| out.get_mut(at..at + width))
+            .ok_or_else(bad)?
+            .copy_from_slice(word);
+        Ok(())
     }
 }
 
@@ -758,29 +796,43 @@ mod tests {
     }
 
     #[test]
-    fn non_tiff_bytes_are_left_to_rawloader() {
-        assert!(matches!(decode(b"not a tiff at all"), Ok(None)));
+    fn non_tiff_bytes_are_left_to_rawler() {
+        assert!(matches!(uncompress(b"not a tiff at all"), Ok(None)));
     }
+
+    const DNG_VERSION: u16 = 50706;
 
     /// A little-endian linear DNG of `width` x `height` RGB pixels in `tile` x `tile` 8-bit
     /// lossless-JPEG tiles, sample (x, y, c) holding `(y * width + x) * 3 + c`; `with_table`
-    /// adds a linearization table that doubles every value.
-    fn tiny_dng(width: usize, height: usize, tile: usize, with_table: bool) -> Vec<u8> {
+    /// adds a linearization table that doubles every value. With `strips`, the tiles are
+    /// full-width strips of `tile` rows instead.
+    fn tiny_dng(
+        width: usize,
+        height: usize,
+        tile: usize,
+        with_table: bool,
+        strips: bool,
+    ) -> Vec<u8> {
+        let tile_w = if strips { width } else { tile };
         let mut tiles = Vec::new();
         for ty in 0..height.div_ceil(tile) {
-            for tx in 0..width.div_ceil(tile) {
-                let mut samples = vec![0u16; tile * tile * 3];
+            for tx in 0..width.div_ceil(tile_w) {
+                let mut samples = vec![0u16; tile_w * tile * 3];
                 for (i, s) in samples.iter_mut().enumerate() {
-                    let (x, y, c) = (tx * tile + i / 3 % tile, ty * tile + i / 3 / tile, i % 3);
+                    let (x, y, c) = (
+                        tx * tile_w + i / 3 % tile_w,
+                        ty * tile + i / 3 / tile_w,
+                        i % 3,
+                    );
                     if x < width && y < height {
                         *s = ((y * width + x) * 3 + c) as u16;
                     }
                 }
-                tiles.push(encode(&samples, tile, 3, 8, 1));
+                tiles.push(encode(&samples, tile_w, 3, 8, 1));
             }
         }
 
-        let entries = 11 + usize::from(with_table);
+        let entries = 12 + usize::from(with_table) - usize::from(strips);
         let offsets_at = 8 + 2 + 12 * entries + 4;
         let counts_at = offsets_at + 4 * tiles.len();
         let table_at = counts_at + 4 * tiles.len();
@@ -803,14 +855,27 @@ mod tests {
             (COMPRESSION, 3, 1, LOSSLESS_JPEG),
             (PHOTOMETRIC, 3, 1, LINEAR_RAW),
             (SAMPLES_PER_PIXEL, 3, 1, 3),
-            (TILE_WIDTH, 4, 1, tile as u32),
-            (TILE_LENGTH, 4, 1, tile as u32),
-            (TILE_OFFSETS, 4, n, offsets_at as u32),
-            (TILE_BYTE_COUNTS, 4, n, counts_at as u32),
+            (DNG_VERSION, 1, 4, u32::from_le_bytes([1, 4, 0, 0])),
         ];
+        if strips {
+            fields.extend([
+                (STRIP_OFFSETS, 4, n, offsets_at as u32),
+                (ROWS_PER_STRIP, 4, 1, tile as u32),
+                (STRIP_BYTE_COUNTS, 4, n, counts_at as u32),
+            ]);
+        } else {
+            fields.extend([
+                (TILE_WIDTH, 4, 1, tile as u32),
+                (TILE_LENGTH, 4, 1, tile as u32),
+                (TILE_OFFSETS, 4, n, offsets_at as u32),
+                (TILE_BYTE_COUNTS, 4, n, counts_at as u32),
+            ]);
+        }
         if with_table {
             fields.push((LINEARIZATION_TABLE, 3, 256, table_at as u32));
         }
+        fields.sort_by_key(|f| f.0);
+        assert_eq!(fields.len(), entries);
 
         let mut out = b"II*\0\x08\0\0\0".to_vec();
         out.extend((entries as u16).to_le_bytes());
@@ -828,43 +893,84 @@ mod tests {
         out
     }
 
+    /// rawler's reading of a rewritten file: its size, samples per pixel and samples.
+    fn rawler_reads(bytes: &[u8]) -> (usize, usize, usize, Vec<u16>) {
+        let source = rawler::rawsource::RawSource::new_from_slice(bytes);
+        let raw = rawler::decode(&source, &rawler::decoders::RawDecodeParams::default())
+            .expect("rawler reads the rewritten DNG");
+        let rawler::RawImageData::Integer(data) = raw.data else {
+            panic!("integer samples expected");
+        };
+        (raw.width, raw.height, raw.cpp, data)
+    }
+
     #[test]
-    fn tiles_are_stitched_clipped_and_linearized() {
-        // 5x3 in 2x2 tiles: a 3x2 grid whose last column and row are clipped.
+    fn tiles_and_strips_are_stitched_clipped_and_handed_to_rawler() {
+        // 5x3 in 2x2 tiles: a 3x2 grid whose last column and row are clipped. As strips,
+        // two of two rows, the second cut short by the image's last row.
         let (width, height) = (5, 3);
         let stored: Vec<u16> = (0..width * height * 3).map(|v| v as u16).collect();
-        for (with_table, expected) in [
-            (false, stored.clone()),
-            (true, stored.iter().map(|v| v * 2).collect()),
-        ] {
-            let mut bytes = tiny_dng(width, height, 2, with_table);
-            let raw = decode(&bytes)
-                .unwrap()
-                .expect("a linear DNG this decoder takes");
-            assert_eq!((raw.width, raw.height, raw.cpp), (width, height, 3));
-            let RawImageData::Integer(data) = &raw.data else {
-                panic!("integer samples expected");
-            };
-            assert_eq!(*data, expected, "with_table {with_table}");
-            // Without a table the white level is the 8-bit maximum; with one, the table's top.
-            assert_eq!(raw.whitelevels[0], if with_table { 510 } else { 255 });
+        for strips in [false, true] {
+            for with_table in [false, true] {
+                let mut bytes = tiny_dng(width, height, 2, with_table, strips);
+                let rewritten = uncompress(&bytes)
+                    .unwrap()
+                    .expect("a linear DNG this rewrite takes");
+                let (w, h, cpp, data) = rawler_reads(&rewritten);
+                assert_eq!((w, h, cpp), (width, height, 3));
+                // The table is applied exactly, as 16-bit samples, and not again by rawler.
+                let expected: Vec<u16> = if with_table {
+                    stored.iter().map(|v| v * 2).collect()
+                } else {
+                    stored.clone()
+                };
+                assert_eq!(data, expected, "strips {strips}, with_table {with_table}");
 
-            // A tile cut short of its declared length is an error, not a panic.
-            bytes.truncate(bytes.len() - 20);
-            assert!(decode(&bytes).is_err());
+                // A tile cut short of its declared length is an error, not a panic.
+                bytes.truncate(bytes.len() - 20);
+                assert!(uncompress(&bytes).is_err());
+            }
         }
+    }
+
+    #[test]
+    fn put_keeps_the_tag_type_and_refuses_values_it_cannot_hold() {
+        let bytes = tiny_dng(5, 3, 2, false, false);
+        let tiff = Tiff::new(&bytes).unwrap();
+        let ifd = tiff.ifd(tiff.first_ifd).unwrap();
+        let mut out = bytes.clone();
+        // Compression is an inline SHORT; the six tile offsets an out-of-line LONG array.
+        tiff.put(&mut out, &ifd, COMPRESSION, 0, 1).unwrap();
+        tiff.put(&mut out, &ifd, TILE_OFFSETS, 5, 70_000).unwrap();
+        let rewritten = Tiff::new(&out).unwrap();
+        assert_eq!(rewritten.uint(&ifd, COMPRESSION).unwrap(), 1);
+        assert_eq!(rewritten.need(&ifd, TILE_OFFSETS).unwrap()[5], 70_000.0);
+        assert_eq!(
+            rewritten.uint(&ifd, PHOTOMETRIC).unwrap(),
+            LINEAR_RAW,
+            "neighbour intact"
+        );
+
+        let err = tiff
+            .put(&mut out, &ifd, COMPRESSION, 0, 70_000)
+            .unwrap_err();
+        assert!(err.contains("cannot hold"), "{err}");
+        assert!(
+            tiff.put(&mut out, &ifd, TILE_OFFSETS, 6, 0).is_err(),
+            "index past the count"
+        );
     }
 
     #[test]
     fn crafted_sizes_are_refused_before_allocating() {
         // A tile size whose sample count overflows. TILE_WIDTH and TILE_LENGTH are the
         // eighth and ninth IFD entries; each value sits 8 bytes into its entry.
-        let mut bytes = tiny_dng(5, 3, 2, false);
+        let mut bytes = tiny_dng(5, 3, 2, false, false);
         for entry in [7, 8] {
             let at = 10 + 12 * entry + 8;
             bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         }
-        let err = decode(&bytes).unwrap_err();
+        let err = uncompress(&bytes).unwrap_err();
         assert!(err.contains("tile is too large"), "{err}");
 
         // A lossless stream whose header claims 65535x65535 pixels: refused instead of

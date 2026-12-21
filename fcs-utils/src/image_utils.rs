@@ -53,7 +53,7 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Returns `true` if `ext` (case-insensitive) is one of the camera RAW formats routed
-/// through the [`imagepipe`] decoder rather than the `image` crate.
+/// through the [`rawler`] decoder rather than the `image` crate.
 #[cfg(feature = "raw")]
 fn is_raw_extension(ext: &str) -> bool {
     const RAW_EXTENSIONS: &[&str] = &[
@@ -64,17 +64,25 @@ fn is_raw_extension(ext: &str) -> bool {
         .any(|raw| ext.eq_ignore_ascii_case(raw))
 }
 
-/// Decode a camera RAW file into an 8-bit sRGB image via `imagepipe` (demosaic, white
-/// balance, gamma). Orientation from the RAW metadata is already applied by the pipeline.
+/// Decode a camera RAW file into an 8-bit sRGB image with `rawler`: demosaic, white
+/// balance, colour calibration, the camera's default crop and sRGB gamma, then the file's
+/// orientation, which is part of the photo here as it is for HEIC.
 ///
-/// `rawloader` calls `.unwrap()` on DNG variants it does not support (e.g. unusual
-/// lossless-JPEG precisions). That panic fires inside its internal `rayon` parallel decode,
-/// on many workers at once — simultaneous panics on the shared global pool trip rayon's
-/// abort path, which a plain `catch_unwind`/thread join cannot stop. Running the decode in
-/// a dedicated single-thread pool means at most one panic occurs, so it propagates cleanly
-/// to the `catch_unwind` here and becomes a recoverable `Err` instead of crashing the app.
+/// rawler catches panics in its decoders, but its develop step still has `panic!` and
+/// `todo!` paths and runs on `rayon`. Simultaneous panics on many workers of the shared
+/// global pool trip rayon's abort path, which a plain `catch_unwind`/thread join cannot
+/// stop. Running in a dedicated single-thread pool means at most one panic occurs, so it
+/// propagates cleanly to the `catch_unwind` here and becomes a recoverable `Err` instead of
+/// crashing the app.
 #[cfg(feature = "raw")]
 fn load_raw_image(path: &Path) -> Result<DynamicImage> {
+    use rawler::{
+        Orientation as RawOrientation,
+        decoders::RawDecodeParams,
+        imgop::{develop::RawDevelop, xyz::Illuminant},
+        rawsource::RawSource,
+    };
+
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .thread_name(|_| "fcs-raw-decode".into())
@@ -85,27 +93,45 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
-    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let (developed, orientation) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pool.install(|| -> std::result::Result<_, String> {
-            let raw = if is_dng {
+            let source = if is_dng {
                 let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-                match linear_dng::decode(&bytes)? {
-                    Some(raw) => raw,
-                    None => {
-                        let mut raw = rawloader::decode(&mut std::io::Cursor::new(&bytes))
-                            .map_err(|e| e.to_string())?;
-                        raw.cfa = anchor_dng_cfa(&raw.cfa, raw.crops);
-                        raw
-                    }
-                }
+                let bytes = linear_dng::uncompress(&bytes)?.unwrap_or(bytes);
+                RawSource::new_from_shared_vec(std::sync::Arc::new(bytes))
             } else {
-                rawloader::decode_file(path).map_err(|e| e.to_string())?
+                RawSource::new(path).map_err(|e| e.to_string())?
             };
-            let mut pipeline =
-                imagepipe::Pipeline::new_from_source(imagepipe::ImageSource::Raw(raw))?;
-            pipeline.globals.settings.maxwidth = 0;
-            pipeline.globals.settings.maxheight = 0;
-            pipeline.output_8bit(None)
+            let params = RawDecodeParams::default();
+            let decoder = rawler::get_decoder(&source).map_err(|e| e.to_string())?;
+            let mut raw = decoder
+                .raw_image(&source, &params, false)
+                .map_err(|e| e.to_string())?;
+            // Without a CalibrationIlluminant tag (Adobe's linear DNG exports) the colour
+            // matrix is filed under Unknown, which rawler's calibration skips for the
+            // identity: camera RGB is read as XYZ and yellows come out red. D65 is the
+            // illuminant it looks for first, and how the matrix was used before rawler.
+            if raw.color_matrix.len() == 1
+                && let Some(matrix) = raw.color_matrix.remove(&Illuminant::Unknown)
+            {
+                raw.color_matrix.insert(Illuminant::D65, matrix);
+            }
+            // DNGs carry the orientation on the raw image; CR2, NEF and others leave that
+            // Normal and keep it only in their EXIF.
+            let orientation = match raw.orientation {
+                RawOrientation::Normal | RawOrientation::Unknown => decoder
+                    .raw_metadata(&source, &params)
+                    .ok()
+                    .and_then(|m| m.exif.orientation)
+                    .unwrap_or(1),
+                o => o.to_u16(),
+            };
+            let developed = RawDevelop::default()
+                .develop_intermediate(&raw)
+                .map_err(|e| e.to_string())?
+                .to_dynamic_image()
+                .ok_or("developed RAW image has a mismatched buffer")?;
+            Ok((developed, orientation))
         })
     }))
     .map_err(|_| {
@@ -116,28 +142,14 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
     })?
     .map_err(|e| anyhow::anyhow!("failed to decode RAW image {}: {e}", path.display()))?;
 
-    let buffer = RgbImage::from_raw(decoded.width as u32, decoded.height as u32, decoded.data)
-        .with_context(|| {
-            format!(
-                "RAW decode returned mismatched buffer for {}",
-                path.display()
-            )
-        })?;
-    Ok(DynamicImage::ImageRgb8(buffer))
-}
-
-/// The DNG spec anchors `CFAPattern` at the ActiveArea origin, but rawloader 0.37 reads it
-/// as anchored at (0,0) and stores the ActiveArea as `crops`, so imagepipe's
-/// `cropped_cfa()` shifts it a second time. An odd ActiveArea offset (e.g. Canon 7D DNGs
-/// start 51 rows down) then swaps green with red/blue and the photo comes out magenta.
-/// Shifting back by the offset makes `cropped_cfa()` return the tag's pattern.
-#[cfg(feature = "raw")]
-fn anchor_dng_cfa(cfa: &rawloader::CFA, crops: [usize; 4]) -> rawloader::CFA {
-    if !cfa.is_valid() {
-        return cfa.clone();
+    let mut image = DynamicImage::ImageRgb8(developed.to_rgb8());
+    if let Some(o) = u8::try_from(orientation)
+        .ok()
+        .and_then(Orientation::from_exif)
+    {
+        image.apply_orientation(o);
     }
-    let (top, left) = (crops[0], crops[3]);
-    cfa.shift(cfa.width - left % cfa.width, cfa.height - top % cfa.height)
+    Ok(image)
 }
 
 /// Returns `true` if `ext` (case-insensitive) is a HEIC/HEIF container routed through
@@ -611,22 +623,6 @@ mod tests {
         assert!(is_supported_image_path(Path::new("shot.cr2")));
         assert!(is_raw_extension("NeF"));
         assert!(!is_raw_extension("png"));
-    }
-
-    #[cfg(feature = "raw")]
-    #[test]
-    fn dng_cfa_is_anchored_at_the_active_area_origin() {
-        let tag = rawloader::CFA::new("RGGB");
-        for crops in [[51, 0, 0, 158], [0, 0, 0, 0], [52, 0, 0, 157], [1, 0, 0, 1]] {
-            let anchored = anchor_dng_cfa(&tag, crops);
-            assert_eq!(
-                anchored.shift(crops[3], crops[0]).to_string(),
-                "RGGB",
-                "crops {crops:?}"
-            );
-        }
-        // Linear DNGs have no CFA; must not divide by a zero pattern size.
-        assert!(!anchor_dng_cfa(&rawloader::CFA::new(""), [51, 0, 0, 158]).is_valid());
     }
 
     #[cfg(feature = "raw")]

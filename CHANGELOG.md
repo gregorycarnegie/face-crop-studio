@@ -15,10 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   computed from an exact integer numerator, so it can no longer come out negative from
   rounding. A lossless DNG whose Huffman table is malformed is now refused with an error
   instead of being decoded into garbage.
+- Camera RAW files now decode with rawler instead of imagepipe and rawloader. It reads far
+  more cameras, applies each camera's default crop, so RAW photos come out a few pixels
+  smaller than before, and renders colour slightly differently.
 - Dependencies: libheif-rs 3.1 and cc 1.15.
 
 ### Fixed
 
+- CR3 files were listed as supported but never loaded, and nor did RAWs from many newer
+  cameras (Nikon Z 6 and Fujifilm X-T3, for example) or 14-bit DNGs. All of these decode now.
+- Panasonic high-resolution-mode RW2 files loaded without an error as noise, so no faces were
+  found in them. They now decode.
 - DNGs whose active area starts on an odd row or column loaded magenta. The colour filter
   pattern is now aligned to the active area.
 - Linear DNGs that failed to load now decode: 8-bit lossless-JPEG tiles, as in Adobe's
