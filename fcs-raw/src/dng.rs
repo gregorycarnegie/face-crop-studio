@@ -42,6 +42,7 @@ const AS_SHOT_NEUTRAL: u16 = 50728;
 const AS_SHOT_WHITE_XY: u16 = 50729;
 const CALIBRATION_ILLUMINANT: [u16; 2] = [50778, 50779];
 const ACTIVE_AREA: u16 = 50829;
+const OPCODE_LISTS: [u16; 3] = [51008, 51009, 51022];
 
 const CFA: u32 = 32803;
 const LINEAR_RAW: u32 = 34892;
@@ -114,6 +115,7 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         return Err("not a DNG: the file has no DNGVersion tag".into());
     }
     let raw = main_image(&tiff, &ifd0)?.ok_or("DNG has no full-resolution image")?;
+    refuse_required_opcodes(&tiff, &raw)?;
 
     let photometric = tiff.uint(&raw, PHOTOMETRIC)?;
     let cpp = tiff.uint_or(&raw, SAMPLES_PER_PIXEL, 1)? as usize;
@@ -244,14 +246,48 @@ fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<[u8; 4]> {
     Ok(cfa)
 }
 
+/// shortcut: no opcode is applied. Optional ones (flag bit 0) may be skipped, as the DNG
+/// specification allows; a required one (a gain map, a lens warp) is refused rather than
+/// developed wrongly. Implement GainMap and WarpRectilinear for phone and lens-corrected DNGs.
+fn refuse_required_opcodes(tiff: &Tiff, raw: &Ifd) -> Result<()> {
+    for (n, tag) in OPCODE_LISTS.into_iter().enumerate() {
+        let Some(list) = tiff.bytes_of(raw, tag)? else {
+            continue;
+        };
+        // Opcode lists are big-endian whatever the file's byte order.
+        let word = |at: usize| -> Result<u32> {
+            at.checked_add(4)
+                .and_then(|end| list.get(at..end))
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or_else(|| format!("DNG OpcodeList{} is truncated", n + 1).into())
+        };
+        // Each opcode takes at least 16 bytes, so a crafted count runs out of list quickly.
+        let mut at = 4;
+        for _ in 0..word(0)? {
+            let (id, flags, len) = (word(at)?, word(at + 8)?, word(at + 12)?);
+            if flags & 1 == 0 {
+                return Err(format!(
+                    "DNG OpcodeList{} has required opcode {id}, which is not supported",
+                    n + 1
+                )
+                .into());
+            }
+            at = at.saturating_add(16).saturating_add(len as usize);
+        }
+        if at > list.len() {
+            return Err(format!("DNG OpcodeList{} is truncated", n + 1).into());
+        }
+    }
+    Ok(())
+}
+
 fn default_crop(tiff: &Tiff, raw: &Ifd, area: Rect) -> Result<Rect> {
     let full = (0, 0, area.2, area.3);
-    let (Some(origin), Some(size)) = (
-        tiff.get(raw, DEFAULT_CROP_ORIGIN)?,
-        tiff.get(raw, DEFAULT_CROP_SIZE)?,
-    ) else {
-        return Ok(full);
-    };
+    // Each tag has its own default: the origin (0, 0), the size the whole area.
+    let origin = tiff.get(raw, DEFAULT_CROP_ORIGIN)?.unwrap_or(vec![0.0; 2]);
+    let size = tiff
+        .get(raw, DEFAULT_CROP_SIZE)?
+        .unwrap_or(vec![f64::from(area.2), f64::from(area.3)]);
     if origin.len() != 2 || size.len() != 2 {
         return Ok(full);
     }
@@ -1014,6 +1050,49 @@ mod tests {
         let raw = decode(&bytes).unwrap();
         expect_that!(raw.active_area, eq((0, 0, 6, 4)));
         expect_that!(raw.crop, eq((0, 0, 6, 4)));
+    }
+
+    #[test]
+    fn a_crop_size_without_an_origin_starts_at_the_corner() {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![Field(DEFAULT_CROP_SIZE, 5, ratios(&[4, 3], 1))],
+        );
+        assert_that!(decode(&bytes).unwrap().crop, eq((0, 0, 4, 3)));
+    }
+
+    /// An opcode list's bytes: a 4-byte GainMap (opcode 9) per flag, big-endian.
+    fn opcode_list(flags: &[u32]) -> Vec<u32> {
+        let mut words = vec![flags.len() as u32];
+        for &f in flags {
+            words.extend([9, 0x0103_0000, f, 4, 0]);
+        }
+        words
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .map(u32::from)
+            .collect()
+    }
+
+    #[rstest]
+    #[case::all_optional(opcode_list(&[1, 3]), None)]
+    #[case::one_required(opcode_list(&[1, 2]), Some("required opcode 9"))]
+    #[case::cut_short(opcode_list(&[1])[..20].to_vec(), Some("truncated"))]
+    fn required_opcodes_are_refused_and_optional_ones_skipped(
+        #[values(0, 1, 2)] list: usize,
+        #[case] bytes: Vec<u32>,
+        #[case] refusal: Option<&str>,
+    ) {
+        let (dng, _) = cfa_dng(12, true, vec![Field(OPCODE_LISTS[list], 7, bytes)]);
+        match refusal {
+            None => assert!(decode(&dng).is_ok()),
+            Some(message) => {
+                let err = decode(&dng).unwrap_err().to_string();
+                assert_that!(err, contains_substring(message));
+                assert_that!(err, contains_substring(format!("OpcodeList{}", list + 1)));
+            }
+        }
     }
 
     #[test]

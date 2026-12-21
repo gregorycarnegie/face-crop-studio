@@ -21,9 +21,10 @@ DNG, colour-filter (Bayer) and linear (demosaiced) images:
   calibration, and the as-shot neutral or white point.
 
 Not yet: X-Trans and four-colour filters, floating-point and deflate DNGs, JPEG XL
-tiles, opcode lists (lens corrections and gain maps), ForwardMatrix, and interpolating
-between the two colour matrices by colour temperature. Each fails with an error that
-names it, never a wrong image.
+tiles, and opcodes (lens corrections and gain maps): each fails with an error that names
+it, never a wrong image. Opcodes marked optional are skipped, as the DNG specification
+allows. ForwardMatrix and interpolating between the two colour matrices by colour
+temperature are not used either.
 
 ## How it is checked
 
