@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- DNG files now decode with fcs-raw, Face Crop Studio's own RAW decoder, instead of rawler.
+  It decodes them about twice as fast on one thread, reads Adobe's 8-bit and lossy linear
+  DNGs directly, and has its file-reading code machine-checked by Verus and Lean. Photos
+  from colour-filter DNGs look the same as before, within about one level in 255. Other RAW
+  formats still decode with rawler.
 - The DNG decoder's tile placement, lossless-JPEG reconstruction, Huffman decoding and TIFF
   integer reads, the turning of video frames upright, and the sharpness score's Laplacian, are
   now machine-checked by Verus, and the DNG decoder is fuzzed in CI. The sharpness variance is

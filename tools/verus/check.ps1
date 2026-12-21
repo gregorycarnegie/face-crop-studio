@@ -1,3 +1,5 @@
+# -Only <names> checks just those files and their mutants (fcs-raw's CI checks its own).
+param([string[]] $Only)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'platform.ps1')
 $verus = Join-Path $verusDir $(if ($os -eq 'win') { 'verus.exe' } else { 'verus' })
@@ -14,12 +16,19 @@ function Update-SourceOnce([string] $source, [string] $before, [string] $after) 
 $files = @{
     output = @('fcs-core/src/cpu/output.rs', 'cpu', 'output')
     unpack = @('fcs-utils/src/image_utils/unpack.rs', 'image_utils', 'unpack')
-    tiles = @('fcs-utils/src/image_utils/tiles.rs', 'image_utils', 'tiles')
+    tiles = @('fcs-raw/src/tiles.rs', 'raw', 'tiles')
     laplacian = @('fcs-utils/src/quality/laplacian.rs', 'quality', 'laplacian')
-    tiff_reads = @('fcs-utils/src/image_utils/tiff_reads.rs', 'image_utils', 'tiff_reads')
-    huffman = @('fcs-utils/src/image_utils/huffman.rs', 'image_utils', 'huffman')
+    tiff_reads = @('fcs-raw/src/tiff_reads.rs', 'raw', 'tiff_reads')
+    huffman = @('fcs-raw/src/huffman.rs', 'raw', 'huffman')
+    packed = @('fcs-raw/src/packed.rs', 'raw', 'packed')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
+}
+if ($Only) {
+    # pwsh -File passes a,b as one string; an unknown name must fail, not check nothing.
+    $Only = $Only -split ','
+    foreach ($name in $Only) { if (!$files.ContainsKey($name)) { throw "Unknown Verus file: $name" } }
+    foreach ($name in @($files.Keys)) { if ($Only -notcontains $name) { $files.Remove($name) } }
 }
 $log = Join-Path $cache 'mutation.log'
 function Write-Wrapper([string] $name, [string] $modulePath) {
@@ -75,6 +84,9 @@ try {
         @('huffman', '&= (1u64 << (k as u64)) - 1;', '&= 1u64 << (k as u64);', 'bit reader that keeps the wrong bits'),
         @('huffman', 'if code + count > limit {', 'if code + count > limit * 2 {', 'Huffman table whose codes overflow their lengths'),
         @('huffman', 'if code <= self.max_code[len as usize] {', 'if code < self.max_code[len as usize] {', 'Huffman decoder that skips the last code of a length'),
+        @('packed', 'let b1: u32 = if end - i > 1 {', 'let b1: u32 = if src.len() - i > 1 {', 'bit unpacker that reads into the next row'),
+        @('packed', 'let i = start + bit / 8;', 'let i = bit / 8;', 'bit unpacker that ignores the row start'),
+        @('packed', 'if row_bits > row_capacity {', 'if false {', 'bit unpacker that accepts rows too short for their samples'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),
@@ -87,6 +99,7 @@ try {
         @('turn', '        sy += 1;', '        sy += 2;', 'frame fill that skips rows')
     )
     foreach ($m in $mutants) {
+        if (!$files.ContainsKey($m[0])) { continue }
         $source = [IO.File]::ReadAllText((Join-Path $root $files[$m[0]][0])).Replace("`r`n", "`n")
         $mutantPath = Join-Path $cache "$($m[0])-mutant.rs"
         [IO.File]::WriteAllText($mutantPath, (Update-SourceOnce $source $m[1] $m[2]))

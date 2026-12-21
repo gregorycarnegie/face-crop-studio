@@ -29,6 +29,8 @@ members = [
     "fcs-video",
     "fcs-cli",
 ]
+# Its own workspace, lockfile and CI (raw.yml); used here as a path dependency.
+exclude = ["fcs-raw"]
 resolver = "3"
 
 [workspace.package]
@@ -59,6 +61,7 @@ fcs-base = { path = "fcs-base" }
 fcs-core = { path = "fcs-core" }
 fcs-mapping = { path = "fcs-mapping" }
 fcs-ort = { path = "fcs-ort" }
+fcs-raw = { path = "fcs-raw" }
 fcs-utils = { path = "fcs-utils" }
 fcs-video = { path = "fcs-video" }
 

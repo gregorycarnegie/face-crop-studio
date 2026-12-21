@@ -1,0 +1,77 @@
+# fcs-raw
+
+Camera RAW decoding in safe Rust, with the code that touches untrusted bytes
+machine-checked. Face Crop Studio uses it for every DNG; other RAW formats come next.
+
+```rust
+let bytes = std::fs::read("photo.dng")?;
+let raw = fcs_raw::decode(&bytes)?;  // samples, levels, colour filter, colour matrices
+let image = raw.develop()?;          // 8-bit sRGB; rotate by raw.orientation to display
+```
+
+## What it decodes
+
+DNG, colour-filter (Bayer) and linear (demosaiced) images:
+
+- uncompressed samples of 1 to 16 bits, lossless-JPEG tiles of 2 to 16 bits (8-bit
+  included, which rawler 0.8 refuses), and lossy-JPEG tiles, in tiles or strips;
+- linearization tables, black-level patterns with row and column deltas, white levels,
+  the active area and the default crop;
+- colour matrices with their calibration illuminants, analog balance and camera
+  calibration, and the as-shot neutral or white point.
+
+Not yet: X-Trans and four-colour filters, floating-point and deflate DNGs, JPEG XL
+tiles, opcode lists (lens corrections and gain maps), ForwardMatrix, and interpolating
+between the two colour matrices by colour temperature. Each fails with an error that
+names it, never a wrong image.
+
+## How it is checked
+
+- **Verus** proves the readers, inline in the source: TIFF integer reads
+  (`tiff_reads.rs`), the JPEG bit reader and canonical Huffman decode (`huffman.rs`),
+  tile placement and lossless-JPEG reconstruction (`tiles.rs`), and the bit unpacker
+  (`packed.rs`). Every read stays in bounds and every output equals its specification.
+  For each file, deliberately broken copies must fail verification.
+- **Lean** proves the geometry (`geometry.rs`): an accepted active area or default crop
+  lies inside the image, one is refused only when it doesn't fit, and a packed row's byte
+  length is exact (`verification/`, translated by Charon and Aeneas).
+- **Tests**: rstest cases, googletest matchers and proptest properties, including
+  round trips of the lossless-JPEG and bit-packing paths against independent encoders,
+  and every truncation of sample files decoding or erroring without a panic.
+- **Parity**: `FCS_RAW_SAMPLES=<dir> cargo test --release --test rawler_parity` decodes
+  every DNG in a folder with fcs-raw and rawler. Colour-filter DNGs must match rawler
+  sample for sample.
+- **Fuzzing**: the repository's `fuzz/` crate fuzzes decode and develop together.
+- `#![forbid(unsafe_code)]`.
+
+## Speed
+
+`cargo run --release --example compare -- <files>` times decode plus develop, best of
+five, against rawler 0.8. Results on one Windows x86-64 machine, December 2026:
+
+| File | fcs-raw | rawler, 1 thread | rawler, all threads |
+|---|---|---|---|
+| Fujifilm GFX 50R, 51 MP Bayer DNG | 1381 ms | 2935 ms | 688 ms |
+| Canon EOS 7D, 19 MP Bayer DNG | 506 ms | 1074 ms | 293 ms |
+| Lossy linear DNG, 13 MP | 114 ms | 149 ms | 78 ms |
+| 8-bit lossless linear DNG, 11 MP | 528 ms | fails | fails |
+
+fcs-raw is single-threaded for now. Next: spread develop across threads, then profile
+and vectorise the hot loops (Huffman decode, demosaic). Hand-written assembly goes in
+only where a benchmark shows it beats intrinsics.
+
+## Licence and provenance
+
+MIT OR Apache-2.0. fcs-raw is a clean-room implementation: written from the DNG, TIFF and
+JPEG specifications and the published demosaicing literature (Malvar, He and Cutler,
+2004). LibRaw, rawloader and rawler (all LGPL) are consulted for facts about file formats,
+never copied, and no camera tables are taken from them. rawler is a dev-dependency used
+only as a test oracle; the library never links it.
+
+## Its own workspace
+
+fcs-raw has its own `Cargo.lock` and CI (`.github/workflows/raw.yml`). Pushing a tag
+`fcs-raw-v<version>` publishes it to crates.io after the tests and both provers pass.
+`git subtree split --prefix fcs-raw` lifts it into a repository of its own with its
+history. Its Lean check reuses the parent repository's `tools/verification/setup.sh`, and
+its Verus check reuses `tools/verus`.

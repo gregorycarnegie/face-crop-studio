@@ -1,0 +1,63 @@
+//! Camera RAW decoding in safe Rust, with its parsers and bit-level code machine-checked:
+//! Verus proves the readers that touch untrusted bytes (`tiff_reads`, `huffman`, `tiles`,
+//! `packed`) and Lean proves the geometry they are given (`geometry`).
+//!
+//! DNG is supported first: colour-filter and linear (demosaiced) images; uncompressed,
+//! lossless-JPEG and lossy-JPEG tiles or strips; linearization tables, black-level
+//! patterns and deltas, the active area and default crop, and the colour matrices.
+//!
+//! ```no_run
+//! let bytes = std::fs::read("photo.dng")?;
+//! let raw = fcs_raw::decode(&bytes)?;
+//! let image = raw.develop()?; // 8-bit sRGB; rotate by `raw.orientation` to display
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+#![forbid(unsafe_code)]
+
+mod color;
+mod demosaic;
+mod develop;
+mod dng;
+mod geometry;
+mod huffman;
+mod jpeg;
+mod packed;
+mod tiff;
+mod tiff_reads;
+mod tiles;
+
+pub use develop::Rgb8;
+pub use dng::{Black, MAX_PIXELS, Raw, decode_within};
+pub use geometry::Rect;
+
+/// Decode a DNG's full-resolution image, refusing images over [`MAX_PIXELS`].
+pub fn decode(bytes: &[u8]) -> Result<Raw> {
+    decode_within(bytes, MAX_PIXELS)
+}
+
+/// Why a file could not be decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error(String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<&str> for Error {
+    fn from(message: &str) -> Self {
+        Self(message.to_owned())
+    }
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+/// The result of decoding.
+pub type Result<T> = std::result::Result<T, Error>;
