@@ -590,7 +590,8 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3], Option<H
     };
     let shot = match as_shot {
         Some(neutral) => {
-            // The white whose XYZ the interpolated matrix takes to the neutral, from D50.
+            // The white whose XYZ the interpolated matrix takes to the neutral: 30 steps from
+            // D50, far more than it takes to settle.
             let mut xy = color::D50_XY;
             for _ in 0..30 {
                 let Some(next) = color::inverse(&at(xy).0)
@@ -598,11 +599,7 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3], Option<H
                 else {
                     break;
                 };
-                let settled = (next[0] - xy[0]).abs() + (next[1] - xy[1]).abs() < 1e-6;
                 xy = next;
-                if settled {
-                    break;
-                }
             }
             Some((xy, neutral))
         }

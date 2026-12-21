@@ -606,6 +606,46 @@ mod tests {
         assert_that!(got, near(scaled, 1e-5));
     }
 
+    #[test]
+    fn maps_interpolate_inside_their_cells() {
+        // Entries linear in their division indices, so the interpolated entry is the same
+        // linear function of the fractional division.
+        let [hd, sd, vd] = [4, 3, 3];
+        let entry = |h: f32, s: f32, v: f32| {
+            [
+                10.0 * h + 2.0 * v,
+                0.9 + 0.05 * s,
+                0.8 + 0.03 * v + 0.01 * h,
+            ]
+        };
+        let mut entries = vec![];
+        for v in 0..vd {
+            for h in 0..hd {
+                for s in 0..sd {
+                    entries.push(entry(h as f32, s as f32, v as f32));
+                }
+            }
+        }
+        let map = HueSatMap {
+            divisions: [hd, sd, vd],
+            srgb_value: false,
+            entries,
+        };
+        // Hue 2.1 is division 1.4, saturation 0.7 division 1.4, value 0.8 division 1.6.
+        let (h, s, v) = (2.1, 0.7, 0.8);
+        let e = entry(1.4, 1.4, 1.6);
+        let (gh, gs, gv) = hsv(map.apply(rgb_of(h, s, v)));
+        assert_that!(gh, near(h + e[0] / 60.0, 1e-4));
+        assert_that!(gs, near(s * e[1], 1e-5));
+        assert_that!(gv, near(v * e[2], 1e-5));
+    }
+
+    #[gtest]
+    fn hue_starts_at_red() {
+        expect_that!(hsv([0.8, 0.0, 0.0]), eq((0.0, 1.0, 0.8)));
+        expect_that!(hsv([0.8, 0.0, 0.4]).0, near(5.5, 1e-6));
+    }
+
     #[gtest]
     fn the_spline_is_the_natural_cubic_one() {
         // Through (0, 0), (0.5, 0.25) and (1, 1) the middle curvature is 3: at 0.25 the
@@ -618,6 +658,29 @@ mod tests {
         expect_that!(line(0.5), near(0.4, 1e-6));
         expect_that!(line(-1.0), near(0.2, 1e-6));
         expect_that!(line(2.0), near(0.6, 1e-6));
+    }
+
+    #[gtest]
+    fn the_spline_solves_the_whole_system() {
+        // Six unevenly spaced points; the values are the natural spline's, solved exactly as
+        // a dense system in rationals.
+        let curve = spline(&[
+            [0.0, 0.0],
+            [0.1, 0.15],
+            [0.25, 0.35],
+            [0.5, 0.55],
+            [0.8, 0.85],
+            [1.0, 1.0],
+        ]);
+        for (t, want) in [
+            (0.05, 0.075_355_02),
+            (0.2, 0.290_593_97),
+            (0.4, 0.475_445_7),
+            (0.65, 0.697_352_8),
+            (0.9, 0.930_861_4),
+        ] {
+            expect_that!(curve(t), near(want, 1e-6), "at {t}");
+        }
     }
 
     #[test]
@@ -684,6 +747,18 @@ mod tests {
         expect_that!(curve.windows(2).all(|w| w[0] <= w[1]), eq(true));
         // Linear one half encodes to 0.7354 of full scale: 188.
         expect_that!(curve[CURVE_SIZE / 2], eq(188));
+        // Entry i is linear i / (size - 1), by the sRGB formula in double precision.
+        let srgb = |v: f64| {
+            if v <= 0.003_130_8 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        let wrong = (0..CURVE_SIZE)
+            .filter(|&i| curve[i] != (srgb(i as f64 / (CURVE_SIZE - 1) as f64) * 255.0 + 0.5) as u8)
+            .count();
+        expect_that!(wrong, eq(0));
     }
 
     proptest! {
