@@ -36,6 +36,7 @@ const TILE_OFFSETS: u16 = 324;
 const TILE_BYTE_COUNTS: u16 = 325;
 const SUB_IFDS: u16 = 330;
 const LINEARIZATION_TABLE: u16 = 50712;
+const WHITE_LEVEL: u16 = 50717;
 
 /// `bytes` rewritten with uncompressed tiles if it is a DNG of the kind described above;
 /// `Ok(None)` leaves it to rawler unchanged.
@@ -88,11 +89,19 @@ pub(super) fn uncompress_within(
     }
     let mut out = write_uncompressed(&tiff, &raw, &layout, width, height, &data, linearized)?;
     if linearized {
-        // The samples now hold the table's 16-bit output; an empty table is not applied again.
+        // The samples now hold the table's 16-bit output, so the table must not be applied
+        // again. Without a WhiteLevel tag, white is the table's top (as dcraw and the decoder
+        // before rawler read it), not the 65535 rawler would assume from 16 bits, so the
+        // table's entry becomes a WhiteLevel holding it.
         for i in 0..tiff.need(&raw, BITS_PER_SAMPLE)?.len() {
             tiff.put(&mut out, &raw, BITS_PER_SAMPLE, i, 16)?;
         }
-        tiff.clear(&mut out, &raw, LINEARIZATION_TABLE)?;
+        if raw.has(WHITE_LEVEL) {
+            tiff.clear(&mut out, &raw, LINEARIZATION_TABLE)?;
+        } else {
+            let top = table.iter().copied().fold(0.0, f64::max) as u32;
+            tiff.retag(&mut out, &raw, LINEARIZATION_TABLE, WHITE_LEVEL, top)?;
+        }
     }
     Ok(Some(out))
 }
@@ -424,6 +433,46 @@ impl<'a> Tiff<'a> {
             .and_then(|at| out.get_mut(at..at + 4))
             .ok_or_else(|| format!("DNG tag {tag} lies outside the file"))?
             .fill(0);
+        Ok(())
+    }
+
+    /// Turn `tag`'s entry in `out`, this file's rewritten copy, into tag `to` with the one LONG
+    /// `value`. rawler keys a directory's entries by tag, so their order does not matter.
+    fn retag(
+        &self,
+        out: &mut [u8],
+        ifd: &Ifd,
+        tag: u16,
+        to: u16,
+        value: u32,
+    ) -> Result<(), String> {
+        let e = ifd
+            .find(tag)
+            .ok_or_else(|| format!("linear DNG lacks tag {tag}"))?;
+        let (to, kind, count, value) = if self.little {
+            (
+                to.to_le_bytes(),
+                4u16.to_le_bytes(),
+                1u32.to_le_bytes(),
+                value.to_le_bytes(),
+            )
+        } else {
+            (
+                to.to_be_bytes(),
+                4u16.to_be_bytes(),
+                1u32.to_be_bytes(),
+                value.to_be_bytes(),
+            )
+        };
+        let entry = e
+            .field
+            .checked_sub(8)
+            .and_then(|at| out.get_mut(at..at + 12))
+            .ok_or_else(|| format!("DNG tag {tag} lies outside the file"))?;
+        entry[..2].copy_from_slice(&to);
+        entry[2..4].copy_from_slice(&kind);
+        entry[4..8].copy_from_slice(&count);
+        entry[8..].copy_from_slice(&value);
         Ok(())
     }
 
@@ -804,14 +853,15 @@ mod tests {
 
     /// A little-endian linear DNG of `width` x `height` RGB pixels in `tile` x `tile` 8-bit
     /// lossless-JPEG tiles, sample (x, y, c) holding `(y * width + x) * 3 + c`; `with_table`
-    /// adds a linearization table that doubles every value. With `strips`, the tiles are
-    /// full-width strips of `tile` rows instead.
+    /// adds a linearization table that doubles every value, and `white_level` a WhiteLevel
+    /// tag. With `strips`, the tiles are full-width strips of `tile` rows instead.
     fn tiny_dng(
         width: usize,
         height: usize,
         tile: usize,
         with_table: bool,
         strips: bool,
+        white_level: Option<u32>,
     ) -> Vec<u8> {
         let tile_w = if strips { width } else { tile };
         let mut tiles = Vec::new();
@@ -832,7 +882,8 @@ mod tests {
             }
         }
 
-        let entries = 12 + usize::from(with_table) - usize::from(strips);
+        let entries =
+            12 + usize::from(with_table) + usize::from(white_level.is_some()) - usize::from(strips);
         let offsets_at = 8 + 2 + 12 * entries + 4;
         let counts_at = offsets_at + 4 * tiles.len();
         let table_at = counts_at + 4 * tiles.len();
@@ -874,6 +925,9 @@ mod tests {
         if with_table {
             fields.push((LINEARIZATION_TABLE, 3, 256, table_at as u32));
         }
+        if let Some(white) = white_level {
+            fields.push((WHITE_LEVEL, 4, 1, white));
+        }
         fields.sort_by_key(|f| f.0);
         assert_eq!(fields.len(), entries);
 
@@ -893,15 +947,16 @@ mod tests {
         out
     }
 
-    /// rawler's reading of a rewritten file: its size, samples per pixel and samples.
-    fn rawler_reads(bytes: &[u8]) -> (usize, usize, usize, Vec<u16>) {
+    /// rawler's reading of a rewritten file: its size, samples per pixel, samples and the
+    /// first channel's white level.
+    fn rawler_reads(bytes: &[u8]) -> (usize, usize, usize, Vec<u16>, u32) {
         let source = rawler::rawsource::RawSource::new_from_slice(bytes);
         let raw = rawler::decode(&source, &rawler::decoders::RawDecodeParams::default())
             .expect("rawler reads the rewritten DNG");
         let rawler::RawImageData::Integer(data) = raw.data else {
             panic!("integer samples expected");
         };
-        (raw.width, raw.height, raw.cpp, data)
+        (raw.width, raw.height, raw.cpp, data, raw.whitelevel.0[0])
     }
 
     #[test]
@@ -912,11 +967,11 @@ mod tests {
         let stored: Vec<u16> = (0..width * height * 3).map(|v| v as u16).collect();
         for strips in [false, true] {
             for with_table in [false, true] {
-                let mut bytes = tiny_dng(width, height, 2, with_table, strips);
+                let mut bytes = tiny_dng(width, height, 2, with_table, strips, None);
                 let rewritten = uncompress(&bytes)
                     .unwrap()
                     .expect("a linear DNG this rewrite takes");
-                let (w, h, cpp, data) = rawler_reads(&rewritten);
+                let (w, h, cpp, data, white) = rawler_reads(&rewritten);
                 assert_eq!((w, h, cpp), (width, height, 3));
                 // The table is applied exactly, as 16-bit samples, and not again by rawler.
                 let expected: Vec<u16> = if with_table {
@@ -925,6 +980,8 @@ mod tests {
                     stored.clone()
                 };
                 assert_eq!(data, expected, "strips {strips}, with_table {with_table}");
+                // White is the table's top without a WhiteLevel tag, else 8 bits' maximum.
+                assert_eq!(white, if with_table { 510 } else { 255 });
 
                 // A tile cut short of its declared length is an error, not a panic.
                 bytes.truncate(bytes.len() - 20);
@@ -934,8 +991,18 @@ mod tests {
     }
 
     #[test]
+    fn a_white_level_tag_survives_the_rewrite() {
+        // With its own WhiteLevel the table is only emptied, and that level stays.
+        let rewritten = uncompress(&tiny_dng(5, 3, 2, true, false, Some(400)))
+            .unwrap()
+            .expect("a linear DNG this rewrite takes");
+        let (.., data, white) = rawler_reads(&rewritten);
+        assert_eq!((data[1], white), (2, 400), "table applied once, level kept");
+    }
+
+    #[test]
     fn put_keeps_the_tag_type_and_refuses_values_it_cannot_hold() {
-        let bytes = tiny_dng(5, 3, 2, false, false);
+        let bytes = tiny_dng(5, 3, 2, false, false, None);
         let tiff = Tiff::new(&bytes).unwrap();
         let ifd = tiff.ifd(tiff.first_ifd).unwrap();
         let mut out = bytes.clone();
@@ -965,7 +1032,7 @@ mod tests {
     fn crafted_sizes_are_refused_before_allocating() {
         // A tile size whose sample count overflows. TILE_WIDTH and TILE_LENGTH are the
         // eighth and ninth IFD entries; each value sits 8 bytes into its entry.
-        let mut bytes = tiny_dng(5, 3, 2, false, false);
+        let mut bytes = tiny_dng(5, 3, 2, false, false, None);
         for entry in [7, 8] {
             let at = 10 + 12 * entry + 8;
             bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
