@@ -34,7 +34,8 @@ jobs:
   mutants:
     name: Mutants in the diff
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    # 120 cut off PR #22 after 84 of its 137 mutants (-j2 manages under one a minute here).
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
         with:
