@@ -293,7 +293,8 @@ fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<[u8; 4]> {
 /// developed wrongly. Implement GainMap and WarpRectilinear for phone and lens-corrected DNGs.
 fn refuse_required_opcodes(tiff: &Tiff, raw: &Ifd) -> Result<()> {
     for (n, tag) in OPCODE_LISTS.into_iter().enumerate() {
-        let Some(list) = tiff.bytes_of(raw, tag)? else {
+        // DJI drones write an empty list: no count, no opcodes.
+        let Some(list) = tiff.bytes_of(raw, tag)?.filter(|l| !l.is_empty()) else {
             continue;
         };
         // Opcode lists are big-endian whatever the file's byte order.
@@ -1713,6 +1714,8 @@ mod tests {
     #[case::all_optional(opcode_list(&[1, 3]), None)]
     #[case::one_required(opcode_list(&[1, 2]), Some("required opcode 9"))]
     #[case::cut_short(opcode_list(&[1])[..20].to_vec(), Some("truncated"))]
+    #[case::empty(vec![], None)]
+    #[case::count_cut_short(vec![0, 0], Some("truncated"))]
     fn required_opcodes_are_refused_and_optional_ones_skipped(
         #[values(0, 1, 2)] list: usize,
         #[case] bytes: Vec<u32>,

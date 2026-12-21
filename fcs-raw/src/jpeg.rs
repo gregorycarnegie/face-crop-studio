@@ -18,6 +18,7 @@ pub(crate) fn decode_lossless(data: &[u8], expected: RangeInclusive<usize>) -> R
     }
     let mut tables: [Option<Huffman>; 4] = Default::default();
     let mut frame: Option<(u8, usize, usize, usize)> = None; // precision, height, width, components
+    let mut interval = 0; // pixels per restart interval, 0 for none
     let mut pos = 2;
     loop {
         while data.get(pos) == Some(&0xFF) && data.get(pos + 1) == Some(&0xFF) {
@@ -69,9 +70,9 @@ pub(crate) fn decode_lossless(data: &[u8], expected: RangeInclusive<usize>) -> R
             0xC0..=0xCF if marker != 0xC8 && marker != 0xCC => {
                 return Err(format!("JPEG frame type {marker:#X} is not lossless").into());
             }
-            0xDD if seg.get(..2) != Some(&[0, 0][..]) => {
-                // shortcut: no restart-interval support; add it if a real DNG needs it.
-                return Err("lossless JPEG restart intervals are not supported".into());
+            0xDD => {
+                let b = seg.get(..2).ok_or_else(short)?;
+                interval = usize::from(u16::from_be_bytes([b[0], b[1]]));
             }
             0xDA => {
                 let (precision, height, width, n) =
@@ -104,16 +105,46 @@ pub(crate) fn decode_lossless(data: &[u8], expected: RangeInclusive<usize>) -> R
                 if total / 8 > data.len() {
                     return Err("lossless JPEG claims more samples than its data can hold".into());
                 }
+                // Samsung phones restart every row or every 16; an interval that ends inside a
+                // row would need the predictors reset mid-row, which nothing writes.
+                let rows = match interval {
+                    0 => height,
+                    i if i % width.max(1) == 0 => i / width.max(1),
+                    _ => {
+                        return Err(
+                            "lossless JPEG restart intervals that split a row are not supported"
+                                .into(),
+                        );
+                    }
+                };
                 let initial = 1u16 << (u32::from(precision) - point_transform - 1);
-                return decode_scan(
-                    &mut Bits::new(&data[pos.min(data.len())..]),
-                    &comp_tables,
-                    width,
-                    total,
-                    predictor,
-                    initial,
-                    point_transform,
-                );
+                let stride = width * n;
+                let mut out = vec![0u16; total];
+                let mut rest = Some(&data[pos.min(data.len())..]);
+                for chunk in out.chunks_mut((rows * stride).max(1)) {
+                    let entropy = rest.ok_or("lossless JPEG is missing a restart marker")?;
+                    // Each interval starts afresh after its RSTn marker, byte-aligned.
+                    let (coded, next) = match entropy
+                        .windows(2)
+                        .position(|w| w[0] == 0xFF && (0xD0..=0xD7).contains(&w[1]))
+                    {
+                        Some(at) if interval > 0 => (&entropy[..at], Some(&entropy[at + 2..])),
+                        _ => (entropy, None),
+                    };
+                    rest = next;
+                    decode_rows(
+                        &mut Bits::new(coded),
+                        &comp_tables,
+                        chunk,
+                        stride,
+                        predictor,
+                        initial,
+                    )?;
+                }
+                if point_transform > 0 {
+                    out.iter_mut().for_each(|v| *v <<= point_transform);
+                }
+                return Ok(out);
             }
             0xD9 => return Err("lossless JPEG has no scan".into()),
             _ => {} // APPn, COM, DQT and the like
@@ -121,31 +152,27 @@ pub(crate) fn decode_lossless(data: &[u8], expected: RangeInclusive<usize>) -> R
     }
 }
 
-fn decode_scan(
+/// Decode the rows of `out` from one restart interval (or the whole scan): its first row is
+/// predicted as a scan's first row is.
+fn decode_rows(
     bits: &mut Bits,
     tables: &[&Huffman],
-    width: usize,
-    total: usize,
+    out: &mut [u16],
+    stride: usize,
     predictor: u8,
     initial: u16,
-    point_transform: u32,
-) -> Result<Vec<u16>> {
+) -> Result<()> {
     let n = tables.len();
-    let stride = width * n;
-    let mut out = vec![0u16; total];
     // A row's differences are decoded first, then its samples rebuilt by the verified
     // `reconstruct_row`; the categories below keep every difference in (-32768, 32768].
     let mut diffs = vec![0i32; stride];
-    for row in 0..total / stride.max(1) {
+    for row in 0..out.len() / stride.max(1) {
         for (k, slot) in diffs.iter_mut().enumerate() {
             *slot = decode_difference(tables[k % n], bits)?;
         }
-        tiles::reconstruct_row(&mut out, row, stride, n, predictor, initial, &diffs);
+        tiles::reconstruct_row(out, row, stride, n, predictor, initial, &diffs);
     }
-    if point_transform > 0 {
-        out.iter_mut().for_each(|v| *v <<= point_transform);
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// One Huffman-coded difference, as T.81 Annex H codes it.
@@ -208,6 +235,18 @@ pub(crate) mod tests {
         precision: u8,
         predictor: u8,
     ) -> Vec<u8> {
+        encode_restarting(samples, width, comps, precision, predictor, 0)
+    }
+
+    /// [`encode`], restarting every `rows` rows (never when 0), as T.81 H.1.2.1 has it.
+    fn encode_restarting(
+        samples: &[u16],
+        width: usize,
+        comps: usize,
+        precision: u8,
+        predictor: u8,
+        rows: usize,
+    ) -> Vec<u8> {
         let height = samples.len() / (width * comps);
         let mut out = vec![0xFF, 0xD8];
         let mut segment = |marker: u8, body: &[u8]| {
@@ -225,20 +264,31 @@ pub(crate) mod tests {
         sof.push(comps as u8);
         (0..comps).for_each(|c| sof.extend([c as u8 + 1, 0x11, 0]));
         segment(0xC3, &sof);
+        if rows > 0 {
+            segment(0xDD, &((rows * width) as u16).to_be_bytes());
+        }
         let mut sos = vec![comps as u8];
         (0..comps).for_each(|c| sos.extend([c as u8 + 1, 0x00]));
         sos.extend([predictor, 0, 0]);
         segment(0xDA, &sos);
 
         let mut w = Writer::default();
+        let mut restarts = 0;
         let px =
             |row: usize, col: usize, c: usize| i32::from(samples[(row * width + col) * comps + c]);
         for row in 0..height {
+            // The first row of each interval is predicted as the scan's first row.
+            let first = if rows > 0 { row % rows == 0 } else { row == 0 };
+            if first && row > 0 {
+                w.flush();
+                w.bytes.extend([0xFF, 0xD0 + restarts % 8]);
+                restarts += 1;
+            }
             for col in 0..width {
                 for c in 0..comps {
-                    let predicted = if row == 0 && col == 0 {
+                    let predicted = if first && col == 0 {
                         1 << (precision - 1)
-                    } else if row == 0 {
+                    } else if first {
                         px(row, col - 1, c)
                     } else if col == 0 {
                         px(row - 1, col, c)
@@ -276,9 +326,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        if w.nbits > 0 {
-            w.put((1 << (8 - w.nbits)) - 1, 8 - w.nbits);
-        }
+        w.flush();
         let bytes = w.bytes;
         out.extend(bytes);
         out.extend([0xFF, 0xD9]);
@@ -293,6 +341,13 @@ pub(crate) mod tests {
     }
 
     impl Writer {
+        /// Pad the last byte with ones, as T.81 F.1.2.3 does before a marker.
+        fn flush(&mut self) {
+            if self.nbits > 0 {
+                self.put((1 << (8 - self.nbits)) - 1, 8 - self.nbits);
+            }
+        }
+
         fn put(&mut self, value: u32, n: u32) {
             self.acc = (self.acc << n) | u64::from(value);
             self.nbits += n;
@@ -451,6 +506,30 @@ pub(crate) mod tests {
         );
     }
 
+    #[rstest]
+    fn restart_intervals_reset_the_predictors(
+        #[values(1, 2, 3, 4, 5, 6, 7)] predictor: u8,
+        #[values(1, 2, 4)] rows: usize,
+    ) {
+        // Five rows: with two or four to an interval the last interval is short.
+        let samples = pseudo_random(7 * 5 * 3, 4095);
+        let encoded = encode_restarting(&samples, 7, 3, 12, predictor, rows);
+        assert_that!(decode_exactly(&encoded, samples.len()), ok(eq(&samples)));
+    }
+
+    #[test]
+    fn a_missing_restart_marker_is_refused() {
+        let samples = pseudo_random(7 * 5 * 3, 4095);
+        let encoded = encode_restarting(&samples, 7, 3, 12, 1, 2);
+        let rst = encoded.windows(2).rposition(|w| w == [0xFF, 0xD1]).unwrap();
+        let cut = [&encoded[..rst], &encoded[rst + 2..]].concat();
+        let err = decode_exactly(&cut, samples.len()).unwrap_err();
+        assert_that!(
+            err.to_string(),
+            contains_substring("missing a restart marker")
+        );
+    }
+
     #[test]
     fn ac_tables_do_not_replace_dc_tables() {
         let (samples, encoded) = stream();
@@ -494,7 +573,8 @@ pub(crate) mod tests {
     #[case::subsampled(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 11; s[p] = 0x21; }, "subsampled")]
     #[case::components_missing(|s: &mut Vec<u8>| *s = shorten(s, 0xC3, 3), "subsampled")]
     #[case::lossy_frame(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 1; s[p] = 0xC1; }, "not lossless")]
-    #[case::restart_interval(|s: &mut Vec<u8>| *s = insert(s, 2, &[0xFF, 0xDD, 0, 4, 0, 4]), "restart")]
+    #[case::restart_inside_a_row(|s: &mut Vec<u8>| *s = insert(s, 2, &[0xFF, 0xDD, 0, 4, 0, 3]), "split a row")]
+    #[case::restart_interval_cut(|s: &mut Vec<u8>| *s = insert(s, 2, &[0xFF, 0xDD, 0, 3, 0]), "truncated")]
     #[case::scan_of_two_components(|s: &mut Vec<u8>| { let p = at(s, 0xDA) + 4; s[p] = 2; }, "single interleaved")]
     #[case::scan_header_cut(|s: &mut Vec<u8>| *s = shorten(s, 0xDA, 1), "single interleaved")]
     #[case::predictor_zero(|s: &mut Vec<u8>| { let p = at(s, 0xDA) + 11; s[p] = 0; }, "scan header")]
