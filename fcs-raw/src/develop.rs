@@ -57,12 +57,14 @@ impl Raw {
         };
 
         let to_srgb = color::srgb_from_camera(self.xyz_to_cam.as_ref());
-        // With a hue/saturation map: camera to linear ProPhoto, the map, then sRGB.
-        let mapped = self.hue_sat_map.as_ref().map(|map| {
-            let to_prophoto = color::prophoto_from_srgb();
-            let back = color::inverse(&to_prophoto).unwrap_or(color::IDENTITY);
-            (map, color::mul(&to_prophoto, &to_srgb), back)
-        });
+        // With a profile's hue/saturation map, look table or tone curve: camera to linear
+        // ProPhoto, each of them in that order, then sRGB.
+        let profiled =
+            self.hue_sat_map.is_some() || self.look_table.is_some() || self.tone_curve.is_some();
+        let tone = self.tone_curve.as_deref().map(color::tone_table);
+        let to_prophoto = color::prophoto_from_srgb();
+        let into = color::mul(&to_prophoto, &to_srgb);
+        let back = color::inverse(&to_prophoto).unwrap_or(color::IDENTITY);
         let curve = color::srgb_curve();
         let top = (color::CURVE_SIZE - 1) as f32;
         let (cx, cy, cw, ch) = self.crop;
@@ -74,11 +76,17 @@ impl Raw {
         for y in cy..cy + ch {
             let row = &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3];
             for px in row.as_chunks::<3>().0 {
-                let rgb = match &mapped {
-                    Some((map, into, back)) => {
-                        color::apply(back, map.apply(color::apply(into, *px)))
+                let rgb = if profiled {
+                    let mut c = color::apply(&into, *px);
+                    for map in [&self.hue_sat_map, &self.look_table].into_iter().flatten() {
+                        c = map.apply(c);
                     }
-                    None => color::apply(&to_srgb, *px),
+                    if let Some(table) = &tone {
+                        c = color::rgb_tone(table, c);
+                    }
+                    color::apply(&back, c)
+                } else {
+                    color::apply(&to_srgb, *px)
                 };
                 for v in rgb {
                     pixels.push(curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize]);
@@ -126,6 +134,8 @@ mod tests {
             neutral: [1.0; 3],
             xyz_to_cam: None,
             hue_sat_map: None,
+            look_table: None,
+            tone_curve: None,
             orientation: 1,
         }
     }
@@ -152,6 +162,31 @@ mod tests {
             grey,
             elements_are![gt(&plain[1]), eq(&grey[0]), eq(&grey[0])]
         );
+    }
+
+    #[test]
+    fn a_look_table_is_applied_like_a_map() {
+        let mut r = raw(3, None, vec![600, 300, 150], 1, 1);
+        r.look_table = Some(crate::HueSatMap {
+            divisions: [6, 2, 1],
+            srgb_value: false,
+            entries: vec![[0.0, 0.0, 1.0]; 12],
+        });
+        let grey = r.develop().unwrap().pixels;
+        assert_that!(
+            grey,
+            elements_are![eq(&grey[0]), eq(&grey[0]), eq(&grey[0])]
+        );
+    }
+
+    #[test]
+    fn a_tone_curve_is_applied_after_the_matrices() {
+        // Grey at 0.18 through a curve that takes 0.18 to 0.5: sRGB 188 instead of 118.
+        let mut r = raw(3, None, vec![180, 180, 180], 1, 1);
+        assert_that!(r.develop().unwrap().pixels, each(eq(&118)));
+        r.tone_curve = Some(vec![[0.0, 0.0], [0.18, 0.5], [1.0, 1.0]]);
+        let toned = r.develop().unwrap().pixels;
+        assert_that!(toned, each(all!(ge(&187), le(&189))));
     }
 
     #[test]

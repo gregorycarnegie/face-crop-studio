@@ -227,6 +227,80 @@ impl HueSatMap {
     }
 }
 
+/// The natural cubic spline through `points` (x rising strictly from 0 to 1), as a
+/// function of x in [0, 1]: the DNG specification interpolates ProfileToneCurve by a
+/// cubic spline, and a natural one (no curvature at the ends) is the plain such spline.
+pub fn spline(points: &[[f32; 2]]) -> impl Fn(f32) -> f32 {
+    let k = points.len();
+    let (x, y): (Vec<f64>, Vec<f64>) = points
+        .iter()
+        .map(|p| (f64::from(p[0]), f64::from(p[1])))
+        .unzip();
+    let h: Vec<f64> = x.windows(2).map(|w| w[1] - w[0]).collect();
+    // Second derivatives, zero at both ends: a tridiagonal system, solved by elimination.
+    let mut m = vec![0.0; k];
+    let (mut diag, mut rhs) = (vec![0.0; k], vec![0.0; k]);
+    for i in 1..k - 1 {
+        diag[i] = 2.0 * (h[i - 1] + h[i]);
+        rhs[i] = 6.0 * ((y[i + 1] - y[i]) / h[i] - (y[i] - y[i - 1]) / h[i - 1]);
+    }
+    for i in 2..k - 1 {
+        let w = h[i - 1] / diag[i - 1];
+        diag[i] -= w * h[i - 1];
+        rhs[i] -= w * rhs[i - 1];
+    }
+    for i in (1..k - 1).rev() {
+        m[i] = (rhs[i] - h[i] * m[i + 1]) / diag[i];
+    }
+    move |t: f32| {
+        let t = f64::from(t.clamp(0.0, 1.0));
+        let i = x.partition_point(|&xi| xi < t).clamp(1, k - 1) - 1;
+        let (a, b) = ((x[i + 1] - t) / h[i], (t - x[i]) / h[i]);
+        let v = a * y[i]
+            + b * y[i + 1]
+            + ((a * a * a - a) * m[i] + (b * b * b - b) * m[i + 1]) * h[i] * h[i] / 6.0;
+        v.clamp(0.0, 1.0) as f32
+    }
+}
+
+/// Samples kept of a tone curve, looked up with linear interpolation between them.
+const TONE_SIZE: usize = 4096;
+
+/// A tone curve sampled for looking up.
+pub fn tone_table(points: &[[f32; 2]]) -> Vec<f32> {
+    let curve = spline(points);
+    (0..TONE_SIZE)
+        .map(|i| curve(i as f32 / (TONE_SIZE - 1) as f32))
+        .collect()
+}
+
+/// `table` (from [`tone_table`]) at `v`, held to [0, 1].
+fn tone_at(table: &[f32], v: f32) -> f32 {
+    let x = v.clamp(0.0, 1.0) * (TONE_SIZE - 1) as f32;
+    let i = (x as usize).min(TONE_SIZE - 2);
+    let f = x - i as f32;
+    table[i] * (1.0 - f) + table[i + 1] * f
+}
+
+/// A tone curve applied to RGB the way Adobe's DNG reference code applies it, keeping hue:
+/// the largest and smallest channels go through the curve, and the middle one keeps its
+/// place between them.
+pub fn rgb_tone(table: &[f32], rgb: [f32; 3]) -> [f32; 3] {
+    let rgb = rgb.map(|c| c.clamp(0.0, 1.0));
+    let mut order = [0, 1, 2];
+    order.sort_by(|&a, &b| rgb[a].total_cmp(&rgb[b]));
+    let [lo, md, hi] = order;
+    let mut out = [0.0; 3];
+    out[lo] = tone_at(table, rgb[lo]);
+    out[hi] = tone_at(table, rgb[hi]);
+    out[md] = if rgb[hi] > rgb[lo] {
+        out[lo] + (out[hi] - out[lo]) * (rgb[md] - rgb[lo]) / (rgb[hi] - rgb[lo])
+    } else {
+        out[lo]
+    };
+    out
+}
+
 /// Hue in [0, 6), saturation and value of non-negative RGB.
 fn hsv([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
     let v = r.max(g).max(b);
@@ -476,6 +550,56 @@ mod tests {
         assert_that!(got, near(scaled, 1e-5));
     }
 
+    #[gtest]
+    fn the_spline_is_the_natural_cubic_one() {
+        // Through (0, 0), (0.5, 0.25) and (1, 1) the middle curvature is 3: at 0.25 the
+        // natural spline gives 0.078125, where y = x^2 would give 0.0625.
+        let curve = spline(&[[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]]);
+        expect_that!(curve(0.25), near(0.078_125, 1e-6));
+        expect_that!(curve(0.75), near(0.578_125, 1e-6));
+        // Two points make a line; outside [0, 1] the input is held.
+        let line = spline(&[[0.0, 0.2], [1.0, 0.6]]);
+        expect_that!(line(0.5), near(0.4, 1e-6));
+        expect_that!(line(-1.0), near(0.2, 1e-6));
+        expect_that!(line(2.0), near(0.6, 1e-6));
+    }
+
+    #[test]
+    fn spline_overshoot_is_held_to_the_range() {
+        let curve = spline(&[[0.0, 0.0], [0.1, 1.0], [0.2, 1.0], [1.0, 0.0]]);
+        assert!(
+            (0..=100)
+                .map(|i| curve(i as f32 / 100.0))
+                .all(|v| (0.0..=1.0).contains(&v))
+        );
+        assert_that!(curve(0.15), eq(1.0));
+    }
+
+    #[gtest]
+    fn the_tone_table_interpolates_between_samples() {
+        let table = tone_table(&[[0.0, 0.0], [1.0, 1.0]]);
+        expect_that!(table.len(), eq(TONE_SIZE));
+        for v in [0.0, 0.123_45, 0.5, 0.999, 1.0] {
+            expect_that!(tone_at(&table, v), near(v, 1e-6));
+        }
+        expect_that!(tone_at(&table, 1.5), near(1.0, 1e-6));
+        expect_that!(tone_at(&table, -0.5), near(0.0, 1e-6));
+    }
+
+    #[rstest]
+    // Through (0.5, 0.8): 0.5 goes to 0.8 and 1 stays 1; a middle channel keeps its place.
+    #[case::grey([0.5; 3], [0.8; 3])]
+    #[case::middle_keeps_its_place([1.0, 0.75, 0.5], [1.0, 0.9, 0.8])]
+    #[case::in_any_order([0.75, 0.5, 1.0], [0.9, 0.8, 1.0])]
+    #[case::held_to_the_range([2.0, 0.5, -1.0], [1.0, 0.5, 0.0])]
+    fn tone_keeps_hue(#[case] rgb: [f32; 3], #[case] want: [f32; 3]) {
+        let table = tone_table(&[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]);
+        let got = rgb_tone(&table, rgb);
+        for (g, w) in got.iter().zip(want) {
+            assert_that!(*g, near(w, 1e-3), "{got:?}");
+        }
+    }
+
     #[test]
     fn prophoto_keeps_white_and_holds_srgb() {
         let m = prophoto_from_srgb();
@@ -510,6 +634,33 @@ mod tests {
         fn hsv_round_trips(rgb in proptest::array::uniform3(0.0f32..2.0)) {
             let (h, s, v) = hsv(rgb);
             for (got, want) in rgb_of(h, s, v).iter().zip(rgb) {
+                prop_assert!((got - want).abs() < 1e-5);
+            }
+        }
+
+        #[test]
+        fn the_spline_passes_through_its_points(
+            mut xs in proptest::collection::vec(0.01f32..0.99, 0..8),
+            ys in proptest::collection::vec(0.0f32..1.0, 10),
+        ) {
+            xs.sort_by(f32::total_cmp);
+            xs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            let points: Vec<[f32; 2]> = std::iter::once(0.0)
+                .chain(xs)
+                .chain(std::iter::once(1.0))
+                .zip(ys)
+                .map(|(x, y)| [x, y])
+                .collect();
+            let curve = spline(&points);
+            for p in &points {
+                prop_assert!((curve(p[0]) - p[1]).abs() < 1e-4);
+            }
+        }
+
+        #[test]
+        fn a_straight_tone_curve_changes_nothing(rgb in proptest::array::uniform3(0.0f32..1.0)) {
+            let table = tone_table(&[[0.0, 0.0], [0.3, 0.3], [1.0, 1.0]]);
+            for (got, want) in rgb_tone(&table, rgb).iter().zip(rgb) {
                 prop_assert!((got - want).abs() < 1e-5);
             }
         }

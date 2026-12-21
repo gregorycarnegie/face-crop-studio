@@ -47,6 +47,10 @@ const FORWARD_MATRIX: [u16; 2] = [50964, 50965];
 const PROFILE_HUE_SAT_MAP_DIMS: u16 = 50937;
 const PROFILE_HUE_SAT_MAP_DATA: [u16; 2] = [50938, 50939];
 const PROFILE_HUE_SAT_MAP_ENCODING: u16 = 51107;
+const PROFILE_TONE_CURVE: u16 = 50940;
+const PROFILE_LOOK_TABLE_DIMS: u16 = 50981;
+const PROFILE_LOOK_TABLE_DATA: u16 = 50982;
+const PROFILE_LOOK_TABLE_ENCODING: u16 = 51108;
 /// Hue/saturation map divisions refused beyond: Adobe's profiles use a few thousand.
 const MAX_MAP_DIVISIONS: usize = 1 << 20;
 const OPCODE_LISTS: [u16; 3] = [51008, 51009, 51022];
@@ -89,6 +93,10 @@ pub struct Raw {
     pub xyz_to_cam: Option<[[f32; 3]; 3]>,
     /// The colour profile's hue/saturation/value map, blended for the shot, when it has one.
     pub hue_sat_map: Option<HueSatMap>,
+    /// The colour profile's look table, applied after the hue/saturation map.
+    pub look_table: Option<HueSatMap>,
+    /// The colour profile's tone curve: linear (input, output) points from (0, 0) to (1, 1).
+    pub tone_curve: Option<Vec<[f32; 2]>>,
     /// EXIF orientation, 1 to 8.
     pub orientation: u16,
 }
@@ -194,6 +202,11 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else {
         colour(&tiff, &ifd0)?
     };
+    let (look_table, tone_curve) = if cpp == 1 && cfa.is_none() {
+        (None, None)
+    } else {
+        look_and_tone(&tiff, &ifd0)?
+    };
     let orientation = tiff.uint_or(&ifd0, ORIENTATION, 1)?;
     Ok(Raw {
         width: w,
@@ -208,6 +221,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         neutral,
         xyz_to_cam,
         hue_sat_map,
+        look_table,
+        tone_curve,
         orientation: if (1..=8).contains(&orientation) {
             orientation as u16
         } else {
@@ -356,6 +371,45 @@ fn matrix(values: &[f64]) -> Option<Matrix> {
         .then(|| std::array::from_fn(|r| std::array::from_fn(|c| values[r * 3 + c] as f32)))
 }
 
+/// A tone curve's (input, output) points.
+type Points = Vec<[f32; 2]>;
+
+/// The profile's look table and tone curve, when each is usable.
+fn look_and_tone(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<HueSatMap>, Option<Points>)> {
+    let look = match map_shape(
+        tiff,
+        ifd0,
+        PROFILE_LOOK_TABLE_DIMS,
+        PROFILE_LOOK_TABLE_ENCODING,
+    )? {
+        Some((divisions, srgb_value)) => map_entries(
+            tiff,
+            ifd0,
+            PROFILE_LOOK_TABLE_DATA,
+            divisions.iter().product(),
+        )?
+        .map(|entries| HueSatMap {
+            divisions,
+            srgb_value,
+            entries,
+        }),
+        None => None,
+    };
+    // At least two points, rising strictly in x from 0 to 1, all finite.
+    let tone = tiff.get(ifd0, PROFILE_TONE_CURVE)?.and_then(|v| {
+        let (points, rest) = v.as_chunks::<2>();
+        let points: Vec<[f32; 2]> = points.iter().map(|p| p.map(|x| x as f32)).collect();
+        let usable = rest.is_empty()
+            && points.len() >= 2
+            && points.iter().flatten().all(|x| x.is_finite())
+            && points.windows(2).all(|w| w[0][0] < w[1][0])
+            && points[0][0] == 0.0
+            && points[points.len() - 1][0] == 1.0;
+        usable.then_some(points)
+    });
+    Ok((look, tone))
+}
+
 /// One colour calibration: its illuminant's colour temperature, its ColorMatrix,
 /// CameraCalibration and ForwardMatrix, and its hue/saturation map's entries.
 struct Calibration {
@@ -366,9 +420,15 @@ struct Calibration {
     map: Option<Vec<[f32; 3]>>,
 }
 
-/// The hue/saturation map's divisions and value encoding, when they make a usable map.
-fn map_shape(tiff: &Tiff, ifd0: &Ifd) -> Result<Option<([usize; 3], bool)>> {
-    let dims = match tiff.get(ifd0, PROFILE_HUE_SAT_MAP_DIMS)?.as_deref() {
+/// A hue/saturation map's or look table's divisions (tag `dims`) and value encoding (tag
+/// `encoding`), when they make a usable table.
+fn map_shape(
+    tiff: &Tiff,
+    ifd0: &Ifd,
+    dims: u16,
+    encoding: u16,
+) -> Result<Option<([usize; 3], bool)>> {
+    let dims = match tiff.get(ifd0, dims)?.as_deref() {
         Some(&[h, s]) => [h, s, 1.0],
         Some(&[h, s, v]) => [h, s, v],
         _ => return Ok(None),
@@ -381,7 +441,7 @@ fn map_shape(tiff: &Tiff, ifd0: &Ifd) -> Result<Option<([usize; 3], bool)>> {
             .checked_mul(dims[1])
             .and_then(|n| n.checked_mul(dims[2]))
             .is_some_and(|n| n <= MAX_MAP_DIVISIONS);
-    let srgb = tiff.uint_or(ifd0, PROFILE_HUE_SAT_MAP_ENCODING, 0)? == 1;
+    let srgb = tiff.uint_or(ifd0, encoding, 0)? == 1;
     Ok(usable.then_some((dims, srgb)))
 }
 
@@ -420,13 +480,18 @@ fn positive(values: Option<Vec<f64>>) -> Option<[f32; 3]> {
 /// standard one, and is read as D65's (Adobe's linear DNG exports). A shot without either
 /// as-shot tag is read as lit by D65.
 /// shortcut: CameraCalibration is applied whatever its signature, DNG 1.6's third
-/// illuminant is unread, and the look table and tone curve are not applied; check
-/// CameraCalibrationSignature, read IlluminantData, and apply ProfileLookTable and
-/// ProfileToneCurve when files need them.
+/// illuminant is unread, and BaselineExposure is not applied; check
+/// CameraCalibrationSignature, read IlluminantData, and lift by BaselineExposure when files
+/// need them.
 fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3], Option<HueSatMap>)> {
     let read =
         |tag| -> Result<Option<Matrix>> { Ok(tiff.get(ifd0, tag)?.as_deref().and_then(matrix)) };
-    let shape = map_shape(tiff, ifd0)?;
+    let shape = map_shape(
+        tiff,
+        ifd0,
+        PROFILE_HUE_SAT_MAP_DIMS,
+        PROFILE_HUE_SAT_MAP_ENCODING,
+    )?;
     let mut found = Vec::new();
     for i in 0..2 {
         let Some(cm) = read(COLOR_MATRIX[i])? else {
@@ -1411,6 +1476,55 @@ mod tests {
         let mut fields = hue_sat_map([0, 0], &vec![[0.0, 1.0, 1.0]; entries], &[]);
         fields[0] = Field(PROFILE_HUE_SAT_MAP_DIMS, 4, dims);
         assert_that!(under_d50(fields).hue_sat_map, none());
+    }
+
+    #[gtest]
+    fn the_look_table_and_tone_curve_are_read() {
+        let raw = under_d50(vec![
+            Field(PROFILE_LOOK_TABLE_DIMS, 4, vec![2, 2, 2]),
+            floats(PROFILE_LOOK_TABLE_DATA, [[5.0, 1.0, 1.0]; 8].as_flattened()),
+            Field(PROFILE_LOOK_TABLE_ENCODING, 4, vec![1]),
+            floats(PROFILE_TONE_CURVE, &[0.0, 0.0, 0.25, 0.5, 1.0, 1.0]),
+        ]);
+        let look = raw.look_table.unwrap();
+        expect_that!(look.divisions, eq([2, 2, 2]));
+        expect_that!(look.srgb_value, eq(true));
+        expect_that!(look.entries, each(eq(&[5.0, 1.0, 1.0])));
+        expect_that!(
+            raw.tone_curve,
+            some(eq(&vec![[0.0, 0.0], [0.25, 0.5], [1.0, 1.0]]))
+        );
+        // A hue/saturation map's tags are not the look table's.
+        expect_that!(raw.hue_sat_map, none());
+    }
+
+    #[rstest]
+    #[case::an_odd_count(&[0.0, 0.0, 1.0, 1.0, 0.5])]
+    #[case::one_point(&[0.0, 0.0])]
+    #[case::not_from_zero(&[0.1, 0.0, 1.0, 1.0])]
+    #[case::not_to_one(&[0.0, 0.0, 0.9, 1.0])]
+    #[case::not_rising(&[0.0, 0.0, 0.5, 0.2, 0.5, 0.4, 1.0, 1.0])]
+    #[case::not_finite(&[0.0, 0.0, 0.5, f32::NAN, 1.0, 1.0])]
+    fn malformed_tone_curves_are_ignored(#[case] values: &[f32]) {
+        let raw = under_d50(vec![floats(PROFILE_TONE_CURVE, values)]);
+        assert_that!(raw.tone_curve, none());
+    }
+
+    #[test]
+    fn a_look_table_without_its_divisions_is_ignored() {
+        let raw = under_d50(vec![
+            Field(PROFILE_LOOK_TABLE_DIMS, 4, vec![2, 1, 2]),
+            floats(PROFILE_LOOK_TABLE_DATA, [[5.0, 1.0, 1.0]; 4].as_flattened()),
+        ]);
+        assert_that!(raw.look_table, none());
+    }
+
+    #[test]
+    fn monochrome_images_have_no_profile_rendering() {
+        let mut fields = image_fields(2, 2, 8, UNCOMPRESSED, LINEAR_RAW, 1);
+        fields.push(floats(PROFILE_TONE_CURVE, &[0.0, 0.0, 1.0, 1.0]));
+        let raw = decode(&build(fields, &[vec![1, 2, 3, 4]], false, true)).unwrap();
+        assert_that!(raw.tone_curve, none());
     }
 
     #[rstest]

@@ -19,13 +19,13 @@ DNG, colour-filter (Bayer) and linear (demosaiced) images:
   the active area and the default crop;
 - colour as chapter 6 of the DNG specification maps it: the two calibrations blended by
   the shot's colour temperature, analog balance and camera calibration, forward matrices,
-  profile hue/saturation maps, and the as-shot neutral or white point.
+  the profile's hue/saturation maps, look table and tone curve, and the as-shot neutral
+  or white point.
 
 Not yet: X-Trans and four-colour filters, floating-point and deflate DNGs, JPEG XL
 tiles, and opcodes (lens corrections and gain maps): each fails with an error that names
 it, never a wrong image. Opcodes marked optional are skipped, as the DNG specification
-allows. Profile look tables and tone curves, Adobe's rendering style rather than
-colorimetry, are not applied.
+allows. BaselineExposure is not applied.
 
 ## How it is checked
 
