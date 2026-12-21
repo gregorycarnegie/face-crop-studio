@@ -212,6 +212,9 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else {
         look_and_tone(&tiff, &ifd0)?
     };
+    // A camera image whose profile has no tone curve is toned as Adobe's renderer tones
+    // it; a linear DNG, usually rendered already, is left as it is.
+    let tone_curve = tone_curve.or_else(|| cfa.map(|_| DEFAULT_TONE_CURVE.to_vec()));
     // Held to 16 EV either way: a crafted value would otherwise overflow the gain.
     let ev = |tag| -> Result<f32> {
         Ok(match tiff.get(&ifd0, tag)?.as_deref() {
@@ -384,6 +387,28 @@ fn matrix(values: &[f64]) -> Option<Matrix> {
     (values.len() == 9)
         .then(|| std::array::from_fn(|r| std::array::from_fn(|c| values[r * 3 + c] as f32)))
 }
+
+/// The tone curve for a camera image whose profile has none, fitted to Adobe's rendering
+/// rather than copied from it: an Adobe-profiled Canon DNG's untoned development against
+/// the preview Adobe embedded with default settings, in linear ProPhoto, each pixel's
+/// largest and smallest channels as pairs (the tone keeps hue), medians in 12 bins even in
+/// the square root, made to rise. It took that preview from 19.4 to 6.5 levels away on
+/// average (9.4 on a half held out of the fit). Above 0.45 the preview clipped, so the
+/// shoulder to (1, 1) is the spline's. shortcut: one scene; refit over more Adobe-converted
+/// DNGs, with the same method, as they turn up.
+const DEFAULT_TONE_CURVE: [[f32; 2]; 11] = [
+    [0.0, 0.0],
+    [0.003_18, 0.001_43],
+    [0.018_30, 0.018_65],
+    [0.039_12, 0.062_52],
+    [0.082_07, 0.195_35],
+    [0.135_79, 0.353_51],
+    [0.202_14, 0.485_80],
+    [0.273_54, 0.663_42],
+    [0.386_36, 0.835_02],
+    [0.451_70, 0.883_58],
+    [1.0, 1.0],
+];
 
 /// A tone curve's (input, output) points.
 type Points = Vec<[f32; 2]>;
@@ -1547,9 +1572,42 @@ mod tests {
     #[case::not_to_one(&[0.0, 0.0, 0.9, 1.0])]
     #[case::not_rising(&[0.0, 0.0, 0.5, 0.2, 0.5, 0.4, 1.0, 1.0])]
     #[case::not_finite(&[0.0, 0.0, 0.5, f32::NAN, 1.0, 1.0])]
-    fn malformed_tone_curves_are_ignored(#[case] values: &[f32]) {
+    fn malformed_tone_curves_give_way_to_the_default(#[case] values: &[f32]) {
         let raw = under_d50(vec![floats(PROFILE_TONE_CURVE, values)]);
+        assert_that!(raw.tone_curve, some(eq(&DEFAULT_TONE_CURVE.to_vec())));
+    }
+
+    #[test]
+    fn a_camera_profile_without_a_tone_curve_takes_the_default() {
+        assert_that!(
+            under_d50(vec![]).tone_curve,
+            some(eq(&DEFAULT_TONE_CURVE.to_vec()))
+        );
+    }
+
+    #[test]
+    fn linear_images_take_no_default_tone_curve() {
+        let raw = decode(&linear_dng(4, 4, 4, false, d65_identity())).unwrap();
         assert_that!(raw.tone_curve, none());
+    }
+
+    #[test]
+    fn the_default_tone_curve_rises_from_black_to_white() {
+        let points = DEFAULT_TONE_CURVE;
+        assert_that!(points[0], eq([0.0, 0.0]));
+        assert_that!(points[points.len() - 1], eq([1.0, 1.0]));
+        assert!(
+            points
+                .windows(2)
+                .all(|w| w[0][0] < w[1][0] && w[0][1] <= w[1][1])
+        );
+        // The spline through them rises too, and only reaches white at white.
+        let curve = color::spline(&points);
+        let samples: Vec<f32> = (0..=1000).map(|i| curve(i as f32 / 1000.0)).collect();
+        assert!(samples.windows(2).all(|w| w[1] >= w[0]));
+        assert!(samples[..990].iter().all(|&v| v < 1.0));
+        // A mid-grey card, 0.18, is lifted to about 0.44, as Adobe renders it.
+        assert_that!(curve(0.18), near(0.44, 0.01));
     }
 
     #[test]
