@@ -77,7 +77,7 @@ pub(super) fn uncompress_within(
         return Err(format!("linear DNG has unsupported size {width}x{height}"));
     }
 
-    let layout = Layout::of(&tiff, &raw, width, height)?;
+    let layout = Layout::of(&tiff, &raw, width, height, max_pixels)?;
     let mut data = read_tiles(&tiff, &layout, width, height, compression)?;
 
     let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
@@ -136,7 +136,14 @@ struct Layout {
 }
 
 impl Layout {
-    fn of(tiff: &Tiff, raw: &Ifd, width: usize, height: usize) -> Result<Self, String> {
+    /// The layout, refusing tiles of over `max_pixels` before anything is allocated for them.
+    fn of(
+        tiff: &Tiff,
+        raw: &Ifd,
+        width: usize,
+        height: usize,
+        max_pixels: usize,
+    ) -> Result<Self, String> {
         let (tile_w, tile_h, offsets, counts, strips) = match tiff.get(raw, TILE_OFFSETS)? {
             Some(offsets) => (
                 tiff.uint(raw, TILE_WIDTH)? as usize,
@@ -164,7 +171,7 @@ impl Layout {
         }
         if tile_w
             .checked_mul(tile_h)
-            .is_none_or(|pixels| pixels > MAX_PIXELS)
+            .is_none_or(|pixels| pixels > max_pixels)
         {
             return Err("linear DNG tile is too large".into());
         }
@@ -897,6 +904,12 @@ mod tests {
             .collect();
 
         let n = tiles.len() as u32;
+        // One LONG fits in the entry itself, so a single tile's offset and length sit there.
+        let (offsets, counts) = if n == 1 {
+            (tile_at[0], tiles[0].len() as u32)
+        } else {
+            (offsets_at as u32, counts_at as u32)
+        };
         // (tag, type, count, value or offset), in ascending tag order as TIFF requires.
         let mut fields = vec![
             (NEW_SUBFILE_TYPE, 4u16, 1u32, 0u32),
@@ -910,16 +923,16 @@ mod tests {
         ];
         if strips {
             fields.extend([
-                (STRIP_OFFSETS, 4, n, offsets_at as u32),
+                (STRIP_OFFSETS, 4, n, offsets),
                 (ROWS_PER_STRIP, 4, 1, tile as u32),
-                (STRIP_BYTE_COUNTS, 4, n, counts_at as u32),
+                (STRIP_BYTE_COUNTS, 4, n, counts),
             ]);
         } else {
             fields.extend([
                 (TILE_WIDTH, 4, 1, tile as u32),
                 (TILE_LENGTH, 4, 1, tile as u32),
-                (TILE_OFFSETS, 4, n, offsets_at as u32),
-                (TILE_BYTE_COUNTS, 4, n, counts_at as u32),
+                (TILE_OFFSETS, 4, n, offsets),
+                (TILE_BYTE_COUNTS, 4, n, counts),
             ]);
         }
         if with_table {
@@ -998,6 +1011,67 @@ mod tests {
             .expect("a linear DNG this rewrite takes");
         let (.., data, white) = rawler_reads(&rewritten);
         assert_eq!((data[1], white), (2, 400), "table applied once, level kept");
+    }
+
+    /// `tiny_dng`'s 5x3 RGB in 2x2 lossless tiles with value `index` of `tag` set to `value`.
+    fn tiny_dng_with(tag: u16, index: usize, value: usize) -> Vec<u8> {
+        let mut bytes = tiny_dng(5, 3, 2, false, false, None);
+        let tiff = Tiff::new(&bytes).unwrap();
+        let ifd = tiff.ifd(tiff.first_ifd).unwrap();
+        let mut out = bytes.clone();
+        tiff.put(&mut out, &ifd, tag, index, value).unwrap();
+        bytes.copy_from_slice(&out);
+        bytes
+    }
+
+    #[test]
+    fn only_8_bit_jpeg_compressed_linear_dngs_are_rewritten() {
+        // A colour-filter DNG, a 16-bit one, and an uncompressed one are rawler's to read.
+        for (tag, value) in [
+            (PHOTOMETRIC, 32803),
+            (BITS_PER_SAMPLE, 16),
+            (COMPRESSION, 1),
+        ] {
+            let bytes = tiny_dng_with(tag, 0, value);
+            assert!(
+                matches!(uncompress(&bytes), Ok(None)),
+                "tag {tag} = {value} must be left to rawler"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_tile_side_is_refused() {
+        for tag in [TILE_WIDTH, TILE_LENGTH] {
+            let err = uncompress(&tiny_dng_with(tag, 0, 0)).unwrap_err();
+            assert!(err.contains("zero tile size"), "{tag}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_tile_of_exactly_the_pixel_limit_is_taken() {
+        // Strips of three rows make one 5x3 tile: 15 pixels, at a limit of 15 and over 14.
+        let bytes = tiny_dng(5, 3, 3, false, true, None);
+        assert!(matches!(uncompress_within(&bytes, 15), Ok(Some(_))));
+        let err = uncompress_within(&tiny_dng(7, 3, 3, false, true, None), 15).unwrap_err();
+        assert!(err.contains("unsupported size"), "{err}");
+        // A 3x3 tile (9 pixels) over a limit of 8, the image itself (5x1) under it.
+        let err = uncompress_within(&tiny_dng(5, 1, 3, false, false, None), 8).unwrap_err();
+        assert!(err.contains("tile is too large"), "{err}");
+    }
+
+    #[test]
+    fn fewer_tile_offsets_or_byte_counts_than_the_grid_are_refused() {
+        // 5x3 in 2x2 tiles is a 3x2 grid of six. Listing five of either is an error, not an
+        // out-of-bounds read.
+        for tag in [TILE_OFFSETS, TILE_BYTE_COUNTS] {
+            let mut bytes = tiny_dng(5, 3, 2, false, false, None);
+            let tiff = Tiff::new(&bytes).unwrap();
+            let entry = tiff.ifd(tiff.first_ifd).unwrap().find(tag).unwrap();
+            bytes[entry.field - 4..entry.field].copy_from_slice(&5u32.to_le_bytes());
+            let err = uncompress(&bytes).unwrap_err();
+            assert!(err.contains("fewer tiles"), "{tag}: {err}");
+        }
     }
 
     #[test]

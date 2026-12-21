@@ -77,9 +77,7 @@ fn is_raw_extension(ext: &str) -> bool {
 #[cfg(feature = "raw")]
 fn load_raw_image(path: &Path) -> Result<DynamicImage> {
     use rawler::{
-        Orientation as RawOrientation,
-        decoders::RawDecodeParams,
-        imgop::{develop::RawDevelop, xyz::Illuminant},
+        Orientation as RawOrientation, decoders::RawDecodeParams, imgop::develop::RawDevelop,
         rawsource::RawSource,
     };
 
@@ -107,15 +105,7 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
             let mut raw = decoder
                 .raw_image(&source, &params, false)
                 .map_err(|e| e.to_string())?;
-            // Without a CalibrationIlluminant tag (Adobe's linear DNG exports) the colour
-            // matrix is filed under Unknown, which rawler's calibration skips for the
-            // identity: camera RGB is read as XYZ and yellows come out red. D65 is the
-            // illuminant it looks for first, and how the matrix was used before rawler.
-            if raw.color_matrix.len() == 1
-                && let Some(matrix) = raw.color_matrix.remove(&Illuminant::Unknown)
-            {
-                raw.color_matrix.insert(Illuminant::D65, matrix);
-            }
+            file_lone_unknown_matrix_under_d65(&mut raw.color_matrix);
             // DNGs carry the orientation on the raw image; CR2, NEF and others leave that
             // Normal and keep it only in their EXIF.
             let orientation = match raw.orientation {
@@ -150,6 +140,25 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         image.apply_orientation(o);
     }
     Ok(image)
+}
+
+/// Without a CalibrationIlluminant tag (Adobe's linear DNG exports) the colour matrix is
+/// filed under Unknown, which rawler's calibration skips for the identity: camera RGB is read
+/// as XYZ and yellows come out red. D65 is the illuminant it looks for first, and how the
+/// matrix was used before rawler. A file that names its illuminants is left alone.
+#[cfg(feature = "raw")]
+fn file_lone_unknown_matrix_under_d65(
+    matrices: &mut std::collections::HashMap<
+        rawler::imgop::xyz::Illuminant,
+        rawler::imgop::xyz::FlatColorMatrix,
+    >,
+) {
+    use rawler::imgop::xyz::Illuminant;
+    if matrices.len() == 1
+        && let Some(matrix) = matrices.remove(&Illuminant::Unknown)
+    {
+        matrices.insert(Illuminant::D65, matrix);
+    }
 }
 
 /// Returns `true` if `ext` (case-insensitive) is a HEIC/HEIF container routed through
@@ -623,6 +632,26 @@ mod tests {
         assert!(is_supported_image_path(Path::new("shot.cr2")));
         assert!(is_raw_extension("NeF"));
         assert!(!is_raw_extension("png"));
+    }
+
+    #[cfg(feature = "raw")]
+    #[test]
+    fn only_a_lone_unknown_colour_matrix_is_refiled_under_d65() {
+        use rawler::imgop::xyz::Illuminant;
+        use std::collections::HashMap;
+
+        let mut lone = HashMap::from([(Illuminant::Unknown, vec![3.0; 9])]);
+        file_lone_unknown_matrix_under_d65(&mut lone);
+        assert_eq!(lone, HashMap::from([(Illuminant::D65, vec![3.0; 9])]));
+
+        // Named illuminants beside it: rawler can pick one, so nothing moves.
+        let named = HashMap::from([
+            (Illuminant::Unknown, vec![3.0; 9]),
+            (Illuminant::A, vec![7.0; 9]),
+        ]);
+        let mut kept = named.clone();
+        file_lone_unknown_matrix_under_d65(&mut kept);
+        assert_eq!(kept, named);
     }
 
     #[cfg(feature = "raw")]
