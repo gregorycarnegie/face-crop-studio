@@ -1,6 +1,7 @@
 //! DNG files (Adobe DNG specification 1.7): the full-resolution image's samples and the
 //! tags needed to develop them. Every read and size is checked: the file is untrusted.
 
+use crate::color::{self, IDENTITY};
 use crate::geometry::{self, Rect};
 use crate::tiff::{Ifd, Tiff};
 use crate::{Result, jpeg, packed, tiles};
@@ -42,6 +43,8 @@ const AS_SHOT_NEUTRAL: u16 = 50728;
 const AS_SHOT_WHITE_XY: u16 = 50729;
 const CALIBRATION_ILLUMINANT: [u16; 2] = [50778, 50779];
 const ACTIVE_AREA: u16 = 50829;
+const FORWARD_MATRIX: [u16; 2] = [50964, 50965];
+const PROFILE_HUE_SAT_MAP_DATA: [u16; 2] = [50938, 50939];
 const OPCODE_LISTS: [u16; 3] = [51008, 51009, 51022];
 
 const CFA: u32 = 32803;
@@ -346,63 +349,144 @@ fn matrix(values: &[f64]) -> Option<Matrix> {
         .then(|| std::array::from_fn(|r| std::array::from_fn(|c| values[r * 3 + c] as f32)))
 }
 
-/// XYZ (D65) to camera, and the camera neutral. The matrix calibrated under D65 is taken
-/// when there is one, as the developers rawler and dcraw do; otherwise the first, adapted
-/// to D65. A lone matrix with no illuminant is read as D65's (Adobe's linear DNG exports).
-/// shortcut: no interpolation between the two matrices by the shot's colour temperature,
-/// and ForwardMatrix is unused; add both for colour-critical work.
+/// One colour calibration: its illuminant's colour temperature, and its ColorMatrix,
+/// CameraCalibration and ForwardMatrix.
+struct Calibration {
+    kelvin: f32,
+    cm: Matrix,
+    cc: Matrix,
+    fm: Option<Matrix>,
+}
+
+/// Three positive values, or `None`.
+fn positive(values: Option<Vec<f64>>) -> Option<[f32; 3]> {
+    values
+        .filter(|v| v.len() == 3 && v.iter().all(|&x| x > 0.0))
+        .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+}
+
+/// XYZ (D65) to camera, and the camera neutral, mapped as chapter 6 of the DNG specification
+/// maps camera colour. The two calibrations are interpolated by inverse colour temperature
+/// at the shot's white, found from AsShotNeutral by iteration or given by AsShotWhiteXY;
+/// AnalogBalance and CameraCalibration are applied. The ForwardMatrix is used when every
+/// calibration taken has one and the profile has no hue/saturation map: one fitted to
+/// precede a map is not colorimetric on its own (Adobe's profiles move much of their
+/// saturation into the map). Otherwise the matrix is adapted (Bradford) from the shot's
+/// white to D65. A calibration under a non-standard illuminant is used only when there is no
+/// standard one, and is read as D65's (Adobe's linear DNG exports). A shot without either
+/// as-shot tag is read as lit by D65.
+/// shortcut: ProfileHueSatMap is unapplied, CameraCalibration is applied whatever its
+/// signature, and DNG 1.6's third illuminant is unread; apply the map to use the
+/// ForwardMatrices that precede one, and check CameraCalibrationSignature and read
+/// IlluminantData when a file needs them.
 fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
+    let read =
+        |tag| -> Result<Option<Matrix>> { Ok(tiff.get(ifd0, tag)?.as_deref().and_then(matrix)) };
+    let mapped = PROFILE_HUE_SAT_MAP_DATA.iter().any(|&tag| ifd0.has(tag));
     let mut found = Vec::new();
     for i in 0..2 {
-        if let Some(m) = tiff.get(ifd0, COLOR_MATRIX[i])?.as_deref().and_then(matrix) {
-            let illuminant = tiff.uint_or(ifd0, CALIBRATION_ILLUMINANT[i], 0)?;
-            let calibration = tiff
-                .get(ifd0, CAMERA_CALIBRATION[i])?
-                .as_deref()
-                .and_then(matrix);
-            found.push((illuminant, m, calibration));
-        }
+        let Some(cm) = read(COLOR_MATRIX[i])? else {
+            continue;
+        };
+        let white = color::white_of(tiff.uint_or(ifd0, CALIBRATION_ILLUMINANT[i], 0)?);
+        let calibration = Calibration {
+            kelvin: color::temperature(white.unwrap_or(color::D65)),
+            cm,
+            cc: read(CAMERA_CALIBRATION[i])?.unwrap_or(IDENTITY),
+            fm: if mapped {
+                None
+            } else {
+                read(FORWARD_MATRIX[i])?
+            },
+        };
+        found.push((white.is_some(), calibration));
     }
-    let chosen = found
-        .iter()
-        .find(|(i, ..)| *i == 21)
-        .or_else(|| {
-            found
-                .iter()
-                .find(|(i, ..)| crate::color::white_of(*i).is_some())
-        })
-        .or(found.first());
-    let xyz_to_cam = chosen.map(|&(illuminant, m, calibration)| {
-        let balance = tiff
-            .get(ifd0, ANALOG_BALANCE)
+    let as_shot = positive(tiff.get(ifd0, AS_SHOT_NEUTRAL)?);
+    let standard: Vec<&Calibration> = found.iter().filter(|f| f.0).map(|f| &f.1).collect();
+    let (one, two) = match (standard.as_slice(), found.first()) {
+        (&[a, b], _) => (a, b),
+        (&[a], _) => (a, a),
+        (_, Some((_, a))) => (a, a),
+        (_, None) => return Ok((None, as_shot.unwrap_or([1.0; 3]))),
+    };
+
+    let ab = color::diag(
+        tiff.get(ifd0, ANALOG_BALANCE)
             .ok()
             .flatten()
             .filter(|v| v.len() == 3)
-            .map_or([1.0; 3], |v| [v[0] as f32, v[1] as f32, v[2] as f32]);
-        let ab: Matrix =
-            std::array::from_fn(|r| std::array::from_fn(|c| if r == c { balance[r] } else { 0.0 }));
-        let cc = calibration.unwrap_or(crate::color::IDENTITY);
-        let m = crate::color::mul(&crate::color::mul(&ab, &cc), &m);
-        crate::color::adapt_to_d65(&m, illuminant)
-    });
-    let neutral = match tiff.get(ifd0, AS_SHOT_NEUTRAL)? {
-        Some(v) if v.len() == 3 && v.iter().all(|&x| x > 0.0) => {
-            [v[0] as f32, v[1] as f32, v[2] as f32]
-        }
-        _ => match (tiff.get(ifd0, AS_SHOT_WHITE_XY)?, xyz_to_cam) {
-            (Some(xy), Some(m)) if xy.len() == 2 && xy[1] > 0.0 => {
-                let (x, y) = (xy[0] as f32, xy[1] as f32);
-                let n = crate::color::apply(&m, [x / y, 1.0, (1.0 - x - y) / y]);
-                if n.iter().all(|&v| v > 0.0) {
-                    n
-                } else {
-                    [1.0; 3]
+            .map_or([1.0; 3], |v| [v[0] as f32, v[1] as f32, v[2] as f32]),
+    );
+    // At a white of chromaticity `xy`: XYZ to camera, AnalogBalance times CameraCalibration,
+    // and the ForwardMatrix.
+    let at = |xy: [f32; 2]| {
+        let g = color::weight(
+            color::temperature(color::xy_to_xyz(xy)),
+            one.kelvin,
+            two.kelvin,
+        );
+        let abcc = color::mul(&ab, &color::lerp(&one.cc, &two.cc, g));
+        let fm = one.fm.zip(two.fm).map(|(a, b)| color::lerp(&a, &b, g));
+        (
+            color::mul(&abcc, &color::lerp(&one.cm, &two.cm, g)),
+            abcc,
+            fm,
+        )
+    };
+    // The neutral a white of chromaticity `xy` gives, when it is a usable one.
+    let lit_by = |xy: [f32; 2]| {
+        let neutral = color::apply(&at(xy).0, color::xy_to_xyz(xy));
+        neutral.iter().all(|&v| v > 0.0).then_some((xy, neutral))
+    };
+    let shot = match as_shot {
+        Some(neutral) => {
+            // The white whose XYZ the interpolated matrix takes to the neutral, from D50.
+            let mut xy = color::D50_XY;
+            for _ in 0..30 {
+                let Some(next) = color::inverse(&at(xy).0)
+                    .and_then(|m| color::xyz_to_xy(color::apply(&m, neutral)))
+                else {
+                    break;
+                };
+                let settled = (next[0] - xy[0]).abs() + (next[1] - xy[1]).abs() < 1e-6;
+                xy = next;
+                if settled {
+                    break;
                 }
             }
-            _ => [1.0; 3],
-        },
+            Some((xy, neutral))
+        }
+        None => tiff
+            .get(ifd0, AS_SHOT_WHITE_XY)?
+            .filter(|v| v.len() == 2 && v[1] > 0.0)
+            .and_then(|v| lit_by([v[0] as f32, v[1] as f32])),
     };
-    Ok((xyz_to_cam, neutral))
+    let (xy, neutral) = shot
+        .or_else(|| lit_by(color::D65_XY))
+        .unwrap_or((color::D65_XY, [1.0; 3]));
+
+    let (xyz_to_cam, abcc, fm) = at(xy);
+    // With a ForwardMatrix, camera to XYZ (D50) is FM * D * inverse(AB * CC), D scaling the
+    // reference neutral to one; the inverse, taking D65 XYZ, is XYZ (D65) to camera.
+    let forward = fm.and_then(|fm| {
+        let back = color::inverse(&abcc)?;
+        let reference = color::apply(&back, neutral);
+        if reference.iter().any(|&r| r <= 0.0) {
+            return None;
+        }
+        let to_d50 = color::mul(
+            &color::mul(&fm, &color::diag(reference.map(|r| 1.0 / r))),
+            &back,
+        );
+        Some(color::mul(
+            &color::inverse(&to_d50)?,
+            &color::adapt(color::D65, color::D50),
+        ))
+    });
+    let xyz_to_cam = forward.unwrap_or_else(|| {
+        color::mul(&xyz_to_cam, &color::adapt(color::D65, color::xy_to_xyz(xy)))
+    });
+    Ok((Some(xyz_to_cam), neutral))
 }
 
 /// How the main image is cut up: tiles, or strips as full-width tiles.
@@ -566,6 +650,7 @@ mod tests {
 
     /// One directory entry to write: tag, TIFF type and values (bytes for BYTE/UNDEFINED,
     /// numerator-denominator pairs for RATIONAL).
+    #[derive(Clone)]
     struct Field(u16, u16, Vec<u32>);
 
     /// A one-directory DNG in either byte order with `tiles` appended and pointed at by
@@ -797,11 +882,10 @@ mod tests {
         // Pattern (row 1, column 0) is 30; row 3 adds a delta of 3.
         expect_that!(raw.black.at(3, 0, 0, 1), eq(33.0));
         expect_that!(raw.black.at(0, 1, 0, 1), eq(20.0));
-        // The D65 matrix is chosen over illuminant A's.
-        expect_that!(
-            raw.xyz_to_cam,
-            some(eq([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]))
-        );
+        // The neutral's white is near D65's temperature, so the blend is mostly D65's
+        // matrix, 2: adapted, it takes D65 to that white (Y = 1) scaled by the blend.
+        let seen = color::apply(&raw.xyz_to_cam.unwrap(), color::D65);
+        expect_that!(seen[1], all!(gt(1.9), lt(2.0)));
         expect_that!(raw.neutral, eq([0.5, 1.0, 0.25]));
         let image = raw.develop().unwrap();
         expect_that!((image.width, image.height), eq((2, 3)));
@@ -996,11 +1080,181 @@ mod tests {
         expect_that!(raw.black.at(2, 0, 1, 3), eq(2.0));
         expect_that!(raw.black.rows.is_empty(), eq(true));
         expect_that!(raw.white, eq([200.0, 210.0, 220.0]));
-        // AnalogBalance times the colour matrix.
-        expect_that!(
-            raw.xyz_to_cam,
-            some(eq([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
+        // AnalogBalance times the colour matrix, the shot read as lit by D65.
+        assert_close(raw.xyz_to_cam, color::diag([2.0, 1.0, 1.0]));
+        let neutral = [2.0 * color::D65[0], 1.0, color::D65[2]];
+        for (got, want) in raw.neutral.iter().zip(neutral) {
+            expect_that!(*got, near(want, 1e-5));
+        }
+    }
+
+    fn assert_close(got: Option<Matrix>, want: Matrix) {
+        let got = got.expect("a colour matrix");
+        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+            assert_that!(*g, near(*w, 1e-4), "{got:?} against {want:?}");
+        }
+    }
+
+    /// `m` as an SRATIONAL matrix tag, to five places.
+    fn matrix_field(tag: u16, m: Matrix) -> Field {
+        let values: Vec<u32> = m
+            .iter()
+            .flatten()
+            .map(|&v| (v * 100_000.0).round() as i32 as u32)
+            .collect();
+        Field(tag, 10, ratios(&values, 100_000))
+    }
+
+    const UNDER_A: Matrix = [[3.0, 0.2, 0.0], [0.1, 2.0, 0.1], [0.0, 0.3, 1.0]];
+    const UNDER_D65: Matrix = [[1.0, 0.0, 0.1], [0.2, 2.0, 0.0], [0.0, 0.1, 3.0]];
+
+    /// A camera calibrated under illuminant A and under D65.
+    fn two_calibrations() -> Vec<Field> {
+        vec![
+            Field(CALIBRATION_ILLUMINANT[0], 3, vec![17]),
+            Field(CALIBRATION_ILLUMINANT[1], 3, vec![21]),
+            matrix_field(COLOR_MATRIX[0], UNDER_A),
+            matrix_field(COLOR_MATRIX[1], UNDER_D65),
+        ]
+    }
+
+    /// The two calibrations' blend at a shot of white `xyz`.
+    fn blend_at(xyz: [f32; 3]) -> Matrix {
+        let (a, d65) = (color::white_of(17).unwrap(), color::D65);
+        let g = color::weight(
+            color::temperature(xyz),
+            color::temperature(a),
+            color::temperature(d65),
         );
+        color::lerp(&UNDER_A, &UNDER_D65, g)
+    }
+
+    #[rstest]
+    #[case::under_a(color::white_of(17).unwrap(), UNDER_A)]
+    #[case::under_d65(color::D65, UNDER_D65)]
+    // D50 is a quarter of the way from D65 to A in inverse temperature.
+    #[case::under_d50(color::D50, blend_at(color::D50))]
+    fn calibrations_are_blended_at_the_shot_temperature(
+        #[case] white: [f32; 3],
+        #[case] blended: Matrix,
+    ) {
+        let [x, y] = color::xyz_to_xy(white).unwrap();
+        let mut extra = two_calibrations();
+        extra.push(Field(
+            AS_SHOT_WHITE_XY,
+            5,
+            ratios(
+                &[(x * 1e6).round() as u32, (y * 1e6).round() as u32],
+                1_000_000,
+            ),
+        ));
+        let raw = decode(&cfa_dng(12, true, extra).0).unwrap();
+        assert_close(
+            raw.xyz_to_cam,
+            color::mul(&blended, &color::adapt(color::D65, white)),
+        );
+        let neutral = color::apply(&blended, white);
+        for (got, want) in raw.neutral.iter().zip(neutral) {
+            assert_that!(*got, near(want, 1e-3 * want));
+        }
+    }
+
+    #[test]
+    fn d50_blends_a_quarter_of_illuminant_a() {
+        let m = blend_at(color::D50);
+        // UNDER_A[0][0] is 3 and UNDER_D65[0][0] 1: 1 + 2 * 0.235.
+        assert_that!(m[0][0], near(1.47, 0.01));
+    }
+
+    #[test]
+    fn an_as_shot_neutral_settles_on_its_white() {
+        // The neutral a D50-lit shot gives: iterating from it must find D50 again.
+        let blended = blend_at(color::D50);
+        let neutral = color::apply(&blended, color::D50);
+        let mut extra = two_calibrations();
+        extra.push(Field(
+            AS_SHOT_NEUTRAL,
+            5,
+            ratios(&neutral.map(|v| (v * 1e6).round() as u32), 1_000_000),
+        ));
+        let raw = decode(&cfa_dng(12, true, extra).0).unwrap();
+        assert_close(
+            raw.xyz_to_cam,
+            color::mul(&blended, &color::adapt(color::D65, color::D50)),
+        );
+    }
+
+    /// A ForwardMatrix, taking the unit reference neutral to D50 as the specification needs.
+    const FORWARD: Matrix = [
+        [0.6, 0.3, 0.064_22],
+        [0.25, 0.7, 0.05],
+        [0.0, 0.1, 0.725_21],
+    ];
+
+    #[gtest]
+    fn a_forward_matrix_maps_camera_colour_to_d50() {
+        let neutral = [0.5, 1.0, 0.8];
+        let raw = decode(
+            &cfa_dng(
+                12,
+                true,
+                vec![
+                    Field(CALIBRATION_ILLUMINANT[0], 3, vec![21]),
+                    matrix_field(COLOR_MATRIX[0], UNDER_D65),
+                    matrix_field(FORWARD_MATRIX[0], FORWARD),
+                    Field(ANALOG_BALANCE, 5, ratios(&[2, 1, 1], 1)),
+                    Field(AS_SHOT_NEUTRAL, 5, ratios(&[5, 10, 8], 10)),
+                ],
+            )
+            .0,
+        )
+        .unwrap();
+        // Camera to D50 XYZ is FM * inverse(diag(reference)) * inverse(AB), the reference
+        // neutral being inverse(AB) * neutral.
+        let back = color::diag([0.5, 1.0, 1.0]);
+        let reference = color::apply(&back, neutral);
+        let to_d50 = color::mul(
+            &color::mul(&FORWARD, &color::diag(reference.map(|r| 1.0 / r))),
+            &back,
+        );
+        let want = color::mul(
+            &color::inverse(&to_d50).unwrap(),
+            &color::adapt(color::D65, color::D50),
+        );
+        assert_close(raw.xyz_to_cam, want);
+        // So D65 white reaches the camera as its neutral.
+        let seen = color::apply(&raw.xyz_to_cam.unwrap(), color::D65);
+        for k in 0..3 {
+            expect_that!(seen[k] / seen[1], near(neutral[k], 1e-4));
+        }
+    }
+
+    #[test]
+    fn a_forward_matrix_for_one_calibration_of_two_is_unused() {
+        let decode_with = |extra: Vec<Field>| {
+            let mut fields = two_calibrations();
+            fields.push(Field(AS_SHOT_NEUTRAL, 5, ratios(&[5, 10, 8], 10)));
+            fields.extend(extra);
+            decode(&cfa_dng(12, true, fields).0).unwrap().xyz_to_cam
+        };
+        let without = decode_with(vec![]).unwrap();
+        assert_close(
+            decode_with(vec![matrix_field(FORWARD_MATRIX[0], FORWARD)]),
+            without,
+        );
+        // With both, it is used.
+        let both = [
+            matrix_field(FORWARD_MATRIX[0], FORWARD),
+            matrix_field(FORWARD_MATRIX[1], FORWARD),
+        ];
+        let with_both = decode_with(both.to_vec()).unwrap();
+        assert_that!((with_both[0][0] - without[0][0]).abs(), gt(1e-2));
+        // Unless either hue/saturation map follows them.
+        for map in PROFILE_HUE_SAT_MAP_DATA {
+            let mut fields = both.to_vec();
+            fields.push(Field(map, 4, vec![0; 3]));
+            assert_close(decode_with(fields), without);
+        }
     }
 
     #[rstest]
@@ -1133,9 +1387,10 @@ mod tests {
 
     #[rstest]
     #[case::as_shot_neutral(Field(AS_SHOT_NEUTRAL, 5, ratios(&[1, 2, 4], 4)), [0.25, 0.5, 1.0])]
-    #[case::a_zero_neutral(Field(AS_SHOT_NEUTRAL, 5, ratios(&[0, 1, 1], 1)), [1.0; 3])]
+    // Unusable as-shot tags leave the shot lit by D65.
+    #[case::a_zero_neutral(Field(AS_SHOT_NEUTRAL, 5, ratios(&[0, 1, 1], 1)), color::D65)]
     #[case::d65_white(Field(AS_SHOT_WHITE_XY, 5, ratios(&[3127, 3290], 10_000)), [0.950_456, 1.0, 1.089_058])]
-    #[case::white_without_blue(Field(AS_SHOT_WHITE_XY, 5, ratios(&[1, 1], 2)), [1.0; 3])]
+    #[case::white_without_blue(Field(AS_SHOT_WHITE_XY, 5, ratios(&[1, 1], 2)), color::D65)]
     fn the_neutral_comes_from_the_shot(#[case] field: Field, #[case] expected: [f32; 3]) {
         let mut extra = d65_identity();
         extra.push(field);
@@ -1148,7 +1403,7 @@ mod tests {
     #[test]
     fn a_white_of_no_luminance_is_ignored() {
         // With every matrix entry positive, x / 0 would reach the camera as an infinite but
-        // positive neutral.
+        // positive neutral. D65's is taken instead: its XYZ summed by every row.
         let raw = decode(
             &cfa_dng(
                 12,
@@ -1162,7 +1417,22 @@ mod tests {
             .0,
         )
         .unwrap();
-        assert_that!(raw.neutral, eq([1.0; 3]));
+        assert_that!(raw.neutral, each(near(color::D65.iter().sum(), 1e-4)));
+    }
+
+    #[test]
+    fn without_a_colour_matrix_the_neutral_is_still_read() {
+        let raw = decode(
+            &cfa_dng(
+                12,
+                true,
+                vec![Field(AS_SHOT_NEUTRAL, 5, ratios(&[1, 2, 4], 4))],
+            )
+            .0,
+        )
+        .unwrap();
+        assert_that!(raw.xyz_to_cam, none());
+        assert_that!(raw.neutral, eq([0.25, 0.5, 1.0]));
     }
 
     #[rstest]

@@ -1,4 +1,5 @@
-//! Colour: 3x3 matrices, Bradford adaptation, camera to sRGB, and the sRGB transfer curve.
+//! Colour: 3x3 matrices, chromaticity and colour temperature, Bradford adaptation, camera to
+//! sRGB, and the sRGB transfer curve.
 
 /// A 3x3 matrix, row by row.
 pub type Matrix = [[f32; 3]; 3];
@@ -19,10 +20,31 @@ const BRADFORD: Matrix = [
     [0.0389, -0.0685, 1.0296],
 ];
 
-const D65: [f32; 3] = [0.950_47, 1.0, 1.088_83];
+/// The CIE D65 and D50 whites, XYZ with Y = 1.
+pub const D65: [f32; 3] = [0.950_47, 1.0, 1.088_83];
+pub const D50: [f32; 3] = [0.964_22, 1.0, 0.825_21];
+
+/// D65's and D50's chromaticities.
+pub const D65_XY: [f32; 2] = [
+    D65[0] / (D65[0] + 1.0 + D65[2]),
+    1.0 / (D65[0] + 1.0 + D65[2]),
+];
+pub const D50_XY: [f32; 2] = [
+    D50[0] / (D50[0] + 1.0 + D50[2]),
+    1.0 / (D50[0] + 1.0 + D50[2]),
+];
 
 pub fn mul(a: &Matrix, b: &Matrix) -> Matrix {
     std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+}
+
+pub fn diag(v: [f32; 3]) -> Matrix {
+    std::array::from_fn(|r| std::array::from_fn(|c| if r == c { v[r] } else { 0.0 }))
+}
+
+/// `a * g + b * (1 - g)`, entry by entry.
+pub fn lerp(a: &Matrix, b: &Matrix, g: f32) -> Matrix {
+    std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] * g + b[r][c] * (1.0 - g)))
 }
 
 pub fn apply(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
@@ -50,26 +72,59 @@ pub fn white_of(illuminant: u32) -> Option<[f32; 3]> {
         20 | 4 => [0.956_82, 1.0, 0.921_49], // D55, flash
         21 | 1 => D65,                       // D65, daylight
         22 => [0.949_72, 1.0, 1.226_38],     // D75
-        23 => [0.964_22, 1.0, 0.825_21],     // D50
+        23 => D50,
         _ => return None,
     })
 }
 
-/// `xyz_to_cam`, calibrated under `illuminant`, made to take XYZ under D65 by Bradford
-/// adaptation; unchanged when the illuminant is D65 or not a standard one.
-pub fn adapt_to_d65(xyz_to_cam: &Matrix, illuminant: u32) -> Matrix {
-    let Some(white) = white_of(illuminant).filter(|w| *w != D65) else {
-        return *xyz_to_cam;
-    };
-    let Some(back) = inverse(&BRADFORD) else {
-        return *xyz_to_cam;
-    };
-    let (from, to) = (apply(&BRADFORD, D65), apply(&BRADFORD, white));
-    let scale: Matrix = std::array::from_fn(|r| {
-        std::array::from_fn(|c| if r == c { to[r] / from[r] } else { 0.0 })
-    });
-    // D65 XYZ to the calibration illuminant's XYZ, then the camera.
-    mul(xyz_to_cam, &mul(&back, &mul(&scale, &BRADFORD)))
+/// The XYZ (Y = 1) of chromaticity `xy`; `y` must be positive.
+pub fn xy_to_xyz([x, y]: [f32; 2]) -> [f32; 3] {
+    [x / y, 1.0, (1.0 - x - y) / y]
+}
+
+/// The chromaticity of `xyz`, or `None` when it has no positive luminance to be one.
+pub fn xyz_to_xy(xyz: [f32; 3]) -> Option<[f32; 2]> {
+    let sum: f32 = xyz.iter().sum();
+    let xy = [xyz[0] / sum, xyz[1] / sum];
+    (xyz[1] > 0.0 && sum > 0.0 && xy.iter().all(|v| v.is_finite())).then_some(xy)
+}
+
+/// The correlated colour temperature of `white`, in kelvin, by McCamy's cubic ("Correlated
+/// color temperature as an explicit function of chromaticity coordinates", Color Research
+/// and Application 17, 1992): within a few kelvin from 2000 K to 12500 K, which spans the
+/// illuminants DNG calibrates under. Held to 1000-100000 K.
+pub fn temperature(white: [f32; 3]) -> f32 {
+    let [x, y] = xyz_to_xy(white).unwrap_or(D65_XY);
+    let n = (x - 0.3320) / (0.1858 - y);
+    let t = ((449.0 * n + 3525.0) * n + 6823.3) * n + 5520.33;
+    if t.is_finite() {
+        t.clamp(1000.0, 100_000.0)
+    } else {
+        100_000.0
+    }
+}
+
+/// How much of the calibration at `one` kelvin to take, against `two`'s, for a shot at
+/// `kelvin`: linear in inverse temperature and held to the two, as the DNG specification
+/// interpolates its colour matrices.
+pub fn weight(kelvin: f32, one: f32, two: f32) -> f32 {
+    if one == two {
+        return 1.0;
+    }
+    ((1.0 / kelvin - 1.0 / two) / (1.0 / one - 1.0 / two)).clamp(0.0, 1.0)
+}
+
+/// Bradford chromatic adaptation: XYZ seen under white `from` to XYZ seen under white `to`.
+/// The identity when either white leaves the cone responses unusable.
+pub fn adapt(from: [f32; 3], to: [f32; 3]) -> Matrix {
+    let (f, t) = (apply(&BRADFORD, from), apply(&BRADFORD, to));
+    let scale: [f32; 3] = std::array::from_fn(|i| t[i] / f[i]);
+    match inverse(&BRADFORD) {
+        Some(back) if scale.iter().all(|s| s.is_finite()) => {
+            mul(&back, &mul(&diag(scale), &BRADFORD))
+        }
+        _ => IDENTITY,
+    }
 }
 
 /// White-balanced camera colour to linear sRGB, the way dcraw and rawler develop: camera
@@ -129,20 +184,80 @@ mod tests {
         assert_that!(white, each(near(1.0, 1e-4)));
     }
 
+    #[test]
+    fn a_white_adapted_to_itself_is_unchanged() {
+        assert!(close(&adapt(D65, D65), &IDENTITY));
+        assert!(close(&adapt(D50, D50), &IDENTITY));
+    }
+
+    #[test]
+    fn unusable_whites_adapt_to_nothing() {
+        assert_that!(adapt([0.0; 3], D65), eq(IDENTITY));
+        assert_that!(adapt(D65, [f32::NAN; 3]), eq(IDENTITY));
+    }
+
+    #[rstest]
+    // McCamy's published accuracy: a few kelvin at the CIE illuminants' temperatures.
+    #[case::a(17, 2856.0)]
+    #[case::b(18, 4874.0)]
+    #[case::d50(23, 5003.0)]
+    #[case::d55(20, 5503.0)]
+    #[case::d65(21, 6504.0)]
+    #[case::c(19, 6774.0)]
+    #[case::d75(22, 7504.0)]
+    fn standard_illuminants_have_their_temperatures(#[case] code: u32, #[case] kelvin: f32) {
+        assert_that!(temperature(white_of(code).unwrap()), near(kelvin, 6.0));
+    }
+
+    #[rstest]
+    // Far outside the cubic's range it runs off to either end, and at y = 0.1858 divides
+    // by zero.
+    #[case::beyond_blue([0.25, 0.19, 0.56], 100_000.0)]
+    #[case::beyond_red([0.717, 0.25, 0.033], 1000.0)]
+    #[case::on_mccamys_pole([0.3, 0.1858, 0.5142], 100_000.0)]
+    #[case::no_luminance([1.0, 0.0, 1.0], 6504.0)]
+    fn temperatures_stay_in_range(#[case] xyz: [f32; 3], #[case] kelvin: f32) {
+        assert_that!(temperature(xyz), near(kelvin, 1.0));
+    }
+
+    #[rstest]
+    #[case::at_one(2856.0, 1.0)]
+    #[case::at_two(6504.0, 0.0)]
+    #[case::warmer_than_both(2000.0, 1.0)]
+    #[case::cooler_than_both(9000.0, 0.0)]
+    // Halfway in inverse temperature, not in kelvin.
+    #[case::halfway(2.0 / (1.0 / 2856.0 + 1.0 / 6504.0), 0.5)]
+    fn weights_are_linear_in_inverse_temperature(#[case] kelvin: f32, #[case] g: f32) {
+        assert_that!(weight(kelvin, 2856.0, 6504.0), near(g, 1e-5));
+        // Naming the calibrations the other way round swaps the weight.
+        assert_that!(weight(kelvin, 6504.0, 2856.0), near(1.0 - g, 1e-5));
+    }
+
+    #[test]
+    fn one_calibration_takes_all_the_weight() {
+        assert_that!(weight(4000.0, 6504.0, 6504.0), eq(1.0));
+    }
+
+    #[test]
+    fn lerp_blends_entry_by_entry() {
+        let a = diag([3.0, 7.0, 11.0]);
+        let b = [[1.0; 3]; 3];
+        let got = lerp(&a, &b, 0.25);
+        assert_that!(got[0], eq([1.5, 0.75, 0.75]));
+        assert_that!(got[1][1], eq(2.5));
+        assert_that!(got[2][2], eq(3.5));
+    }
+
     #[gtest]
-    fn d65_and_unknown_illuminants_are_left_alone_and_others_adapted() {
-        let m = [[0.9, -0.2, -0.1], [-0.4, 1.2, 0.2], [-0.05, 0.2, 0.6]];
-        expect_that!(adapt_to_d65(&m, 21), eq(m));
-        expect_that!(adapt_to_d65(&m, 0), eq(m));
-        // Adapted to D65, a D65 white reaches the camera as A's white did before.
-        let adapted = adapt_to_d65(&m, 17);
-        let a = apply(&m, white_of(17).unwrap());
-        let got = apply(&adapted, D65);
-        // Bradford maps whites up to a common luminance scale.
-        let ratio = got[1] / a[1];
-        for k in 0..3 {
-            expect_that!(got[k], near(a[k] * ratio, 1e-3));
-        }
+    fn chromaticity_needs_luminance() {
+        expect_that!(xyz_to_xy([0.3, 0.0, 0.7]), none());
+        expect_that!(xyz_to_xy([-2.0, 1.0, 0.5]), none());
+        expect_that!(xyz_to_xy([f32::INFINITY, 1.0, 1.0]), none());
+        // D65's chromaticity, by the CIE: (0.3127, 0.3290).
+        expect_that!(D65_XY[0], near(0.3127, 1e-4));
+        expect_that!(D65_XY[1], near(0.3290, 1e-4));
+        expect_that!(D50_XY[0], near(0.3457, 1e-4));
+        expect_that!(D50_XY[1], near(0.3585, 1e-4));
     }
 
     #[test]
@@ -153,8 +268,7 @@ mod tests {
             [0.029_542_4, 0.990_484_4, -0.017_049_1],
             [-0.009_234_5, 0.015_043_6, 0.752_131_6],
         ];
-        // A camera calibrated under D50 that sees XYZ itself: adapted, it takes D65 XYZ to D50.
-        assert!(close(&adapt_to_d65(&IDENTITY, 23), &reference));
+        assert!(close(&adapt(D65, D50), &reference));
     }
 
     #[rstest]
@@ -198,6 +312,36 @@ mod tests {
                 + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
             prop_assume!(det.abs() > 0.5);
             prop_assert!(close(&mul(&m, &inverse(&m).unwrap()), &IDENTITY));
+        }
+
+        #[test]
+        fn chromaticity_round_trips(x in 0.1f32..0.6, y in 0.1f32..0.6) {
+            let xy = xyz_to_xy(xy_to_xyz([x, y])).unwrap();
+            prop_assert!((xy[0] - x).abs() < 1e-5 && (xy[1] - y).abs() < 1e-5);
+        }
+
+        #[test]
+        fn adaptation_takes_white_to_white_and_back(
+            a in (0.25f32..0.45, 0.25f32..0.45),
+            b in (0.25f32..0.45, 0.25f32..0.45),
+        ) {
+            let (from, to) = (xy_to_xyz([a.0, a.1]), xy_to_xyz([b.0, b.1]));
+            let there = adapt(from, to);
+            for (got, want) in apply(&there, from).iter().zip(to) {
+                prop_assert!((got - want).abs() < 1e-4);
+            }
+            prop_assert!(close(&mul(&adapt(to, from), &there), &IDENTITY));
+        }
+
+        #[test]
+        fn warmer_light_has_a_lower_temperature(t in 0.0f32..0.99) {
+            // Along the line from D65 to A, colour temperature falls monotonically.
+            let a = xyz_to_xy(white_of(17).unwrap()).unwrap();
+            let at = |s: f32| temperature(xy_to_xyz([
+                D65_XY[0] + (a[0] - D65_XY[0]) * s,
+                D65_XY[1] + (a[1] - D65_XY[1]) * s,
+            ]));
+            prop_assert!(at(t) > at(t + 0.01));
         }
     }
 }
