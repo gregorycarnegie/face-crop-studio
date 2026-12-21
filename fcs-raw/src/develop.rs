@@ -62,6 +62,16 @@ impl Raw {
         let profiled =
             self.hue_sat_map.is_some() || self.look_table.is_some() || self.tone_curve.is_some();
         let tone = self.tone_curve.as_deref().map(color::tone_table);
+        let profile = |mut c: [f32; 3]| {
+            for map in [&self.hue_sat_map, &self.look_table].into_iter().flatten() {
+                c = map.apply(c);
+            }
+            match &tone {
+                Some(table) => color::rgb_tone(table, c),
+                None => c,
+            }
+        };
+        let lattice = profiled.then(|| color::Lattice::new(profile));
         let to_prophoto = color::prophoto_from_srgb();
         let into = color::mul(&to_prophoto, &to_srgb);
         let back = color::inverse(&to_prophoto).unwrap_or(color::IDENTITY);
@@ -76,17 +86,9 @@ impl Raw {
         for y in cy..cy + ch {
             let row = &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3];
             for px in row.as_chunks::<3>().0 {
-                let rgb = if profiled {
-                    let mut c = color::apply(&into, *px);
-                    for map in [&self.hue_sat_map, &self.look_table].into_iter().flatten() {
-                        c = map.apply(c);
-                    }
-                    if let Some(table) = &tone {
-                        c = color::rgb_tone(table, c);
-                    }
-                    color::apply(&back, c)
-                } else {
-                    color::apply(&to_srgb, *px)
+                let rgb = match &lattice {
+                    Some(lattice) => color::apply(&back, lattice.apply(color::apply(&into, *px))),
+                    None => color::apply(&to_srgb, *px),
                 };
                 for v in rgb {
                     pixels.push(curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize]);

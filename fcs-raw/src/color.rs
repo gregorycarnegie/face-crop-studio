@@ -301,6 +301,61 @@ pub fn rgb_tone(table: &[f32], rgb: [f32; 3]) -> [f32; 3] {
     out
 }
 
+/// Points per side of a [`Lattice`]. 65 keeps two real Adobe profiles within a quarter of
+/// an 8-bit level of the exact path on average (33 left them near one); size, not cache,
+/// is the cost, and it is the same.
+const LATTICE: usize = 65;
+
+/// A colour transform over ProPhoto RGB in [0, 1] baked into a lattice and looked up by
+/// trilinear interpolation, so the profile's maps and tone curve cost one lookup a pixel.
+/// Each axis is indexed by the square root of its channel, giving darks as many points as
+/// lights.
+pub struct Lattice {
+    table: Vec<[f32; 3]>,
+}
+
+impl Lattice {
+    /// `f` sampled over the lattice.
+    pub fn new(f: impl Fn([f32; 3]) -> [f32; 3]) -> Self {
+        let at = |i: usize| {
+            let x = i as f32 / (LATTICE - 1) as f32;
+            x * x
+        };
+        let mut table = Vec::with_capacity(LATTICE * LATTICE * LATTICE);
+        for r in 0..LATTICE {
+            for g in 0..LATTICE {
+                for b in 0..LATTICE {
+                    table.push(f([at(r), at(g), at(b)]));
+                }
+            }
+        }
+        Self { table }
+    }
+
+    /// The transform at `rgb`, each channel held to [0, 1].
+    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let p = rgb.map(|c| c.clamp(0.0, 1.0).sqrt() * (LATTICE - 1) as f32);
+        let i = p.map(|x| (x as usize).min(LATTICE - 2));
+        let f: [f32; 3] = std::array::from_fn(|k| p[k] - i[k] as f32);
+        const L: usize = LATTICE;
+        const L2: usize = LATTICE * LATTICE;
+        let base = (i[0] * L + i[1]) * L + i[2];
+        // The eight corners lie within one span of the table: one bounds check.
+        let t = &self.table[base..base + L2 + L + 2];
+        let lerp = |a: [f32; 3], b: [f32; 3], f: f32| -> [f32; 3] {
+            std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
+        };
+        // Along blue, then green, then red.
+        let g0 = lerp(lerp(t[0], t[1], f[2]), lerp(t[L], t[L + 1], f[2]), f[1]);
+        let g1 = lerp(
+            lerp(t[L2], t[L2 + 1], f[2]),
+            lerp(t[L2 + L], t[L2 + L + 1], f[2]),
+            f[1],
+        );
+        lerp(g0, g1, f[0])
+    }
+}
+
 /// Hue in [0, 6), saturation and value of non-negative RGB.
 fn hsv([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
     let v = r.max(g).max(b);
@@ -345,6 +400,7 @@ mod tests {
     use googletest::prelude::*;
     use proptest::prelude::*;
     use rstest::rstest;
+    use std::sync::LazyLock;
 
     fn close(a: &Matrix, b: &Matrix) -> bool {
         a.iter()
@@ -601,6 +657,18 @@ mod tests {
     }
 
     #[test]
+    fn a_lattice_is_exact_at_its_points_and_holds_its_range() {
+        let f = |c: [f32; 3]| [c[1], c[2] * 0.5, 1.0 - c[0]];
+        let lattice = Lattice::new(f);
+        let at = |i: usize| (i as f32 / (LATTICE - 1) as f32).powi(2);
+        for (r, g, b) in [(0, 0, 0), (3, 40, 64), (64, 64, 64), (17, 5, 63)] {
+            let c = [at(r), at(g), at(b)];
+            assert_rgb(lattice.apply(c), f(c));
+        }
+        assert_rgb(lattice.apply([2.0, -1.0, 0.25]), f([1.0, 0.0, 0.25]));
+    }
+
+    #[test]
     fn prophoto_keeps_white_and_holds_srgb() {
         let m = prophoto_from_srgb();
         assert_rgb(apply(&m, [1.0; 3]), [1.0; 3]);
@@ -662,6 +730,21 @@ mod tests {
             let table = tone_table(&[[0.0, 0.0], [0.3, 0.3], [1.0, 1.0]]);
             for (got, want) in rgb_tone(&table, rgb).iter().zip(rgb) {
                 prop_assert!((got - want).abs() < 1e-5);
+            }
+        }
+
+        #[test]
+        fn a_lattice_follows_smooth_transforms(rgb in proptest::array::uniform3(0.0f32..1.0)) {
+            // Built once: a lattice is 65^3 evaluations.
+            static IDENTITY: LazyLock<Lattice> = LazyLock::new(|| Lattice::new(|c| c));
+            static MAPPED: LazyLock<Lattice> =
+                LazyLock::new(|| Lattice::new(|c| flat([6, 2, 1], [40.0, 1.3, 0.9]).apply(c)));
+            let map = flat([6, 2, 1], [40.0, 1.3, 0.9]);
+            for (got, want) in IDENTITY.apply(rgb).iter().zip(rgb) {
+                prop_assert!((got - want).abs() < 1e-4);
+            }
+            for (got, want) in MAPPED.apply(rgb).iter().zip(map.apply(rgb)) {
+                prop_assert!((got - want).abs() < 0.02, "{got} against {want}");
             }
         }
 
