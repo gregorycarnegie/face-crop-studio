@@ -38,8 +38,8 @@ panics (and aborts) across the C boundary. The `QImage` bytes reach it through
 contract; the C++ side zero-fills the image first, so the slice covers
 initialized bytes.
 
-[`fcs-utils/src/image_utils/tiles.rs`](../../fcs-utils/src/image_utils/tiles.rs)
-holds the two writes of the linear-DNG decoder, which reads untrusted files.
+[`fcs-raw/src/tiles.rs`](../../fcs-raw/src/tiles.rs)
+holds the two writes of fcs-raw's DNG decoder, which reads untrusted files.
 `copy_rows` places each decoded tile in the image: Verus proves every sample lands
 at its image position, nothing beside a tile's rows or outside its rectangle
 changes (so neighbouring tiles cannot overwrite each other), and a tile that does
@@ -49,17 +49,22 @@ prediction (`predicted`, written from the standard: initial value, left, above, 
 the seven two-dimensional predictors with their round-down halving) plus its
 difference, modulo 2^16, and no other row changes.
 
-[`fcs-utils/src/image_utils/huffman.rs`](../../fcs-utils/src/image_utils/huffman.rs)
+[`fcs-raw/src/huffman.rs`](../../fcs-raw/src/huffman.rs)
 decodes those differences. Verus proves the bit reader delivers exactly the
 de-stuffed scan (0xFF 0x00 read as 0xFF, zeros from a marker or the end of the
 data on), bit for bit and without overflow, and that a canonical Huffman table
 (T.81 Annex C, written from the standard as `first` and `before`) decodes the
 code a window begins with, no shorter code matching, into its symbol, taking
 exactly that code's bits; a table whose codes do not fit their lengths is
-refused. [`fcs-utils/src/image_utils/tiff_reads.rs`](../../fcs-utils/src/image_utils/tiff_reads.rs)
+refused. [`fcs-raw/src/tiff_reads.rs`](../../fcs-raw/src/tiff_reads.rs)
 holds the TIFF parser's integer reads: each is the little- or big-endian value of
 its bytes, and a read past the file is `None`. What the tags mean, and their
 conversion to floats, is outside the proof; the decoder's tests cover it.
+[`fcs-raw/src/packed.rs`](../../fcs-raw/src/packed.rs) unpacks uncompressed rows of
+1- to 16-bit samples: every read stays inside its own row and the buffer (bytes past
+the row read as zero), each output is its row's sample by the TIFF bit order, and a
+row too short for its samples is refused. fcs-raw's CI runs these four alone with
+`check.ps1 -Only tiles,tiff_reads,huffman,packed`.
 
 [`fcs-utils/src/image_utils/avif_boxes.rs`](../../fcs-utils/src/image_utils/avif_boxes.rs)
 rewrites an untrusted AVIF in place before the `image` crate decodes it, moving each

@@ -10,13 +10,11 @@ on:
       - fcs-core/src/cpu/**
       - fcs-utils/Cargo.toml
       - fcs-utils/src/image_utils/unpack.rs
-      - fcs-utils/src/image_utils/tiles.rs
-      - fcs-utils/src/image_utils/tiff_reads.rs
-      - fcs-utils/src/image_utils/huffman.rs
       - fcs-utils/src/image_utils/avif_boxes.rs
       - fcs-video/Cargo.toml
       - fcs-video/src/turn.rs
       - fcs-utils/src/quality/laplacian.rs
+      # fcs-raw's Verus files are checked by raw.yml.
       - tools/safety/**
       - tools/verus/**
       - .github/workflows/verus.yml
@@ -28,13 +26,11 @@ on:
       - fcs-core/src/cpu/**
       - fcs-utils/Cargo.toml
       - fcs-utils/src/image_utils/unpack.rs
-      - fcs-utils/src/image_utils/tiles.rs
-      - fcs-utils/src/image_utils/tiff_reads.rs
-      - fcs-utils/src/image_utils/huffman.rs
       - fcs-utils/src/image_utils/avif_boxes.rs
       - fcs-video/Cargo.toml
       - fcs-video/src/turn.rs
       - fcs-utils/src/quality/laplacian.rs
+      # fcs-raw's Verus files are checked by raw.yml.
       - tools/safety/**
       - tools/verus/**
       - .github/workflows/verus.yml

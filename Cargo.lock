@@ -1491,6 +1491,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fcs-raw"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "fcs-utils"
 version = "3.3.0"
 dependencies = [
@@ -1503,6 +1511,7 @@ dependencies = [
  "env_logger",
  "fcs-base",
  "fcs-core",
+ "fcs-raw",
  "googletest",
  "image",
  "imgref",

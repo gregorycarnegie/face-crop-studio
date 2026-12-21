@@ -1,0 +1,11 @@
+[package]
+name = "fcs-raw-geometry"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Translates fcs-raw's integer geometry to Lean (Charon + Aeneas) with no dependencies.
+[workspace]
+
+[lib]
+path = "lib.rs"

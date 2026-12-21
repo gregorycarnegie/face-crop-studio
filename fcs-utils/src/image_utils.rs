@@ -53,7 +53,7 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Returns `true` if `ext` (case-insensitive) is one of the camera RAW formats routed
-/// through the [`rawler`] decoder rather than the `image` crate.
+/// through [`fcs_raw`] (DNG) or [`rawler`] (the rest) rather than the `image` crate.
 #[cfg(feature = "raw")]
 fn is_raw_extension(ext: &str) -> bool {
     const RAW_EXTENSIONS: &[&str] = &[
@@ -64,9 +64,10 @@ fn is_raw_extension(ext: &str) -> bool {
         .any(|raw| ext.eq_ignore_ascii_case(raw))
 }
 
-/// Decode a camera RAW file into an 8-bit sRGB image with `rawler`: demosaic, white
-/// balance, colour calibration, the camera's default crop and sRGB gamma, then the file's
-/// orientation, which is part of the photo here as it is for HEIC.
+/// Decode a camera RAW file into an 8-bit sRGB image: demosaic, white balance, colour
+/// calibration, the camera's default crop and sRGB gamma, then the file's orientation,
+/// which is part of the photo here as it is for HEIC. DNGs go through our own `fcs_raw`;
+/// other formats through `rawler`.
 ///
 /// rawler catches panics in its decoders, but its develop step still has `panic!` and
 /// `todo!` paths and runs on `rayon`. Simultaneous panics on many workers of the shared
@@ -93,13 +94,15 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
     let (developed, orientation) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pool.install(|| -> std::result::Result<_, String> {
-            let source = if is_dng {
+            if is_dng {
                 let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-                let bytes = linear_dng::uncompress(&bytes)?.unwrap_or(bytes);
-                RawSource::new_from_shared_vec(std::sync::Arc::new(bytes))
-            } else {
-                RawSource::new(path).map_err(|e| e.to_string())?
-            };
+                let raw = fcs_raw::decode(&bytes).map_err(|e| e.to_string())?;
+                let image = raw.develop().map_err(|e| e.to_string())?;
+                let rgb = RgbImage::from_raw(image.width as u32, image.height as u32, image.pixels)
+                    .ok_or("developed DNG has a mismatched buffer")?;
+                return Ok((DynamicImage::ImageRgb8(rgb), raw.orientation));
+            }
+            let source = RawSource::new(path).map_err(|e| e.to_string())?;
             let params = RawDecodeParams::default();
             let decoder = rawler::get_decoder(&source).map_err(|e| e.to_string())?;
             let mut raw = decoder
@@ -240,16 +243,8 @@ fn apply_avif_transforms(
     image
 }
 mod avif_boxes;
-#[cfg(feature = "raw")]
-mod huffman;
-#[cfg(feature = "raw")]
-mod linear_dng;
 #[cfg(any(feature = "heic", test))]
 mod rows;
-#[cfg(feature = "raw")]
-mod tiff_reads;
-#[cfg(feature = "raw")]
-mod tiles;
 mod unpack;
 pub use unpack::unpack_rows;
 

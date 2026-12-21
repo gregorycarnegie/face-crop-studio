@@ -1,0 +1,1279 @@
+//! DNG files (Adobe DNG specification 1.7): the full-resolution image's samples and the
+//! tags needed to develop them. Every read and size is checked: the file is untrusted.
+
+use crate::geometry::{self, Rect};
+use crate::tiff::{Ifd, Tiff};
+use crate::{Result, jpeg, packed, tiles};
+
+const NEW_SUBFILE_TYPE: u16 = 254;
+const IMAGE_WIDTH: u16 = 256;
+const IMAGE_LENGTH: u16 = 257;
+const BITS_PER_SAMPLE: u16 = 258;
+const COMPRESSION: u16 = 259;
+const PHOTOMETRIC: u16 = 262;
+const STRIP_OFFSETS: u16 = 273;
+const ORIENTATION: u16 = 274;
+const SAMPLES_PER_PIXEL: u16 = 277;
+const ROWS_PER_STRIP: u16 = 278;
+const STRIP_BYTE_COUNTS: u16 = 279;
+const PLANAR_CONFIGURATION: u16 = 284;
+const TILE_WIDTH: u16 = 322;
+const TILE_LENGTH: u16 = 323;
+const TILE_OFFSETS: u16 = 324;
+const TILE_BYTE_COUNTS: u16 = 325;
+const SUB_IFDS: u16 = 330;
+const SAMPLE_FORMAT: u16 = 339;
+const CFA_REPEAT_PATTERN_DIM: u16 = 33421;
+const CFA_PATTERN: u16 = 33422;
+const DNG_VERSION: u16 = 50706;
+const CFA_LAYOUT: u16 = 50711;
+const LINEARIZATION_TABLE: u16 = 50712;
+const BLACK_LEVEL_REPEAT_DIM: u16 = 50713;
+const BLACK_LEVEL: u16 = 50714;
+const BLACK_LEVEL_DELTA_H: u16 = 50715;
+const BLACK_LEVEL_DELTA_V: u16 = 50716;
+const WHITE_LEVEL: u16 = 50717;
+const DEFAULT_CROP_ORIGIN: u16 = 50719;
+const DEFAULT_CROP_SIZE: u16 = 50720;
+const COLOR_MATRIX: [u16; 2] = [50721, 50722];
+const CAMERA_CALIBRATION: [u16; 2] = [50723, 50724];
+const ANALOG_BALANCE: u16 = 50727;
+const AS_SHOT_NEUTRAL: u16 = 50728;
+const AS_SHOT_WHITE_XY: u16 = 50729;
+const CALIBRATION_ILLUMINANT: [u16; 2] = [50778, 50779];
+const ACTIVE_AREA: u16 = 50829;
+const OPCODE_LISTS: [u16; 3] = [51008, 51009, 51022];
+
+const CFA: u32 = 32803;
+const LINEAR_RAW: u32 = 34892;
+const UNCOMPRESSED: u32 = 1;
+const LOSSLESS_JPEG: u32 = 7;
+const LOSSY_JPEG: u32 = 34892;
+
+/// Refuse absurd dimensions before allocating: the largest pixel-shift cameras are ~400 MP.
+pub const MAX_PIXELS: usize = 600_000_000;
+
+/// A decoded RAW image: the sensor's samples and how to develop them.
+#[derive(Clone, Debug)]
+pub struct Raw {
+    /// Stored width in pixels.
+    pub width: usize,
+    /// Stored height in pixels.
+    pub height: usize,
+    /// Samples per pixel: 1 for a colour filter array or a monochrome sensor, 3 for linear
+    /// (already demosaiced) RGB.
+    pub cpp: usize,
+    /// The samples, row by row and interleaved, with any linearization table applied.
+    pub data: Vec<u16>,
+    /// The 2x2 colour filter (0 red, 1 green, 2 blue) row by row from the active area's
+    /// top-left corner; `None` for linear RGB or monochrome.
+    pub cfa: Option<[u8; 4]>,
+    /// The sensor's active area, in stored pixels.
+    pub active_area: Rect,
+    /// The default crop, inside the active area and relative to its corner.
+    pub crop: Rect,
+    /// Black levels, relative to the active area's corner.
+    pub black: Black,
+    /// White level per sample.
+    pub white: [f32; 3],
+    /// The camera's neutral (as-shot white) per camera channel.
+    pub neutral: [f32; 3],
+    /// XYZ (under D65) to camera colour, when the file has a colour matrix.
+    pub xyz_to_cam: Option<[[f32; 3]; 3]>,
+    /// EXIF orientation, 1 to 8.
+    pub orientation: u16,
+}
+
+/// Black levels: a repeating pattern plus per-row and per-column deltas.
+#[derive(Clone, Debug, Default)]
+pub struct Black {
+    /// The pattern's rows and columns (BlackLevelRepeatDim).
+    pub repeat: (usize, usize),
+    /// `rows * cols * cpp` levels, row by row, then column, then sample.
+    pub levels: Vec<f32>,
+    /// Added per active-area row (BlackLevelDeltaV); empty when absent.
+    pub rows: Vec<f32>,
+    /// Added per active-area column (BlackLevelDeltaH); empty when absent.
+    pub cols: Vec<f32>,
+}
+
+impl Black {
+    /// The black level of sample `s` at active-area row `row`, column `col`.
+    pub fn at(&self, row: usize, col: usize, s: usize, cpp: usize) -> f32 {
+        let (rr, rc) = self.repeat;
+        let base = self.levels[((row % rr) * rc + col % rc) * cpp + s];
+        base + self.rows.get(row).copied().unwrap_or(0.0)
+            + self.cols.get(col).copied().unwrap_or(0.0)
+    }
+}
+
+/// Decode a DNG's full-resolution image, refusing images over `max_pixels`.
+pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
+    let tiff = Tiff::new(bytes).ok_or("not a TIFF-based file")?;
+    let ifd0 = tiff.ifd(tiff.first_ifd)?;
+    if !ifd0.has(DNG_VERSION) {
+        return Err("not a DNG: the file has no DNGVersion tag".into());
+    }
+    let raw = main_image(&tiff, &ifd0)?.ok_or("DNG has no full-resolution image")?;
+    refuse_required_opcodes(&tiff, &raw)?;
+
+    let photometric = tiff.uint(&raw, PHOTOMETRIC)?;
+    let cpp = tiff.uint_or(&raw, SAMPLES_PER_PIXEL, 1)? as usize;
+    match (photometric, cpp) {
+        (CFA, 1) | (LINEAR_RAW, 1 | 3) => {}
+        _ => {
+            return Err(format!(
+                "DNG of photometric {photometric} with {cpp} samples per pixel is not supported"
+            )
+            .into());
+        }
+    }
+    if tiff.uint_or(&raw, SAMPLE_FORMAT, 1)? != 1 {
+        return Err("floating-point DNG is not supported".into());
+    }
+    if cpp > 1 && tiff.uint_or(&raw, PLANAR_CONFIGURATION, 1)? != 1 {
+        return Err("planar DNG is not supported".into());
+    }
+    let bits = tiff.uint_or(&raw, BITS_PER_SAMPLE, 1)?;
+    if !(1..=16).contains(&bits) {
+        return Err(format!("DNG with {bits}-bit samples is not supported").into());
+    }
+    let width = tiff.uint(&raw, IMAGE_WIDTH)?;
+    let height = tiff.uint(&raw, IMAGE_LENGTH)?;
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+        return Err(format!("DNG has unsupported size {width}x{height}").into());
+    }
+
+    let compression = tiff.uint_or(&raw, COMPRESSION, UNCOMPRESSED)?;
+    let layout = Layout::of(&tiff, &raw, w, h, max_pixels)?;
+    let mut data = read_tiles(&tiff, &layout, w, h, cpp, compression, bits, photometric)?;
+
+    let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
+    let mut white_default = ((1u32 << bits) - 1) as f32;
+    if let Some(&last) = table.last() {
+        let lut: Vec<u16> = table
+            .iter()
+            .map(|&v| v.clamp(0.0, 65535.0) as u16)
+            .collect();
+        let last = last.clamp(0.0, 65535.0) as u16;
+        for v in &mut data {
+            *v = lut.get(*v as usize).copied().unwrap_or(last);
+        }
+        // Without a WhiteLevel, white is the table's top, not the largest stored code.
+        white_default = table.iter().copied().fold(0.0, f64::max) as f32;
+    }
+
+    let area = match tiff.get(&raw, ACTIVE_AREA)? {
+        Some(v) if v.len() == 4 => {
+            let [t, l, b, r] = [v[0], v[1], v[2], v[3]].map(|x| x as u32);
+            geometry::active_area(width, height, t, l, b, r)
+                .ok_or("DNG active area leaves the image")?
+        }
+        _ => (0, 0, width, height),
+    };
+    let crop = default_crop(&tiff, &raw, area)?;
+    let cfa = if photometric == CFA {
+        Some(cfa_pattern(&tiff, &raw)?)
+    } else {
+        None
+    };
+    let black = black_levels(&tiff, &raw, cpp, area)?;
+    let white = per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, white_default)?;
+    let (xyz_to_cam, neutral) = if cpp == 1 && cfa.is_none() {
+        (None, [1.0; 3])
+    } else {
+        colour(&tiff, &ifd0)?
+    };
+    let orientation = tiff.uint_or(&ifd0, ORIENTATION, 1)?;
+    Ok(Raw {
+        width: w,
+        height: h,
+        cpp,
+        data,
+        cfa,
+        active_area: area,
+        crop,
+        black,
+        white,
+        neutral,
+        xyz_to_cam,
+        orientation: if (1..=8).contains(&orientation) {
+            orientation as u16
+        } else {
+            1
+        },
+    })
+}
+
+/// The full-resolution image: IFD0 or one of its SubIFDs, whichever has NewSubFileType 0.
+fn main_image(tiff: &Tiff, ifd0: &Ifd) -> Result<Option<Ifd>> {
+    let is_main = |ifd: &Ifd| -> Result<bool> {
+        Ok(tiff.uint_or(ifd, NEW_SUBFILE_TYPE, 0)? == 0 && ifd.has(IMAGE_WIDTH))
+    };
+    if is_main(ifd0)? {
+        return Ok(Some(ifd0.clone()));
+    }
+    for offset in tiff.get(ifd0, SUB_IFDS)?.unwrap_or_default() {
+        let sub = tiff.ifd(offset as usize)?;
+        if is_main(&sub)? {
+            return Ok(Some(sub));
+        }
+    }
+    Ok(None)
+}
+
+/// The 2x2 colour filter. shortcut: Bayer only; X-Trans (6x6) and four-colour CFAs error
+/// until a decoder for them lands.
+fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<[u8; 4]> {
+    let dim = tiff.get(raw, CFA_REPEAT_PATTERN_DIM)?.unwrap_or_default();
+    if dim != [2.0, 2.0] || tiff.uint_or(raw, CFA_LAYOUT, 1)? != 1 {
+        return Err("only 2x2 rectangular colour filters are supported".into());
+    }
+    let pattern = tiff
+        .bytes_of(raw, CFA_PATTERN)?
+        .ok_or("DNG lacks its CFAPattern")?;
+    let cfa: [u8; 4] = pattern
+        .try_into()
+        .map_err(|_| "DNG CFAPattern is not 2x2")?;
+    // A Bayer filter: one red, one blue, and greens on a diagonal.
+    let mut sorted = cfa;
+    sorted.sort_unstable();
+    let greens_diagonal = cfa[0] == 1 && cfa[3] == 1 || cfa[1] == 1 && cfa[2] == 1;
+    if sorted != [0, 1, 1, 2] || !greens_diagonal {
+        return Err(format!("CFA pattern {cfa:?} is not a Bayer filter").into());
+    }
+    Ok(cfa)
+}
+
+/// shortcut: no opcode is applied. Optional ones (flag bit 0) may be skipped, as the DNG
+/// specification allows; a required one (a gain map, a lens warp) is refused rather than
+/// developed wrongly. Implement GainMap and WarpRectilinear for phone and lens-corrected DNGs.
+fn refuse_required_opcodes(tiff: &Tiff, raw: &Ifd) -> Result<()> {
+    for (n, tag) in OPCODE_LISTS.into_iter().enumerate() {
+        let Some(list) = tiff.bytes_of(raw, tag)? else {
+            continue;
+        };
+        // Opcode lists are big-endian whatever the file's byte order.
+        let word = |at: usize| -> Result<u32> {
+            at.checked_add(4)
+                .and_then(|end| list.get(at..end))
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or_else(|| format!("DNG OpcodeList{} is truncated", n + 1).into())
+        };
+        // Each opcode takes at least 16 bytes, so a crafted count runs out of list quickly.
+        let mut at = 4;
+        for _ in 0..word(0)? {
+            let (id, flags, len) = (word(at)?, word(at + 8)?, word(at + 12)?);
+            if flags & 1 == 0 {
+                return Err(format!(
+                    "DNG OpcodeList{} has required opcode {id}, which is not supported",
+                    n + 1
+                )
+                .into());
+            }
+            at = at.saturating_add(16).saturating_add(len as usize);
+        }
+        if at > list.len() {
+            return Err(format!("DNG OpcodeList{} is truncated", n + 1).into());
+        }
+    }
+    Ok(())
+}
+
+fn default_crop(tiff: &Tiff, raw: &Ifd, area: Rect) -> Result<Rect> {
+    let full = (0, 0, area.2, area.3);
+    // Each tag has its own default: the origin (0, 0), the size the whole area.
+    let origin = tiff.get(raw, DEFAULT_CROP_ORIGIN)?.unwrap_or(vec![0.0; 2]);
+    let size = tiff
+        .get(raw, DEFAULT_CROP_SIZE)?
+        .unwrap_or(vec![f64::from(area.2), f64::from(area.3)]);
+    if origin.len() != 2 || size.len() != 2 {
+        return Ok(full);
+    }
+    let [x, y, w, h] = [origin[0], origin[1], size[0], size[1]].map(|v| v.max(0.0).round() as u32);
+    Ok(geometry::default_crop(area.2, area.3, x, y, w, h).unwrap_or(full))
+}
+
+/// `values` as one per sample: one value is shared, `cpp` values are taken, absence is
+/// `default`.
+fn per_sample(values: Option<Vec<f64>>, cpp: usize, default: f32) -> Result<[f32; 3]> {
+    match values.as_deref() {
+        None | Some([]) => Ok([default; 3]),
+        Some(&[v]) => Ok([v as f32; 3]),
+        // Only three samples reach here: one is the arm above.
+        Some(v) if v.len() == cpp => Ok(std::array::from_fn(|s| v[s] as f32)),
+        Some(v) => Err(format!("DNG level lists {} values for {cpp} samples", v.len()).into()),
+    }
+}
+
+fn black_levels(tiff: &Tiff, raw: &Ifd, cpp: usize, area: Rect) -> Result<Black> {
+    let dim = tiff.get(raw, BLACK_LEVEL_REPEAT_DIM)?.unwrap_or_default();
+    let repeat = match dim[..] {
+        [r, c] if r >= 1.0 && c >= 1.0 => (r as usize, c as usize),
+        _ => (1, 1),
+    };
+    let n = repeat.0.saturating_mul(repeat.1).saturating_mul(cpp);
+    let levels: Vec<f32> = match tiff.get(raw, BLACK_LEVEL)? {
+        None => vec![0.0; cpp],
+        Some(v) if v.len() == n => v.iter().map(|&x| x as f32).collect(),
+        Some(v) if v.len() == 1 => vec![v[0] as f32; cpp],
+        Some(v) => {
+            return Err(
+                format!("DNG lists {} black levels where {n} were expected", v.len()).into(),
+            );
+        }
+    };
+    let repeat = if levels.len() == n { repeat } else { (1, 1) };
+    let deltas = |tag, len: u32| -> Result<Vec<f32>> {
+        Ok(match tiff.get(raw, tag)? {
+            Some(v) if v.len() == len as usize => v.iter().map(|&x| x as f32).collect(),
+            _ => Vec::new(),
+        })
+    };
+    Ok(Black {
+        repeat,
+        levels,
+        rows: deltas(BLACK_LEVEL_DELTA_V, area.3)?,
+        cols: deltas(BLACK_LEVEL_DELTA_H, area.2)?,
+    })
+}
+
+type Matrix = [[f32; 3]; 3];
+
+fn matrix(values: &[f64]) -> Option<Matrix> {
+    (values.len() == 9)
+        .then(|| std::array::from_fn(|r| std::array::from_fn(|c| values[r * 3 + c] as f32)))
+}
+
+/// XYZ (D65) to camera, and the camera neutral. The matrix calibrated under D65 is taken
+/// when there is one, as the developers rawler and dcraw do; otherwise the first, adapted
+/// to D65. A lone matrix with no illuminant is read as D65's (Adobe's linear DNG exports).
+/// shortcut: no interpolation between the two matrices by the shot's colour temperature,
+/// and ForwardMatrix is unused; add both for colour-critical work.
+fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3])> {
+    let mut found = Vec::new();
+    for i in 0..2 {
+        if let Some(m) = tiff.get(ifd0, COLOR_MATRIX[i])?.as_deref().and_then(matrix) {
+            let illuminant = tiff.uint_or(ifd0, CALIBRATION_ILLUMINANT[i], 0)?;
+            let calibration = tiff
+                .get(ifd0, CAMERA_CALIBRATION[i])?
+                .as_deref()
+                .and_then(matrix);
+            found.push((illuminant, m, calibration));
+        }
+    }
+    let chosen = found
+        .iter()
+        .find(|(i, ..)| *i == 21)
+        .or_else(|| {
+            found
+                .iter()
+                .find(|(i, ..)| crate::color::white_of(*i).is_some())
+        })
+        .or(found.first());
+    let xyz_to_cam = chosen.map(|&(illuminant, m, calibration)| {
+        let balance = tiff
+            .get(ifd0, ANALOG_BALANCE)
+            .ok()
+            .flatten()
+            .filter(|v| v.len() == 3)
+            .map_or([1.0; 3], |v| [v[0] as f32, v[1] as f32, v[2] as f32]);
+        let ab: Matrix =
+            std::array::from_fn(|r| std::array::from_fn(|c| if r == c { balance[r] } else { 0.0 }));
+        let cc = calibration.unwrap_or(crate::color::IDENTITY);
+        let m = crate::color::mul(&crate::color::mul(&ab, &cc), &m);
+        crate::color::adapt_to_d65(&m, illuminant)
+    });
+    let neutral = match tiff.get(ifd0, AS_SHOT_NEUTRAL)? {
+        Some(v) if v.len() == 3 && v.iter().all(|&x| x > 0.0) => {
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        }
+        _ => match (tiff.get(ifd0, AS_SHOT_WHITE_XY)?, xyz_to_cam) {
+            (Some(xy), Some(m)) if xy.len() == 2 && xy[1] > 0.0 => {
+                let (x, y) = (xy[0] as f32, xy[1] as f32);
+                let n = crate::color::apply(&m, [x / y, 1.0, (1.0 - x - y) / y]);
+                if n.iter().all(|&v| v > 0.0) {
+                    n
+                } else {
+                    [1.0; 3]
+                }
+            }
+            _ => [1.0; 3],
+        },
+    };
+    Ok((xyz_to_cam, neutral))
+}
+
+/// How the main image is cut up: tiles, or strips as full-width tiles.
+struct Layout {
+    tile_w: usize,
+    tile_h: usize,
+    across: usize,
+    down: usize,
+    offsets: Vec<f64>,
+    counts: Vec<f64>,
+}
+
+impl Layout {
+    /// The layout, refusing tiles of over `max_pixels` before anything is allocated for them.
+    fn of(tiff: &Tiff, raw: &Ifd, width: usize, height: usize, max_pixels: usize) -> Result<Self> {
+        let (tile_w, tile_h, offsets, counts) = match tiff.get(raw, TILE_OFFSETS)? {
+            Some(offsets) => (
+                tiff.uint(raw, TILE_WIDTH)? as usize,
+                tiff.uint(raw, TILE_LENGTH)? as usize,
+                offsets,
+                tiff.need(raw, TILE_BYTE_COUNTS)?,
+            ),
+            None => {
+                let rows = tiff.uint_or(raw, ROWS_PER_STRIP, u32::MAX)? as usize;
+                (
+                    width,
+                    rows.min(height),
+                    tiff.need(raw, STRIP_OFFSETS)?,
+                    tiff.need(raw, STRIP_BYTE_COUNTS)?,
+                )
+            }
+        };
+        if tile_w == 0 || tile_h == 0 {
+            return Err("DNG has a zero tile size".into());
+        }
+        if tile_w
+            .checked_mul(tile_h)
+            .is_none_or(|pixels| pixels > max_pixels)
+        {
+            return Err("DNG tile is too large".into());
+        }
+        let across = width.div_ceil(tile_w);
+        let down = height.div_ceil(tile_h);
+        if offsets.len() < across * down || counts.len() < across * down {
+            return Err("DNG lists fewer tiles than its size needs".into());
+        }
+        Ok(Self {
+            tile_w,
+            tile_h,
+            across,
+            down,
+            offsets,
+            counts,
+        })
+    }
+
+    /// Tile `t`'s position, and the rows and samples per row of it inside the image.
+    fn place(
+        &self,
+        t: usize,
+        width: usize,
+        height: usize,
+        cpp: usize,
+    ) -> (usize, usize, usize, usize) {
+        let (x0, y0) = (t % self.across * self.tile_w, t / self.across * self.tile_h);
+        let rows = self.tile_h.min(height - y0);
+        let cols = self.tile_w.min(width - x0) * cpp;
+        (x0, y0, rows, cols)
+    }
+}
+
+/// Decode every tile (or strip) into one interleaved buffer of stored sample values.
+#[allow(clippy::too_many_arguments)]
+fn read_tiles(
+    tiff: &Tiff,
+    layout: &Layout,
+    width: usize,
+    height: usize,
+    cpp: usize,
+    compression: u32,
+    bits: u32,
+    photometric: u32,
+) -> Result<Vec<u16>> {
+    let total = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(cpp))
+        .ok_or("DNG is too large")?;
+    let mut data = vec![0u16; total];
+    let row_len = layout.tile_w * cpp;
+    for t in 0..layout.across * layout.down {
+        let (start, len) = (layout.offsets[t] as usize, layout.counts[t] as usize);
+        let tile = start
+            .checked_add(len)
+            .and_then(|end| tiff.bytes.get(start..end))
+            .ok_or("DNG tile lies outside the file")?;
+        let (x0, y0, rows, cols) = layout.place(t, width, height, cpp);
+        let (samples, src_stride) = match compression {
+            UNCOMPRESSED => (unpack(tile, row_len, rows, bits, tiff.little)?, row_len),
+            LOSSLESS_JPEG => {
+                // A tile's lossless stream is its samples in row order, however the encoder
+                // split them into JPEG rows and components. A last strip may hold only the
+                // rows left in the image.
+                let full = row_len * layout.tile_h;
+                (jpeg::decode_lossless(tile, row_len * rows..=full)?, row_len)
+            }
+            LOSSY_JPEG if photometric == LINEAR_RAW && cpp == 3 && bits == 8 => {
+                jpeg::decode_baseline(tile, layout.tile_w, layout.tile_h)?
+            }
+            c => return Err(format!("DNG compression {c} is not supported").into()),
+        };
+        let offset = (y0 * width + x0) * cpp;
+        if !tiles::copy_rows(
+            &samples,
+            src_stride,
+            &mut data,
+            offset,
+            width * cpp,
+            rows,
+            cols,
+        ) {
+            return Err("DNG tile decoded smaller than its declared size".into());
+        }
+    }
+    Ok(data)
+}
+
+/// `rows` uncompressed rows of `row_len` samples: bytes as they are, 16-bit words in the
+/// file's byte order, and other depths bit-packed most significant first.
+fn unpack(tile: &[u8], row_len: usize, rows: usize, bits: u32, little: bool) -> Result<Vec<u16>> {
+    let row_bytes = geometry::row_bytes(row_len, bits as usize).ok_or("DNG row is too long")?;
+    let short = "uncompressed DNG tile is shorter than its rows";
+    let bytes = row_bytes
+        .checked_mul(rows)
+        .and_then(|n| tile.get(..n))
+        .ok_or(short)?;
+    Ok(match bits {
+        8 => bytes.iter().map(|&b| u16::from(b)).collect(),
+        16 if little => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_le_bytes(b))
+            .collect(),
+        16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_be_bytes(b))
+            .collect(),
+        _ => packed::unpack(bytes, row_bytes, rows, row_len, bits).ok_or(short)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode;
+    use crate::jpeg::tests::encode;
+    use googletest::prelude::*;
+    use rstest::rstest;
+
+    /// One directory entry to write: tag, TIFF type and values (bytes for BYTE/UNDEFINED,
+    /// numerator-denominator pairs for RATIONAL).
+    struct Field(u16, u16, Vec<u32>);
+
+    /// A one-directory DNG in either byte order with `tiles` appended and pointed at by
+    /// tile (or strip) offsets and byte counts. The caller supplies every other tag.
+    fn build(mut fields: Vec<Field>, tiles: &[Vec<u8>], tiled: bool, little: bool) -> Vec<u8> {
+        let (offsets, counts) = if tiled {
+            (TILE_OFFSETS, TILE_BYTE_COUNTS)
+        } else {
+            (STRIP_OFFSETS, STRIP_BYTE_COUNTS)
+        };
+        fields.push(Field(DNG_VERSION, 1, vec![1, 4, 0, 0]));
+        fields.push(Field(offsets, 4, vec![0; tiles.len()]));
+        fields.push(Field(
+            counts,
+            4,
+            tiles.iter().map(|t| t.len() as u32).collect(),
+        ));
+        fields.sort_by_key(|f| f.0);
+        let word = |v: u32, width: usize| -> Vec<u8> {
+            let b = if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            if little {
+                b[..width].to_vec()
+            } else {
+                b[4 - width..].to_vec()
+            }
+        };
+        let encode = |f: &Field| -> Vec<u8> {
+            let width = match f.1 {
+                1 | 7 => 1,
+                3 => 2,
+                _ => 4,
+            };
+            f.2.iter().flat_map(|&v| word(v, width)).collect()
+        };
+        let mut at = 8 + 2 + 12 * fields.len() + 4;
+        let mut extra: Vec<u8> = Vec::new();
+        let places: Vec<Option<usize>> = fields
+            .iter()
+            .map(|f| {
+                let bytes = encode(f);
+                (bytes.len() > 4).then(|| {
+                    let place = at + extra.len();
+                    extra.extend(&bytes);
+                    place
+                })
+            })
+            .collect();
+        at += extra.len();
+        let mut tile_at = Vec::new();
+        for t in tiles {
+            tile_at.push(at as u32);
+            at += t.len();
+        }
+        let index = fields.iter().position(|f| f.0 == offsets).unwrap();
+        fields[index].2 = tile_at;
+        // Re-encode the offsets now that they are known; their place is unchanged.
+        let mut extra = Vec::new();
+        for f in &fields {
+            let bytes = encode(f);
+            if bytes.len() > 4 {
+                extra.extend(bytes);
+            }
+        }
+
+        let mut out = if little {
+            b"II".to_vec()
+        } else {
+            b"MM".to_vec()
+        };
+        out.extend(word(42, 2));
+        out.extend(word(8, 4));
+        out.extend(word(fields.len() as u32, 2));
+        for (f, place) in fields.iter().zip(&places) {
+            let count = if matches!(f.1, 5 | 10) {
+                f.2.len() / 2
+            } else {
+                f.2.len()
+            };
+            out.extend(word(u32::from(f.0), 2));
+            out.extend(word(u32::from(f.1), 2));
+            out.extend(word(count as u32, 4));
+            match place {
+                Some(p) => out.extend(word(*p as u32, 4)),
+                None => {
+                    let mut inline = encode(f);
+                    inline.resize(4, 0);
+                    out.extend(inline);
+                }
+            }
+        }
+        out.extend([0; 4]);
+        out.extend(extra);
+        tiles.iter().for_each(|t| out.extend(t));
+        out
+    }
+
+    fn image_fields(
+        width: u32,
+        height: u32,
+        bits: u32,
+        compression: u32,
+        photometric: u32,
+        cpp: u32,
+    ) -> Vec<Field> {
+        vec![
+            Field(NEW_SUBFILE_TYPE, 4, vec![0]),
+            Field(IMAGE_WIDTH, 4, vec![width]),
+            Field(IMAGE_LENGTH, 4, vec![height]),
+            Field(BITS_PER_SAMPLE, 3, vec![bits; cpp as usize]),
+            Field(COMPRESSION, 3, vec![compression]),
+            Field(PHOTOMETRIC, 3, vec![photometric]),
+            Field(SAMPLES_PER_PIXEL, 3, vec![cpp]),
+        ]
+    }
+
+    /// Bit-pack `samples` into rows of `row_len`, most significant bit first; 16-bit samples
+    /// in the file's byte order.
+    fn pack(samples: &[u16], row_len: usize, bits: u32, little: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for row in samples.chunks(row_len) {
+            if bits == 16 {
+                row.iter().for_each(|&s| {
+                    out.extend(if little {
+                        s.to_le_bytes()
+                    } else {
+                        s.to_be_bytes()
+                    })
+                });
+                continue;
+            }
+            let mut bytes = vec![0u8; (row_len * bits as usize).div_ceil(8)];
+            for (k, &s) in row.iter().enumerate() {
+                for b in 0..bits as usize {
+                    if s >> (bits as usize - 1 - b) & 1 == 1 {
+                        let at = k * bits as usize + b;
+                        bytes[at / 8] |= 0x80 >> (at % 8);
+                    }
+                }
+            }
+            out.extend(bytes);
+        }
+        out
+    }
+
+    /// A 6x4 colour-filter DNG of `bits`-bit samples, uncompressed in two strips of two rows.
+    fn cfa_dng(bits: u32, little: bool, extra: Vec<Field>) -> (Vec<u8>, Vec<u16>) {
+        let (w, h) = (6usize, 4usize);
+        let max = (1u32 << bits) - 1;
+        let samples: Vec<u16> = (0..w * h)
+            .map(|i| ((i as u32 * 37) % (max + 1)) as u16)
+            .collect();
+        let strips: Vec<Vec<u8>> = samples
+            .chunks(w * 2)
+            .map(|s| pack(s, w, bits, little))
+            .collect();
+        let mut fields = image_fields(w as u32, h as u32, bits, UNCOMPRESSED, CFA, 1);
+        // `extra` replaces these defaults where it has the same tag.
+        let defaults = [
+            Field(ROWS_PER_STRIP, 4, vec![2]),
+            Field(CFA_REPEAT_PATTERN_DIM, 3, vec![2, 2]),
+            Field(CFA_PATTERN, 1, vec![0, 1, 1, 2]),
+        ];
+        fields.extend(
+            defaults
+                .into_iter()
+                .filter(|d| extra.iter().all(|e| e.0 != d.0)),
+        );
+        fields.extend(extra);
+        (build(fields, &strips, false, little), samples)
+    }
+
+    #[rstest]
+    fn uncompressed_cfa_reads_every_depth_in_both_byte_orders(
+        #[values(8, 10, 12, 14, 16)] bits: u32,
+        #[values(true, false)] little: bool,
+    ) {
+        let (bytes, samples) = cfa_dng(bits, little, vec![]);
+        let raw = decode(&bytes).unwrap();
+        assert_that!((raw.width, raw.height, raw.cpp), eq((6, 4, 1)));
+        assert_that!(raw.data, eq(&samples));
+        assert_that!(raw.cfa, some(eq([0, 1, 1, 2])));
+        assert_that!(raw.white, each(eq(((1u32 << bits) - 1) as f32)));
+    }
+
+    #[gtest]
+    fn areas_levels_colour_and_orientation_are_read() {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![
+                Field(ORIENTATION, 3, vec![6]),
+                Field(ACTIVE_AREA, 4, vec![0, 2, 4, 6]), // top, left, bottom, right: 4x4
+                Field(DEFAULT_CROP_ORIGIN, 5, vec![1, 1, 1, 1]),
+                Field(DEFAULT_CROP_SIZE, 5, vec![2, 1, 3, 1]),
+                Field(BLACK_LEVEL_REPEAT_DIM, 3, vec![2, 2]),
+                Field(BLACK_LEVEL, 3, vec![10, 20, 30, 40]),
+                Field(BLACK_LEVEL_DELTA_V, 5, vec![0, 1, 1, 1, 2, 1, 3, 1]),
+                Field(WHITE_LEVEL, 3, vec![4000]),
+                Field(CALIBRATION_ILLUMINANT[0], 3, vec![17]),
+                Field(CALIBRATION_ILLUMINANT[1], 3, vec![21]),
+                Field(
+                    COLOR_MATRIX[0],
+                    10,
+                    [1, 0, 0, 0, 1, 0, 0, 0, 1]
+                        .iter()
+                        .flat_map(|&v| [v, 1])
+                        .collect(),
+                ),
+                Field(
+                    COLOR_MATRIX[1],
+                    10,
+                    [2, 0, 0, 0, 2, 0, 0, 0, 2]
+                        .iter()
+                        .flat_map(|&v| [v, 1])
+                        .collect(),
+                ),
+                Field(AS_SHOT_NEUTRAL, 5, vec![1, 2, 1, 1, 1, 4]),
+            ],
+        );
+        let raw = decode(&bytes).unwrap();
+        expect_that!(raw.orientation, eq(6));
+        expect_that!(raw.active_area, eq((2, 0, 4, 4)));
+        expect_that!(raw.crop, eq((1, 1, 2, 3)));
+        expect_that!(raw.white, each(eq(4000.0)));
+        // Pattern (row 1, column 0) is 30; row 3 adds a delta of 3.
+        expect_that!(raw.black.at(3, 0, 0, 1), eq(33.0));
+        expect_that!(raw.black.at(0, 1, 0, 1), eq(20.0));
+        // The D65 matrix is chosen over illuminant A's.
+        expect_that!(
+            raw.xyz_to_cam,
+            some(eq([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]))
+        );
+        expect_that!(raw.neutral, eq([0.5, 1.0, 0.25]));
+        let image = raw.develop().unwrap();
+        expect_that!((image.width, image.height), eq((2, 3)));
+    }
+
+    /// A `width` x `height` linear DNG in `tile` x `tile` 8-bit lossless-JPEG tiles (or
+    /// full-width strips of `tile` rows), sample (x, y, c) holding `(y * width + x) * 3 + c`.
+    fn linear_dng(
+        width: usize,
+        height: usize,
+        tile: usize,
+        strips: bool,
+        extra: Vec<Field>,
+    ) -> Vec<u8> {
+        let tile_w = if strips { width } else { tile };
+        let mut tiles = Vec::new();
+        for ty in 0..height.div_ceil(tile) {
+            for tx in 0..width.div_ceil(tile_w) {
+                let mut samples = vec![0u16; tile_w * tile * 3];
+                for (i, s) in samples.iter_mut().enumerate() {
+                    let (x, y, c) = (
+                        tx * tile_w + i / 3 % tile_w,
+                        ty * tile + i / 3 / tile_w,
+                        i % 3,
+                    );
+                    if x < width && y < height {
+                        *s = ((y * width + x) * 3 + c) as u16;
+                    }
+                }
+                tiles.push(encode(&samples, tile_w, 3, 8, 1));
+            }
+        }
+        let mut fields = image_fields(width as u32, height as u32, 8, LOSSLESS_JPEG, LINEAR_RAW, 3);
+        if strips {
+            fields.push(Field(ROWS_PER_STRIP, 4, vec![tile as u32]));
+        } else {
+            fields.extend([
+                Field(TILE_WIDTH, 4, vec![tile as u32]),
+                Field(TILE_LENGTH, 4, vec![tile as u32]),
+            ]);
+        }
+        fields.extend(extra);
+        build(fields, &tiles, !strips, true)
+    }
+
+    #[rstest]
+    fn lossless_linear_tiles_and_strips_are_stitched_and_clipped(
+        #[values(false, true)] strips: bool,
+        #[values(false, true)] with_table: bool,
+    ) {
+        // 5x3 in 2x2 tiles: a 3x2 grid whose last column and row are clipped. As strips,
+        // two of two rows, the second cut short by the image's last row.
+        let table = if with_table {
+            vec![Field(
+                LINEARIZATION_TABLE,
+                3,
+                (0..256).map(|v| v * 2).collect(),
+            )]
+        } else {
+            vec![]
+        };
+        let mut bytes = linear_dng(5, 3, 2, strips, table);
+        let raw = decode(&bytes).unwrap();
+        let scale = if with_table { 2 } else { 1 };
+        let expected: Vec<u16> = (0..45).map(|v| v * scale).collect();
+        assert_that!(
+            (raw.width, raw.height, raw.cpp, raw.cfa),
+            eq((5, 3, 3, None))
+        );
+        assert_that!(raw.data, eq(&expected));
+        // White is the table's top without a WhiteLevel tag, else 8 bits' maximum.
+        assert_that!(raw.white[0], eq(if with_table { 510.0 } else { 255.0 }));
+        // A tile cut short of its declared length is an error, not a panic.
+        bytes.truncate(bytes.len() - 20);
+        assert!(decode(&bytes).is_err());
+    }
+
+    #[gtest]
+    fn a_lossy_linear_tile_decodes() {
+        let jpeg = include_bytes!("../testdata/grey16.jpg").to_vec();
+        let mut fields = image_fields(16, 16, 8, LOSSY_JPEG, LINEAR_RAW, 3);
+        fields.extend([
+            Field(TILE_WIDTH, 4, vec![16]),
+            Field(TILE_LENGTH, 4, vec![16]),
+        ]);
+        let raw = decode(&build(fields, &[jpeg], true, true)).unwrap();
+        expect_that!(raw.data.len(), eq(16 * 16 * 3));
+        expect_that!(raw.data.iter().all(|&v| v.abs_diff(128) <= 4), eq(true));
+    }
+
+    #[rstest]
+    #[case::not_a_dng(vec![], "DNGVersion")]
+    #[case::zero_tile(vec![(TILE_WIDTH, 0)], "zero tile size")]
+    #[case::deflate(vec![(COMPRESSION, 8)], "compression 8")]
+    #[case::float(vec![(SAMPLE_FORMAT, 3)], "floating-point")]
+    #[case::cmyk(vec![(PHOTOMETRIC, 5)], "photometric 5")]
+    #[case::planar(vec![(PLANAR_CONFIGURATION, 2)], "planar")]
+    #[case::no_width(vec![(IMAGE_WIDTH, 0)], "unsupported size")]
+    #[case::no_height(vec![(IMAGE_LENGTH, 0)], "unsupported size")]
+    #[case::preview_only(vec![(NEW_SUBFILE_TYPE, 1)], "full-resolution")]
+    fn unsupported_and_malformed_files_are_refused(
+        #[case] changes: Vec<(u16, u32)>,
+        #[case] message: &str,
+    ) {
+        let mut fields = image_fields(4, 4, 8, UNCOMPRESSED, LINEAR_RAW, 3);
+        fields.extend([
+            Field(TILE_WIDTH, 4, vec![4]),
+            Field(TILE_LENGTH, 4, vec![4]),
+        ]);
+        for (tag, value) in &changes {
+            match fields.iter_mut().find(|f| f.0 == *tag) {
+                Some(f) => f.2 = vec![*value],
+                None => fields.push(Field(*tag, 3, vec![*value])),
+            }
+        }
+        let mut bytes = build(fields, &[vec![0; 48]], true, true);
+        if message == "DNGVersion" {
+            // Turn the DNGVersion entry into an unknown private tag.
+            let at = bytes
+                .windows(4)
+                .position(|w| w == [0x12, 0xC6, 1, 0])
+                .unwrap();
+            bytes[at..at + 2].copy_from_slice(&0xC6FFu16.to_le_bytes());
+        }
+        let err = decode(&bytes).unwrap_err();
+        assert_that!(err.to_string(), contains_substring(message));
+    }
+
+    #[gtest]
+    fn limits_hold_before_allocating() {
+        // 5x3 is 15 pixels: taken at a limit of 15, refused at 14.
+        let bytes = linear_dng(5, 3, 3, true, vec![]);
+        expect_that!(decode_within(&bytes, 15), ok(anything()));
+        expect_that!(
+            decode_within(&bytes, 14),
+            err(displays_as(contains_substring("unsupported size")))
+        );
+        // A 3x3 tile (9 pixels) over a limit of 8, the image itself (5x1) under it.
+        let bytes = linear_dng(5, 1, 3, false, vec![]);
+        expect_that!(
+            decode_within(&bytes, 8),
+            err(displays_as(contains_substring("tile is too large")))
+        );
+    }
+
+    /// Rationals for `values`, as numerator-denominator pairs over `denominator`.
+    fn ratios(values: &[u32], denominator: u32) -> Vec<u32> {
+        values.iter().flat_map(|&v| [v, denominator]).collect()
+    }
+
+    /// The identity colour matrix, calibrated under D65.
+    fn d65_identity() -> Vec<Field> {
+        vec![
+            Field(CALIBRATION_ILLUMINANT[0], 3, vec![21]),
+            Field(COLOR_MATRIX[0], 10, ratios(&[1, 0, 0, 0, 1, 0, 0, 0, 1], 1)),
+        ]
+    }
+
+    /// Set the count of a little-endian file's `tag` entry, leaving its values where they are.
+    fn set_count(bytes: &mut [u8], tag: u16, count: u32) {
+        let entries = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        let at = (0..entries)
+            .map(|i| 10 + 12 * i)
+            .find(|&at| bytes[at..at + 2] == tag.to_le_bytes())
+            .unwrap();
+        bytes[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+    }
+
+    #[gtest]
+    fn linear_levels_and_colour_are_read_per_sample() {
+        let bytes = linear_dng(
+            5,
+            3,
+            2,
+            false,
+            [
+                Field(BLACK_LEVEL_REPEAT_DIM, 3, vec![1, 2]),
+                Field(BLACK_LEVEL, 3, vec![1, 2, 3, 4, 5, 6]),
+                Field(BLACK_LEVEL_DELTA_H, 5, ratios(&[0, 10, 20, 30, 40], 1)),
+                // Two deltas for three rows: ignored.
+                Field(BLACK_LEVEL_DELTA_V, 5, ratios(&[7, 7], 1)),
+                Field(WHITE_LEVEL, 3, vec![200, 210, 220]),
+                Field(ANALOG_BALANCE, 5, ratios(&[2, 1, 1], 1)),
+            ]
+            .into_iter()
+            .chain(d65_identity())
+            .collect(),
+        );
+        let raw = decode(&bytes).unwrap();
+        // Column 1, sample 2: pattern entry (0, 1)'s third level, 6, plus column 1's delta.
+        expect_that!(raw.black.at(0, 1, 2, 3), eq(16.0));
+        expect_that!(raw.black.at(2, 0, 1, 3), eq(2.0));
+        expect_that!(raw.black.rows.is_empty(), eq(true));
+        expect_that!(raw.white, eq([200.0, 210.0, 220.0]));
+        // AnalogBalance times the colour matrix.
+        expect_that!(
+            raw.xyz_to_cam,
+            some(eq([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
+        );
+    }
+
+    #[rstest]
+    #[case::one_level_for_the_whole_pattern(vec![64], Some(64.0))]
+    #[case::two_levels_for_four(vec![64, 65], None)]
+    #[case::none_at_all(vec![], None)]
+    fn black_level_lists_must_match_their_pattern(
+        #[case] levels: Vec<u32>,
+        #[case] expected: Option<f32>,
+        #[values(vec![2, 2], vec![0, 2])] dim: Vec<u32>,
+    ) {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![
+                Field(BLACK_LEVEL_REPEAT_DIM, 3, dim),
+                Field(BLACK_LEVEL, 3, levels),
+            ],
+        );
+        match expected {
+            Some(level) => assert_that!(decode(&bytes).unwrap().black.at(1, 1, 0, 1), eq(level)),
+            None => assert_that!(
+                decode(&bytes).unwrap_err().to_string(),
+                contains_substring("black levels")
+            ),
+        }
+    }
+
+    #[test]
+    fn white_levels_must_be_one_or_one_per_sample() {
+        let bytes = linear_dng(5, 3, 2, false, vec![Field(WHITE_LEVEL, 3, vec![200, 210])]);
+        let err = decode(&bytes).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("level lists"));
+    }
+
+    #[gtest]
+    fn malformed_areas_and_crops_fall_back_to_the_whole_image() {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![
+                Field(ACTIVE_AREA, 4, vec![0, 2]),
+                Field(DEFAULT_CROP_ORIGIN, 5, ratios(&[1, 1], 1)),
+                Field(DEFAULT_CROP_SIZE, 5, ratios(&[2], 1)),
+            ],
+        );
+        let raw = decode(&bytes).unwrap();
+        expect_that!(raw.active_area, eq((0, 0, 6, 4)));
+        expect_that!(raw.crop, eq((0, 0, 6, 4)));
+    }
+
+    #[test]
+    fn a_crop_size_without_an_origin_starts_at_the_corner() {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![Field(DEFAULT_CROP_SIZE, 5, ratios(&[4, 3], 1))],
+        );
+        assert_that!(decode(&bytes).unwrap().crop, eq((0, 0, 4, 3)));
+    }
+
+    /// An opcode list's bytes: a 4-byte GainMap (opcode 9) per flag, big-endian.
+    fn opcode_list(flags: &[u32]) -> Vec<u32> {
+        let mut words = vec![flags.len() as u32];
+        for &f in flags {
+            words.extend([9, 0x0103_0000, f, 4, 0]);
+        }
+        words
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .map(u32::from)
+            .collect()
+    }
+
+    #[rstest]
+    #[case::all_optional(opcode_list(&[1, 3]), None)]
+    #[case::one_required(opcode_list(&[1, 2]), Some("required opcode 9"))]
+    #[case::cut_short(opcode_list(&[1])[..20].to_vec(), Some("truncated"))]
+    fn required_opcodes_are_refused_and_optional_ones_skipped(
+        #[values(0, 1, 2)] list: usize,
+        #[case] bytes: Vec<u32>,
+        #[case] refusal: Option<&str>,
+    ) {
+        let (dng, _) = cfa_dng(12, true, vec![Field(OPCODE_LISTS[list], 7, bytes)]);
+        match refusal {
+            None => assert!(decode(&dng).is_ok()),
+            Some(message) => {
+                let err = decode(&dng).unwrap_err().to_string();
+                assert_that!(err, contains_substring(message));
+                assert_that!(err, contains_substring(format!("OpcodeList{}", list + 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn planar_configuration_is_moot_for_one_sample() {
+        let (bytes, _) = cfa_dng(12, true, vec![Field(PLANAR_CONFIGURATION, 3, vec![2])]);
+        assert!(decode(&bytes).is_ok());
+    }
+
+    #[rstest]
+    #[case::rggb([0, 1, 1, 2], true)]
+    #[case::bggr([2, 1, 1, 0], true)]
+    #[case::grbg([1, 0, 2, 1], true)]
+    #[case::gbrg([1, 2, 0, 1], true)]
+    #[case::greens_in_a_row([1, 1, 0, 2], false)]
+    #[case::greens_in_a_column([1, 0, 1, 2], false)]
+    #[case::two_reds([1, 0, 0, 1], false)]
+    fn only_bayer_filters_are_taken(#[case] pattern: [u8; 4], #[case] bayer: bool) {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![Field(CFA_PATTERN, 1, pattern.map(u32::from).to_vec())],
+        );
+        match decode(&bytes) {
+            Ok(raw) => assert_that!((bayer, raw.cfa), eq((true, Some(pattern)))),
+            Err(e) => {
+                assert!(!bayer, "{pattern:?}: {e}");
+                assert_that!(e.to_string(), contains_substring("not a Bayer"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_rectangular_filter_layout_is_refused() {
+        let (bytes, _) = cfa_dng(12, true, vec![Field(CFA_LAYOUT, 3, vec![2])]);
+        let err = decode(&bytes).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("2x2 rectangular"));
+    }
+
+    #[rstest]
+    #[case::as_shot_neutral(Field(AS_SHOT_NEUTRAL, 5, ratios(&[1, 2, 4], 4)), [0.25, 0.5, 1.0])]
+    #[case::a_zero_neutral(Field(AS_SHOT_NEUTRAL, 5, ratios(&[0, 1, 1], 1)), [1.0; 3])]
+    #[case::d65_white(Field(AS_SHOT_WHITE_XY, 5, ratios(&[3127, 3290], 10_000)), [0.950_456, 1.0, 1.089_058])]
+    #[case::white_without_blue(Field(AS_SHOT_WHITE_XY, 5, ratios(&[1, 1], 2)), [1.0; 3])]
+    fn the_neutral_comes_from_the_shot(#[case] field: Field, #[case] expected: [f32; 3]) {
+        let mut extra = d65_identity();
+        extra.push(field);
+        let raw = decode(&cfa_dng(12, true, extra).0).unwrap();
+        for (got, want) in raw.neutral.iter().zip(expected) {
+            assert_that!(*got, near(want, 1e-4));
+        }
+    }
+
+    #[test]
+    fn a_white_of_no_luminance_is_ignored() {
+        // With every matrix entry positive, x / 0 would reach the camera as an infinite but
+        // positive neutral.
+        let raw = decode(
+            &cfa_dng(
+                12,
+                true,
+                vec![
+                    Field(CALIBRATION_ILLUMINANT[0], 3, vec![21]),
+                    Field(COLOR_MATRIX[0], 10, ratios(&[1; 9], 1)),
+                    Field(AS_SHOT_WHITE_XY, 5, vec![3, 10, 0, 1]),
+                ],
+            )
+            .0,
+        )
+        .unwrap();
+        assert_that!(raw.neutral, eq([1.0; 3]));
+    }
+
+    #[rstest]
+    #[case::offsets(TILE_OFFSETS)]
+    #[case::byte_counts(TILE_BYTE_COUNTS)]
+    fn every_tile_must_be_listed(#[case] tag: u16) {
+        // 5x3 in 2x2 tiles needs six.
+        let mut bytes = linear_dng(5, 3, 2, false, vec![]);
+        set_count(&mut bytes, tag, 5);
+        let err = decode(&bytes).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("fewer tiles"));
+    }
+
+    /// A 5x7 linear DNG in lossless strips of four rows, the last encoding `last_rows`.
+    fn short_last_strip(last_rows: usize) -> (Vec<u8>, Vec<u16>) {
+        let samples: Vec<u16> = (0..105).collect();
+        let strips = [
+            encode(&samples[..60], 5, 3, 8, 1),
+            encode(&samples[60..60 + 15 * last_rows], 5, 3, 8, 1),
+        ];
+        let mut fields = image_fields(5, 7, 8, LOSSLESS_JPEG, LINEAR_RAW, 3);
+        fields.push(Field(ROWS_PER_STRIP, 4, vec![4]));
+        (build(fields, &strips, false, true), samples)
+    }
+
+    #[gtest]
+    fn a_last_strip_may_hold_only_the_rows_left() {
+        let (bytes, samples) = short_last_strip(3);
+        expect_that!(decode(&bytes).map(|r| r.data), ok(eq(&samples)));
+        // A row short of the three left: refused by the stream's sample count.
+        let (bytes, _) = short_last_strip(2);
+        expect_that!(
+            decode(&bytes),
+            err(displays_as(contains_substring("lossless JPEG holds")))
+        );
+    }
+
+    #[rstest]
+    #[case::colour_filter(CFA, 1)]
+    #[case::monochrome(LINEAR_RAW, 1)]
+    fn lossy_tiles_are_only_taken_for_linear_rgb(#[case] photometric: u32, #[case] cpp: u32) {
+        let jpeg = include_bytes!("../testdata/grey16.jpg").to_vec();
+        let mut fields = image_fields(16, 16, 8, LOSSY_JPEG, photometric, cpp);
+        fields.extend([
+            Field(TILE_WIDTH, 4, vec![16]),
+            Field(TILE_LENGTH, 4, vec![16]),
+        ]);
+        let err = decode(&build(fields, &[jpeg], true, true)).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("compression 34892"));
+    }
+
+    /// One small DNG per decoder path, for the fuzzer to start from.
+    pub(super) fn seed_files() -> Vec<(&'static str, Vec<u8>)> {
+        let jpeg = include_bytes!("../testdata/grey16.jpg").to_vec();
+        let mut lossy = image_fields(16, 16, 8, LOSSY_JPEG, LINEAR_RAW, 3);
+        lossy.extend([
+            Field(TILE_WIDTH, 4, vec![16]),
+            Field(TILE_LENGTH, 4, vec![16]),
+        ]);
+        let table = vec![Field(
+            LINEARIZATION_TABLE,
+            3,
+            (0..256).map(|v| v * 2).collect(),
+        )];
+        vec![
+            ("cfa_12bit_be_strips.dng", cfa_dng(12, false, vec![]).0),
+            (
+                "cfa_16bit_le_strips.dng",
+                cfa_dng(16, true, vec![Field(ACTIVE_AREA, 4, vec![0, 2, 4, 6])]).0,
+            ),
+            (
+                "linear_lossless_tiles.dng",
+                linear_dng(5, 3, 2, false, vec![]),
+            ),
+            (
+                "linear_lossless_strips_table.dng",
+                linear_dng(5, 3, 2, true, table),
+            ),
+            ("linear_lossy_tile.dng", build(lossy, &[jpeg], true, true)),
+        ]
+    }
+
+    #[test]
+    fn every_truncation_errors_or_decodes_without_panicking() {
+        for bytes in [
+            cfa_dng(12, false, vec![]).0,
+            linear_dng(5, 3, 2, false, vec![]),
+        ] {
+            for cut in 0..bytes.len() {
+                if let Ok(raw) = decode(&bytes[..cut]) {
+                    let _ = raw.develop();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod seeds {
+    /// Regenerate the DNG fuzz seeds: one file per decoder path. Run with
+    /// `FCS_RAW_SEEDS=../fuzz/seeds/dng cargo test -- --ignored write_fuzz_seeds`.
+    #[test]
+    #[ignore = "writes files"]
+    fn write_fuzz_seeds() {
+        let dir =
+            std::path::PathBuf::from(std::env::var_os("FCS_RAW_SEEDS").expect("FCS_RAW_SEEDS"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = super::tests::seed_files();
+        for (name, bytes) in files {
+            crate::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+}

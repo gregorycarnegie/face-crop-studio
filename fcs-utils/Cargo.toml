@@ -40,13 +40,17 @@ optional = true
 workspace = true
 optional = true
 
+[dependencies.fcs-raw]
+workspace = true
+optional = true
+
 [dependencies.libheif-rs]
 workspace = true
 optional = true
 
 [features]
 webcam = ["dep:nokhwa"]
-raw = ["dep:rawler"]
+raw = ["dep:rawler", "dep:fcs-raw"]
 heic = ["dep:libheif-rs"]
 
 [dev-dependencies]
