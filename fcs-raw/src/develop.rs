@@ -29,7 +29,9 @@ impl Raw {
         {
             return Err("RAW image is smaller than its active area".into());
         }
-        let mul = balance(self.neutral);
+        // BaselineExposure lifts (or lowers) the scene before anything clips.
+        let lift = self.exposure.exp2();
+        let mul = balance(self.neutral).map(|g| g * lift);
         // The active area's samples, linear, balanced and clipped at white so highlights
         // that clipped in one channel stay neutral instead of turning magenta.
         let level = |y: usize, x: usize, s: usize, gain: f32| -> f32 {
@@ -52,7 +54,7 @@ impl Raw {
                 .collect(),
             None => (0..ah)
                 .flat_map(|y| (0..aw).map(move |x| (y, x)))
-                .flat_map(|(y, x)| [level(y, x, 0, 1.0); 3])
+                .flat_map(|(y, x)| [level(y, x, 0, lift); 3])
                 .collect(),
         };
 
@@ -138,6 +140,7 @@ mod tests {
             hue_sat_map: None,
             look_table: None,
             tone_curve: None,
+            exposure: 0.0,
             orientation: 1,
         }
     }
@@ -164,6 +167,22 @@ mod tests {
             grey,
             elements_are![gt(&plain[1]), eq(&grey[0]), eq(&grey[0])]
         );
+    }
+
+    #[rstest]
+    #[case::colour(3, None)]
+    #[case::filter(1, Some([0, 1, 1, 2]))]
+    #[case::monochrome(1, None)]
+    fn one_ev_is_twice_the_light(#[case] cpp: usize, #[case] cfa: Option<[u8; 4]>) {
+        let at = |level: u16, exposure: f32| {
+            let mut r = raw(cpp, cfa, vec![level; 4 * cpp], 2, 2);
+            r.exposure = exposure;
+            r.develop().unwrap().pixels
+        };
+        assert_that!(at(180, 1.0), eq(&at(360, 0.0)));
+        assert_that!(at(360, -1.0), eq(&at(180, 0.0)));
+        // Lifted past white, it clips.
+        assert_that!(at(700, 1.0), each(eq(&255)));
     }
 
     #[test]

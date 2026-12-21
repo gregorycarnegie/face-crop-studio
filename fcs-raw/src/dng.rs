@@ -48,6 +48,8 @@ const PROFILE_HUE_SAT_MAP_DIMS: u16 = 50937;
 const PROFILE_HUE_SAT_MAP_DATA: [u16; 2] = [50938, 50939];
 const PROFILE_HUE_SAT_MAP_ENCODING: u16 = 51107;
 const PROFILE_TONE_CURVE: u16 = 50940;
+const BASELINE_EXPOSURE: u16 = 50730;
+const BASELINE_EXPOSURE_OFFSET: u16 = 51109;
 const PROFILE_LOOK_TABLE_DIMS: u16 = 50981;
 const PROFILE_LOOK_TABLE_DATA: u16 = 50982;
 const PROFILE_LOOK_TABLE_ENCODING: u16 = 51108;
@@ -97,6 +99,9 @@ pub struct Raw {
     pub look_table: Option<HueSatMap>,
     /// The colour profile's tone curve: linear (input, output) points from (0, 0) to (1, 1).
     pub tone_curve: Option<Vec<[f32; 2]>>,
+    /// The exposure to develop at, in EV: BaselineExposure plus the profile's
+    /// BaselineExposureOffset.
+    pub exposure: f32,
     /// EXIF orientation, 1 to 8.
     pub orientation: u16,
 }
@@ -207,6 +212,14 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else {
         look_and_tone(&tiff, &ifd0)?
     };
+    // Held to 16 EV either way: a crafted value would otherwise overflow the gain.
+    let ev = |tag| -> Result<f32> {
+        Ok(match tiff.get(&ifd0, tag)?.as_deref() {
+            Some(&[v, ..]) if v.is_finite() => v.clamp(-16.0, 16.0) as f32,
+            _ => 0.0,
+        })
+    };
+    let exposure = (ev(BASELINE_EXPOSURE)? + ev(BASELINE_EXPOSURE_OFFSET)?).clamp(-16.0, 16.0);
     let orientation = tiff.uint_or(&ifd0, ORIENTATION, 1)?;
     Ok(Raw {
         width: w,
@@ -223,6 +236,7 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         hue_sat_map,
         look_table,
         tone_curve,
+        exposure,
         orientation: if (1..=8).contains(&orientation) {
             orientation as u16
         } else {
@@ -479,10 +493,9 @@ fn positive(values: Option<Vec<f64>>) -> Option<[f32; 3]> {
 /// white to D65. The hue/saturation maps are blended alike, for develop to apply. A calibration under a non-standard illuminant is used only when there is no
 /// standard one, and is read as D65's (Adobe's linear DNG exports). A shot without either
 /// as-shot tag is read as lit by D65.
-/// shortcut: CameraCalibration is applied whatever its signature, DNG 1.6's third
-/// illuminant is unread, and BaselineExposure is not applied; check
-/// CameraCalibrationSignature, read IlluminantData, and lift by BaselineExposure when files
-/// need them.
+/// shortcut: CameraCalibration is applied whatever its signature, and DNG 1.6's third
+/// illuminant is unread; check CameraCalibrationSignature and read IlluminantData when
+/// files need them.
 fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3], Option<HueSatMap>)> {
     let read =
         |tag| -> Result<Option<Matrix>> { Ok(tiff.get(ifd0, tag)?.as_deref().and_then(matrix)) };
@@ -1496,6 +1509,35 @@ mod tests {
         );
         // A hue/saturation map's tags are not the look table's.
         expect_that!(raw.hue_sat_map, none());
+    }
+
+    /// An SRATIONAL tag of one value, `n / d`.
+    fn signed(tag: u16, n: i32, d: i32) -> Field {
+        Field(tag, 10, vec![n as u32, d as u32])
+    }
+
+    #[rstest]
+    #[case::none(vec![], 0.0)]
+    #[case::baseline(vec![signed(BASELINE_EXPOSURE, -3, 4)], -0.75)]
+    #[case::offset(vec![signed(BASELINE_EXPOSURE_OFFSET, 1, 2)], 0.5)]
+    #[case::both_add(vec![signed(BASELINE_EXPOSURE, 3, 2), signed(BASELINE_EXPOSURE_OFFSET, -1, 4)], 1.25)]
+    #[case::held_to_16_ev(vec![signed(BASELINE_EXPOSURE, 100, 1)], 16.0)]
+    #[case::the_sum_too(vec![signed(BASELINE_EXPOSURE, -12, 1), signed(BASELINE_EXPOSURE_OFFSET, -12, 1)], -16.0)]
+    #[case::no_value(vec![Field(BASELINE_EXPOSURE, 10, vec![])], 0.0)]
+    #[case::a_zero_denominator(vec![signed(BASELINE_EXPOSURE, 1, 0)], 0.0)]
+    fn baseline_exposure_is_read_with_its_offset(#[case] extra: Vec<Field>, #[case] ev: f32) {
+        assert_that!(
+            decode(&cfa_dng(12, true, extra).0).unwrap().exposure,
+            eq(ev)
+        );
+    }
+
+    #[test]
+    fn monochrome_images_take_baseline_exposure_too() {
+        let mut fields = image_fields(2, 2, 8, UNCOMPRESSED, LINEAR_RAW, 1);
+        fields.push(signed(BASELINE_EXPOSURE, 1, 1));
+        let raw = decode(&build(fields, &[vec![1, 2, 3, 4]], false, true)).unwrap();
+        assert_that!(raw.exposure, eq(1.0));
     }
 
     #[rstest]
