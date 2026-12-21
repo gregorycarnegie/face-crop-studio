@@ -17,14 +17,16 @@ DNG, colour-filter (Bayer) and linear (demosaiced) images:
   included, which rawler 0.8 refuses), and lossy-JPEG tiles, in tiles or strips;
 - linearization tables, black-level patterns with row and column deltas, white levels,
   the active area and the default crop;
-- colour matrices with their calibration illuminants, analog balance and camera
-  calibration, and the as-shot neutral or white point.
+- colour as chapter 6 of the DNG specification maps it: the two calibrations blended by
+  the shot's colour temperature, analog balance and camera calibration, forward matrices,
+  the profile's hue/saturation maps, look table and tone curve, the as-shot neutral or
+  white point, and the baseline exposure (highlights rolled off, not clipped, when it
+  lifts).
 
 Not yet: X-Trans and four-colour filters, floating-point and deflate DNGs, JPEG XL
 tiles, and opcodes (lens corrections and gain maps): each fails with an error that names
 it, never a wrong image. Opcodes marked optional are skipped, as the DNG specification
-allows. ForwardMatrix and interpolating between the two colour matrices by colour
-temperature are not used either.
+allows.
 
 ## How it is checked
 

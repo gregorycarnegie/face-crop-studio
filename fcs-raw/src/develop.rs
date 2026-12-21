@@ -29,14 +29,16 @@ impl Raw {
         {
             return Err("RAW image is smaller than its active area".into());
         }
+        let lift = self.exposure.exp2();
         let mul = balance(self.neutral);
         // The active area's samples, linear, balanced and clipped at white so highlights
-        // that clipped in one channel stay neutral instead of turning magenta.
+        // that clipped in one channel stay neutral instead of turning magenta, then exposed
+        // at BaselineExposure.
         let level = |y: usize, x: usize, s: usize, gain: f32| -> f32 {
             let v = f32::from(self.data[((ay + y) * self.width + ax + x) * cpp + s]);
             let black = self.black.at(y, x, s, cpp);
             let range = (self.white[s] - black).max(1.0);
-            ((v - black) / range * gain).clamp(0.0, 1.0)
+            exposed(((v - black) / range * gain).clamp(0.0, 1.0), lift)
         };
         let rgb: Vec<f32> = match self.cfa {
             Some(cfa) => {
@@ -57,6 +59,24 @@ impl Raw {
         };
 
         let to_srgb = color::srgb_from_camera(self.xyz_to_cam.as_ref());
+        // With a profile's hue/saturation map, look table or tone curve: camera to linear
+        // ProPhoto, each of them in that order, then sRGB.
+        let profiled =
+            self.hue_sat_map.is_some() || self.look_table.is_some() || self.tone_curve.is_some();
+        let tone = self.tone_curve.as_deref().map(color::tone_table);
+        let profile = |mut c: [f32; 3]| {
+            for map in [&self.hue_sat_map, &self.look_table].into_iter().flatten() {
+                c = map.apply(c);
+            }
+            match &tone {
+                Some(table) => color::rgb_tone(table, c),
+                None => c,
+            }
+        };
+        let lattice = profiled.then(|| color::Lattice::new(profile));
+        let to_prophoto = color::prophoto_from_srgb();
+        let into = color::mul(&to_prophoto, &to_srgb);
+        let back = color::inverse(&to_prophoto).unwrap_or(color::IDENTITY);
         let curve = color::srgb_curve();
         let top = (color::CURVE_SIZE - 1) as f32;
         let (cx, cy, cw, ch) = self.crop;
@@ -68,7 +88,11 @@ impl Raw {
         for y in cy..cy + ch {
             let row = &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3];
             for px in row.as_chunks::<3>().0 {
-                for v in color::apply(&to_srgb, *px) {
+                let rgb = match &lattice {
+                    Some(lattice) => color::apply(&back, lattice.apply(color::apply(&into, *px))),
+                    None => color::apply(&to_srgb, *px),
+                };
+                for v in rgb {
                     pixels.push(curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize]);
                 }
             }
@@ -79,6 +103,28 @@ impl Raw {
             pixels,
         })
     }
+}
+
+/// Output level, as a fraction of white, below which a lift stays linear.
+const KNEE: f32 = 0.75;
+
+/// A balanced level in [0, 1] lifted by `lift` (2 to the exposure). A lift of one or less
+/// is linear. A greater one is linear up to [`KNEE`], about 0.4 EV below white, then rolls
+/// off so the sensor's white still lands on white instead of everything above
+/// `1 / lift` clipping: m z / (1 + (m - 1) z) over the rest, z running from 0 at the knee
+/// to 1 at white, its slope m at the knee matching the linear part's.
+fn exposed(x: f32, lift: f32) -> f32 {
+    let y = x * lift;
+    if lift <= 1.0 || y <= KNEE {
+        return y;
+    }
+    // In f64 and as 1 - (1 - z) / (1 + (m - 1) z), the same curve: at large lifts the
+    // plain form rounds past white.
+    let (x, lift, knee) = (f64::from(x), f64::from(lift), f64::from(KNEE));
+    let start = knee / lift;
+    let z = (x - start) / (1.0 - start);
+    let m = (lift - knee) / (1.0 - knee);
+    (1.0 - (1.0 - knee) * (1.0 - z) / (1.0 + (m - 1.0) * z)) as f32
 }
 
 /// White-balance gains from the camera neutral, the smallest one, so no channel is
@@ -94,6 +140,7 @@ mod tests {
     use super::*;
     use crate::Black;
     use googletest::prelude::*;
+    use proptest::prelude::*;
     use rstest::rstest;
 
     fn raw(cpp: usize, cfa: Option<[u8; 4]>, data: Vec<u16>, width: usize, height: usize) -> Raw {
@@ -113,8 +160,110 @@ mod tests {
             white: [1000.0; 3],
             neutral: [1.0; 3],
             xyz_to_cam: None,
+            hue_sat_map: None,
+            look_table: None,
+            tone_curve: None,
+            exposure: 0.0,
             orientation: 1,
         }
+    }
+
+    #[test]
+    fn a_hue_sat_map_is_applied_between_camera_and_srgb() {
+        let mut r = raw(3, None, vec![600, 300, 150], 1, 1);
+        let plain = r.develop().unwrap().pixels;
+        let map = |entry| crate::HueSatMap {
+            divisions: [6, 2, 1],
+            srgb_value: false,
+            entries: vec![entry; 12],
+        };
+        // A map that changes nothing changes nothing.
+        r.hue_sat_map = Some(map([0.0, 1.0, 1.0]));
+        let same = r.develop().unwrap().pixels;
+        for (a, b) in plain.iter().zip(&same) {
+            assert_that!(a.abs_diff(*b), le(1));
+        }
+        // One that takes all saturation leaves grey.
+        r.hue_sat_map = Some(map([0.0, 0.0, 1.0]));
+        let grey = r.develop().unwrap().pixels;
+        assert_that!(
+            grey,
+            elements_are![gt(&plain[1]), eq(&grey[0]), eq(&grey[0])]
+        );
+    }
+
+    #[rstest]
+    #[case::colour(3, None)]
+    #[case::filter(1, Some([0, 1, 1, 2]))]
+    #[case::monochrome(1, None)]
+    fn one_ev_is_twice_the_light(#[case] cpp: usize, #[case] cfa: Option<[u8; 4]>) {
+        let at = |level: u16, exposure: f32| {
+            let mut r = raw(cpp, cfa, vec![level; 4 * cpp], 2, 2);
+            r.exposure = exposure;
+            r.develop().unwrap().pixels
+        };
+        assert_that!(at(180, 1.0), eq(&at(360, 0.0)));
+        assert_that!(at(360, -1.0), eq(&at(180, 0.0)));
+        // Lifted past the knee it rolls off: 0.7 of white reaches 0.961, not white.
+        assert_that!(at(700, 1.0), each(eq(&251)));
+        assert_that!(at(1000, 1.0), each(eq(&255)));
+    }
+
+    #[rstest]
+    #[case::none(1.0)]
+    #[case::a_lowering(0.5)]
+    fn exposure_without_a_lift_is_linear(#[case] lift: f32) {
+        for x in [0.0, 0.3, 0.75, 0.9, 1.0] {
+            assert_that!(exposed(x, lift), eq(x * lift));
+        }
+    }
+
+    #[gtest]
+    fn a_lift_is_linear_below_the_knee_and_meets_white() {
+        // One EV: linear to 0.375, then 0.7 reaches 0.75 + 0.25 * 2.6 / 3.08.
+        expect_that!(exposed(0.3, 2.0), eq(0.6));
+        expect_that!(exposed(0.375, 2.0), eq(0.75));
+        expect_that!(exposed(0.7, 2.0), near(0.75 + 0.25 * 2.6 / 3.08, 1e-6));
+        expect_that!(exposed(1.0, 2.0), near(1.0, 1e-6));
+    }
+
+    proptest! {
+        #[test]
+        fn a_lift_rolls_off_smoothly_to_white(ev in 0.01f32..16.0, x in 0.0f32..0.999) {
+            let lift = ev.exp2();
+            prop_assert!((exposed(1.0, lift) - 1.0).abs() < 1e-5);
+            let (a, b) = (exposed(x, lift), exposed(x + 0.001, lift));
+            prop_assert!(b >= a && b <= 1.0);
+            // No kink at the knee: the slope just above it is the linear one.
+            let start = KNEE / lift;
+            let slope = (exposed(start + 1e-4 / lift, lift) - KNEE) / (1e-4 / lift);
+            prop_assert!((slope / lift - 1.0).abs() < 0.01, "{slope} against {lift}");
+        }
+    }
+
+    #[test]
+    fn a_look_table_is_applied_like_a_map() {
+        let mut r = raw(3, None, vec![600, 300, 150], 1, 1);
+        r.look_table = Some(crate::HueSatMap {
+            divisions: [6, 2, 1],
+            srgb_value: false,
+            entries: vec![[0.0, 0.0, 1.0]; 12],
+        });
+        let grey = r.develop().unwrap().pixels;
+        assert_that!(
+            grey,
+            elements_are![eq(&grey[0]), eq(&grey[0]), eq(&grey[0])]
+        );
+    }
+
+    #[test]
+    fn a_tone_curve_is_applied_after_the_matrices() {
+        // Grey at 0.18 through a curve that takes 0.18 to 0.5: sRGB 188 instead of 118.
+        let mut r = raw(3, None, vec![180, 180, 180], 1, 1);
+        assert_that!(r.develop().unwrap().pixels, each(eq(&118)));
+        r.tone_curve = Some(vec![[0.0, 0.0], [0.18, 0.5], [1.0, 1.0]]);
+        let toned = r.develop().unwrap().pixels;
+        assert_that!(toned, each(all!(ge(&187), le(&189))));
     }
 
     #[test]
