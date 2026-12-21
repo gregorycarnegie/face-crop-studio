@@ -26,7 +26,6 @@ libfuzzer-sys = "0.4.13"
 # Lossy DNG tiles go to libjpeg-turbo, a C library this crate does not build; the stub refuses them.
 mozjpeg = { path = "stubs/mozjpeg", package = "mozjpeg-stub" }
 prost = "0.14.6"
-rawloader = "=0.37.1"
 serde = { version = "1.0.230", features = ["derive"] }
 vstd = "=0.0.0-2026-12-13-1030"
 
