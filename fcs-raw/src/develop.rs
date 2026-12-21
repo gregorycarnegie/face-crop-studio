@@ -29,16 +29,16 @@ impl Raw {
         {
             return Err("RAW image is smaller than its active area".into());
         }
-        // BaselineExposure lifts (or lowers) the scene before anything clips.
         let lift = self.exposure.exp2();
-        let mul = balance(self.neutral).map(|g| g * lift);
+        let mul = balance(self.neutral);
         // The active area's samples, linear, balanced and clipped at white so highlights
-        // that clipped in one channel stay neutral instead of turning magenta.
+        // that clipped in one channel stay neutral instead of turning magenta, then exposed
+        // at BaselineExposure.
         let level = |y: usize, x: usize, s: usize, gain: f32| -> f32 {
             let v = f32::from(self.data[((ay + y) * self.width + ax + x) * cpp + s]);
             let black = self.black.at(y, x, s, cpp);
             let range = (self.white[s] - black).max(1.0);
-            ((v - black) / range * gain).clamp(0.0, 1.0)
+            exposed(((v - black) / range * gain).clamp(0.0, 1.0), lift)
         };
         let rgb: Vec<f32> = match self.cfa {
             Some(cfa) => {
@@ -54,7 +54,7 @@ impl Raw {
                 .collect(),
             None => (0..ah)
                 .flat_map(|y| (0..aw).map(move |x| (y, x)))
-                .flat_map(|(y, x)| [level(y, x, 0, lift); 3])
+                .flat_map(|(y, x)| [level(y, x, 0, 1.0); 3])
                 .collect(),
         };
 
@@ -105,6 +105,28 @@ impl Raw {
     }
 }
 
+/// Output level, as a fraction of white, below which a lift stays linear.
+const KNEE: f32 = 0.75;
+
+/// A balanced level in [0, 1] lifted by `lift` (2 to the exposure). A lift of one or less
+/// is linear. A greater one is linear up to [`KNEE`], about 0.4 EV below white, then rolls
+/// off so the sensor's white still lands on white instead of everything above
+/// `1 / lift` clipping: m z / (1 + (m - 1) z) over the rest, z running from 0 at the knee
+/// to 1 at white, its slope m at the knee matching the linear part's.
+fn exposed(x: f32, lift: f32) -> f32 {
+    let y = x * lift;
+    if lift <= 1.0 || y <= KNEE {
+        return y;
+    }
+    // In f64 and as 1 - (1 - z) / (1 + (m - 1) z), the same curve: at large lifts the
+    // plain form rounds past white.
+    let (x, lift, knee) = (f64::from(x), f64::from(lift), f64::from(KNEE));
+    let start = knee / lift;
+    let z = (x - start) / (1.0 - start);
+    let m = (lift - knee) / (1.0 - knee);
+    (1.0 - (1.0 - knee) * (1.0 - z) / (1.0 + (m - 1.0) * z)) as f32
+}
+
 /// White-balance gains from the camera neutral, the smallest one, so no channel is
 /// darkened and white clips in all channels together.
 fn balance(neutral: [f32; 3]) -> [f32; 3] {
@@ -118,6 +140,7 @@ mod tests {
     use super::*;
     use crate::Black;
     use googletest::prelude::*;
+    use proptest::prelude::*;
     use rstest::rstest;
 
     fn raw(cpp: usize, cfa: Option<[u8; 4]>, data: Vec<u16>, width: usize, height: usize) -> Raw {
@@ -181,8 +204,41 @@ mod tests {
         };
         assert_that!(at(180, 1.0), eq(&at(360, 0.0)));
         assert_that!(at(360, -1.0), eq(&at(180, 0.0)));
-        // Lifted past white, it clips.
-        assert_that!(at(700, 1.0), each(eq(&255)));
+        // Lifted past the knee it rolls off: 0.7 of white reaches 0.961, not white.
+        assert_that!(at(700, 1.0), each(eq(&251)));
+        assert_that!(at(1000, 1.0), each(eq(&255)));
+    }
+
+    #[rstest]
+    #[case::none(1.0)]
+    #[case::a_lowering(0.5)]
+    fn exposure_without_a_lift_is_linear(#[case] lift: f32) {
+        for x in [0.0, 0.3, 0.75, 0.9, 1.0] {
+            assert_that!(exposed(x, lift), eq(x * lift));
+        }
+    }
+
+    #[gtest]
+    fn a_lift_is_linear_below_the_knee_and_meets_white() {
+        // One EV: linear to 0.375, then 0.7 reaches 0.75 + 0.25 * 2.6 / 3.08.
+        expect_that!(exposed(0.3, 2.0), eq(0.6));
+        expect_that!(exposed(0.375, 2.0), eq(0.75));
+        expect_that!(exposed(0.7, 2.0), near(0.75 + 0.25 * 2.6 / 3.08, 1e-6));
+        expect_that!(exposed(1.0, 2.0), near(1.0, 1e-6));
+    }
+
+    proptest! {
+        #[test]
+        fn a_lift_rolls_off_smoothly_to_white(ev in 0.01f32..16.0, x in 0.0f32..0.999) {
+            let lift = ev.exp2();
+            prop_assert!((exposed(1.0, lift) - 1.0).abs() < 1e-5);
+            let (a, b) = (exposed(x, lift), exposed(x + 0.001, lift));
+            prop_assert!(b >= a && b <= 1.0);
+            // No kink at the knee: the slope just above it is the linear one.
+            let start = KNEE / lift;
+            let slope = (exposed(start + 1e-4 / lift, lift) - KNEE) / (1e-4 / lift);
+            prop_assert!((slope / lift - 1.0).abs() < 0.01, "{slope} against {lift}");
+        }
     }
 
     #[test]

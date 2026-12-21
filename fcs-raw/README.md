@@ -20,7 +20,8 @@ DNG, colour-filter (Bayer) and linear (demosaiced) images:
 - colour as chapter 6 of the DNG specification maps it: the two calibrations blended by
   the shot's colour temperature, analog balance and camera calibration, forward matrices,
   the profile's hue/saturation maps, look table and tone curve, the as-shot neutral or
-  white point, and the baseline exposure.
+  white point, and the baseline exposure (highlights rolled off, not clipped, when it
+  lifts).
 
 Not yet: X-Trans and four-colour filters, floating-point and deflate DNGs, JPEG XL
 tiles, and opcodes (lens corrections and gain maps): each fails with an error that names
