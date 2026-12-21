@@ -179,7 +179,7 @@ pub(crate) fn decode_baseline(
     use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 
     // Decoding allocates the JPEG's own size, which a crafted file can make enormous, so
-    // the header's size is held to the tile's before anything is decoded.
+    // zune-jpeg refuses headers larger than the tile before anything is decoded.
     let options = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGB)
         .set_max_width(tile_w)
@@ -187,10 +187,7 @@ pub(crate) fn decode_baseline(
     let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(tile), options);
     let failed = |e| format!("lossy DNG tile: {e:?}");
     decoder.decode_headers().map_err(failed)?;
-    let (width, height) = decoder.dimensions().ok_or("lossy DNG tile has no size")?;
-    if width > tile_w || height > tile_h {
-        return Err("lossy DNG tile is larger than its declared size".into());
-    }
+    let (width, _) = decoder.dimensions().ok_or("lossy DNG tile has no size")?;
     let pixels = decoder.decode().map_err(failed)?;
     Ok((pixels.into_iter().map(u16::from).collect(), width * 3))
 }
@@ -399,6 +396,118 @@ pub(crate) mod tests {
         assert_that!(err.to_string(), contains_substring("more samples"));
     }
 
+    /// A 4x3 three-component 8-bit stream and its samples.
+    fn stream() -> (Vec<u16>, Vec<u8>) {
+        let samples = pseudo_random(4 * 3 * 3, 255);
+        let encoded = encode(&samples, 4, 3, 8, 1);
+        (samples, encoded)
+    }
+
+    /// Where the first `marker` segment starts (its 0xFF).
+    fn at(stream: &[u8], marker: u8) -> usize {
+        stream.windows(2).position(|w| w == [0xFF, marker]).unwrap()
+    }
+
+    /// `stream` with `bytes` inserted at `pos`.
+    fn insert(stream: &[u8], pos: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut out = stream[..pos].to_vec();
+        out.extend(bytes);
+        out.extend(&stream[pos..]);
+        out
+    }
+
+    /// `stream` with the last `n` bytes of the `marker` segment cut, its length to match.
+    fn shorten(stream: &[u8], marker: u8, n: usize) -> Vec<u8> {
+        let s = at(stream, marker);
+        let len = usize::from(u16::from_be_bytes([stream[s + 2], stream[s + 3]]));
+        let mut out = stream.to_vec();
+        out.drain(s + 2 + len - n..s + 2 + len);
+        out[s + 2..s + 4].copy_from_slice(&((len - n) as u16).to_be_bytes());
+        out
+    }
+
+    fn decode_exactly(stream: &[u8], len: usize) -> crate::Result<Vec<u16>> {
+        decode_lossless(stream, len..=len)
+    }
+
+    #[gtest]
+    fn fill_bytes_dac_and_an_empty_restart_interval_are_skipped() {
+        let (samples, encoded) = stream();
+        let dht = at(&encoded, 0xC4);
+        expect_that!(
+            decode_exactly(&insert(&encoded, dht, &[0xFF, 0xFF]), samples.len()),
+            ok(eq(&samples))
+        );
+        for segment in [[0xFF, 0xCC, 0, 2], [0xFF, 0xC8, 0, 2]] {
+            expect_that!(
+                decode_exactly(&insert(&encoded, dht, &segment), samples.len()),
+                ok(eq(&samples))
+            );
+        }
+        let dri = [0xFF, 0xDD, 0, 4, 0, 0];
+        expect_that!(
+            decode_exactly(&insert(&encoded, dht, &dri), samples.len()),
+            ok(eq(&samples))
+        );
+    }
+
+    #[test]
+    fn ac_tables_do_not_replace_dc_tables() {
+        let (samples, encoded) = stream();
+        // An AC table (class 1) numbered 0 that would decode nothing like the DC table 0.
+        let mut dht = vec![0xFF, 0xC4, 0, 20, 0x10, 1];
+        dht.extend([0; 15]);
+        dht.push(0);
+        let with_ac = insert(&encoded, at(&encoded, 0xC3), &dht);
+        assert_that!(decode_exactly(&with_ac, samples.len()), ok(eq(&samples)));
+    }
+
+    #[test]
+    fn each_component_uses_the_table_its_scan_names() {
+        let (samples, mut encoded) = stream();
+        // Renumber the only table 1, and point every component of the scan at it.
+        let dht = at(&encoded, 0xC4);
+        encoded[dht + 4] = 0x01;
+        let sos = at(&encoded, 0xDA);
+        for c in 0..3 {
+            encoded[sos + 6 + 2 * c] = 0x10;
+        }
+        assert_that!(decode_exactly(&encoded, samples.len()), ok(eq(&samples)));
+    }
+
+    #[test]
+    fn point_transformed_samples_are_shifted_back() {
+        // Six significant bits sent of eight (Al = 2): the samples come back times four.
+        let samples = pseudo_random(4 * 3, 63);
+        let mut encoded = encode(&samples, 4, 1, 6, 1);
+        let (sof, sos) = (at(&encoded, 0xC3), at(&encoded, 0xDA));
+        encoded[sof + 4] = 8;
+        encoded[sos + 9] = 2;
+        let shifted: Vec<u16> = samples.iter().map(|&v| v << 2).collect();
+        assert_that!(decode_exactly(&encoded, samples.len()), ok(eq(&shifted)));
+    }
+
+    #[rstest]
+    #[case::precision_too_high(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 4; s[p] = 17; }, "frame header")]
+    #[case::precision_too_low(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 4; s[p] = 1; }, "frame header")]
+    #[case::five_components(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 9; s[p] = 5; }, "frame header")]
+    #[case::subsampled(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 11; s[p] = 0x21; }, "subsampled")]
+    #[case::components_missing(|s: &mut Vec<u8>| *s = shorten(s, 0xC3, 3), "subsampled")]
+    #[case::lossy_frame(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 1; s[p] = 0xC1; }, "not lossless")]
+    #[case::restart_interval(|s: &mut Vec<u8>| *s = insert(s, 2, &[0xFF, 0xDD, 0, 4, 0, 4]), "restart")]
+    #[case::scan_of_two_components(|s: &mut Vec<u8>| { let p = at(s, 0xDA) + 4; s[p] = 2; }, "single interleaved")]
+    #[case::scan_header_cut(|s: &mut Vec<u8>| *s = shorten(s, 0xDA, 1), "single interleaved")]
+    #[case::predictor_zero(|s: &mut Vec<u8>| { let p = at(s, 0xDA) + 11; s[p] = 0; }, "scan header")]
+    #[case::predictor_eight(|s: &mut Vec<u8>| { let p = at(s, 0xDA) + 11; s[p] = 8; }, "scan header")]
+    #[case::point_transform_of_all_bits(|s: &mut Vec<u8>| { let p = at(s, 0xDA) + 13; s[p] = 8; }, "scan header")]
+    #[case::end_before_any_scan(|s: &mut Vec<u8>| *s = vec![0xFF, 0xD8, 0xFF, 0xD9, 0, 0], "no scan")]
+    fn malformed_headers_are_refused(#[case] change: fn(&mut Vec<u8>), #[case] message: &str) {
+        let (samples, mut encoded) = stream();
+        change(&mut encoded);
+        let err = decode_exactly(&encoded, samples.len()).unwrap_err();
+        assert_that!(err.to_string(), contains_substring(message));
+    }
+
     /// A 16x16 mid-grey baseline JPEG (made with FFmpeg's lavfi colour source).
     fn grey_jpeg() -> Vec<u8> {
         include_bytes!("../testdata/grey16.jpg").to_vec()
@@ -413,5 +522,8 @@ pub(crate) mod tests {
         // FFmpeg's RGB to YCbCr and back leaves mid-grey within a few levels.
         expect_that!(samples.iter().all(|&v| v.abs_diff(128) <= 4), eq(true));
         expect_that!(decode_baseline(&jpeg, 8, 16), err(anything()));
+        expect_that!(decode_baseline(&jpeg, 16, 8), err(anything()));
+        // A tile smaller than declared decodes; the DNG reader then finds it short.
+        expect_that!(decode_baseline(&jpeg, 32, 32), ok(anything()));
     }
 }

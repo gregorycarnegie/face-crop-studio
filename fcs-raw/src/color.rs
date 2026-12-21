@@ -112,6 +112,7 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;
+    use rstest::rstest;
 
     fn close(a: &Matrix, b: &Matrix) -> bool {
         a.iter()
@@ -144,12 +145,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bradford_matches_the_published_d65_to_d50_matrix() {
+        // Lindbloom's Bradford D65 -> D50 matrix (brucelindbloom.com, "Chromatic Adaptation").
+        let reference = [
+            [1.047_811_2, 0.022_886_6, -0.050_127],
+            [0.029_542_4, 0.990_484_4, -0.017_049_1],
+            [-0.009_234_5, 0.015_043_6, 0.752_131_6],
+        ];
+        // A camera calibrated under D50 that sees XYZ itself: adapted, it takes D65 XYZ to D50.
+        assert!(close(&adapt_to_d65(&IDENTITY, 23), &reference));
+    }
+
+    #[rstest]
+    #[case::a(17, [1.098_50, 1.0, 0.355_85])]
+    #[case::tungsten(3, [1.098_50, 1.0, 0.355_85])]
+    #[case::b(18, [0.990_72, 1.0, 0.852_23])]
+    #[case::c(19, [0.980_74, 1.0, 1.182_32])]
+    #[case::d55(20, [0.956_82, 1.0, 0.921_49])]
+    #[case::flash(4, [0.956_82, 1.0, 0.921_49])]
+    #[case::d65(21, D65)]
+    #[case::daylight(1, D65)]
+    #[case::d75(22, [0.949_72, 1.0, 1.226_38])]
+    #[case::d50(23, [0.964_22, 1.0, 0.825_21])]
+    fn standard_illuminants_have_their_cie_whites(#[case] code: u32, #[case] white: [f32; 3]) {
+        assert_that!(white_of(code), some(eq(white)));
+    }
+
+    #[test]
+    fn other_light_sources_have_no_white() {
+        assert_that!(white_of(0), none());
+        assert_that!(white_of(255), none());
+    }
+
     #[gtest]
     fn curve_hits_both_ends_and_rises() {
         let curve = srgb_curve();
         expect_that!(curve[0], eq(0));
         expect_that!(curve[CURVE_SIZE - 1], eq(255));
         expect_that!(curve.windows(2).all(|w| w[0] <= w[1]), eq(true));
+        // Linear one half encodes to 0.7354 of full scale: 188.
+        expect_that!(curve[CURVE_SIZE / 2], eq(188));
     }
 
     proptest! {

@@ -265,7 +265,8 @@ fn per_sample(values: Option<Vec<f64>>, cpp: usize, default: f32) -> Result<[f32
     match values.as_deref() {
         None | Some([]) => Ok([default; 3]),
         Some(&[v]) => Ok([v as f32; 3]),
-        Some(v) if v.len() == cpp => Ok(std::array::from_fn(|s| v[s.min(cpp - 1)] as f32)),
+        // Only three samples reach here: one is the arm above.
+        Some(v) if v.len() == cpp => Ok(std::array::from_fn(|s| v[s] as f32)),
         Some(v) => Err(format!("DNG level lists {} values for {cpp} samples", v.len()).into()),
     }
 }
@@ -689,11 +690,17 @@ mod tests {
             .map(|s| pack(s, w, bits, little))
             .collect();
         let mut fields = image_fields(w as u32, h as u32, bits, UNCOMPRESSED, CFA, 1);
-        fields.extend([
+        // `extra` replaces these defaults where it has the same tag.
+        let defaults = [
             Field(ROWS_PER_STRIP, 4, vec![2]),
             Field(CFA_REPEAT_PATTERN_DIM, 3, vec![2, 2]),
             Field(CFA_PATTERN, 1, vec![0, 1, 1, 2]),
-        ]);
+        ];
+        fields.extend(
+            defaults
+                .into_iter()
+                .filter(|d| extra.iter().all(|e| e.0 != d.0)),
+        );
         fields.extend(extra);
         (build(fields, &strips, false, little), samples)
     }
@@ -855,6 +862,10 @@ mod tests {
     #[case::deflate(vec![(COMPRESSION, 8)], "compression 8")]
     #[case::float(vec![(SAMPLE_FORMAT, 3)], "floating-point")]
     #[case::cmyk(vec![(PHOTOMETRIC, 5)], "photometric 5")]
+    #[case::planar(vec![(PLANAR_CONFIGURATION, 2)], "planar")]
+    #[case::no_width(vec![(IMAGE_WIDTH, 0)], "unsupported size")]
+    #[case::no_height(vec![(IMAGE_LENGTH, 0)], "unsupported size")]
+    #[case::preview_only(vec![(NEW_SUBFILE_TYPE, 1)], "full-resolution")]
     fn unsupported_and_malformed_files_are_refused(
         #[case] changes: Vec<(u16, u32)>,
         #[case] message: &str,
@@ -898,6 +909,230 @@ mod tests {
             decode_within(&bytes, 8),
             err(displays_as(contains_substring("tile is too large")))
         );
+    }
+
+    /// Rationals for `values`, as numerator-denominator pairs over `denominator`.
+    fn ratios(values: &[u32], denominator: u32) -> Vec<u32> {
+        values.iter().flat_map(|&v| [v, denominator]).collect()
+    }
+
+    /// The identity colour matrix, calibrated under D65.
+    fn d65_identity() -> Vec<Field> {
+        vec![
+            Field(CALIBRATION_ILLUMINANT[0], 3, vec![21]),
+            Field(COLOR_MATRIX[0], 10, ratios(&[1, 0, 0, 0, 1, 0, 0, 0, 1], 1)),
+        ]
+    }
+
+    /// Set the count of a little-endian file's `tag` entry, leaving its values where they are.
+    fn set_count(bytes: &mut [u8], tag: u16, count: u32) {
+        let entries = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        let at = (0..entries)
+            .map(|i| 10 + 12 * i)
+            .find(|&at| bytes[at..at + 2] == tag.to_le_bytes())
+            .unwrap();
+        bytes[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+    }
+
+    #[gtest]
+    fn linear_levels_and_colour_are_read_per_sample() {
+        let bytes = linear_dng(
+            5,
+            3,
+            2,
+            false,
+            [
+                Field(BLACK_LEVEL_REPEAT_DIM, 3, vec![1, 2]),
+                Field(BLACK_LEVEL, 3, vec![1, 2, 3, 4, 5, 6]),
+                Field(BLACK_LEVEL_DELTA_H, 5, ratios(&[0, 10, 20, 30, 40], 1)),
+                // Two deltas for three rows: ignored.
+                Field(BLACK_LEVEL_DELTA_V, 5, ratios(&[7, 7], 1)),
+                Field(WHITE_LEVEL, 3, vec![200, 210, 220]),
+                Field(ANALOG_BALANCE, 5, ratios(&[2, 1, 1], 1)),
+            ]
+            .into_iter()
+            .chain(d65_identity())
+            .collect(),
+        );
+        let raw = decode(&bytes).unwrap();
+        // Column 1, sample 2: pattern entry (0, 1)'s third level, 6, plus column 1's delta.
+        expect_that!(raw.black.at(0, 1, 2, 3), eq(16.0));
+        expect_that!(raw.black.at(2, 0, 1, 3), eq(2.0));
+        expect_that!(raw.black.rows.is_empty(), eq(true));
+        expect_that!(raw.white, eq([200.0, 210.0, 220.0]));
+        // AnalogBalance times the colour matrix.
+        expect_that!(
+            raw.xyz_to_cam,
+            some(eq([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
+        );
+    }
+
+    #[rstest]
+    #[case::one_level_for_the_whole_pattern(vec![64], Some(64.0))]
+    #[case::two_levels_for_four(vec![64, 65], None)]
+    #[case::none_at_all(vec![], None)]
+    fn black_level_lists_must_match_their_pattern(
+        #[case] levels: Vec<u32>,
+        #[case] expected: Option<f32>,
+        #[values(vec![2, 2], vec![0, 2])] dim: Vec<u32>,
+    ) {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![
+                Field(BLACK_LEVEL_REPEAT_DIM, 3, dim),
+                Field(BLACK_LEVEL, 3, levels),
+            ],
+        );
+        match expected {
+            Some(level) => assert_that!(decode(&bytes).unwrap().black.at(1, 1, 0, 1), eq(level)),
+            None => assert_that!(
+                decode(&bytes).unwrap_err().to_string(),
+                contains_substring("black levels")
+            ),
+        }
+    }
+
+    #[test]
+    fn white_levels_must_be_one_or_one_per_sample() {
+        let bytes = linear_dng(5, 3, 2, false, vec![Field(WHITE_LEVEL, 3, vec![200, 210])]);
+        let err = decode(&bytes).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("level lists"));
+    }
+
+    #[gtest]
+    fn malformed_areas_and_crops_fall_back_to_the_whole_image() {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![
+                Field(ACTIVE_AREA, 4, vec![0, 2]),
+                Field(DEFAULT_CROP_ORIGIN, 5, ratios(&[1, 1], 1)),
+                Field(DEFAULT_CROP_SIZE, 5, ratios(&[2], 1)),
+            ],
+        );
+        let raw = decode(&bytes).unwrap();
+        expect_that!(raw.active_area, eq((0, 0, 6, 4)));
+        expect_that!(raw.crop, eq((0, 0, 6, 4)));
+    }
+
+    #[test]
+    fn planar_configuration_is_moot_for_one_sample() {
+        let (bytes, _) = cfa_dng(12, true, vec![Field(PLANAR_CONFIGURATION, 3, vec![2])]);
+        assert!(decode(&bytes).is_ok());
+    }
+
+    #[rstest]
+    #[case::rggb([0, 1, 1, 2], true)]
+    #[case::bggr([2, 1, 1, 0], true)]
+    #[case::grbg([1, 0, 2, 1], true)]
+    #[case::gbrg([1, 2, 0, 1], true)]
+    #[case::greens_in_a_row([1, 1, 0, 2], false)]
+    #[case::greens_in_a_column([1, 0, 1, 2], false)]
+    #[case::two_reds([1, 0, 0, 1], false)]
+    fn only_bayer_filters_are_taken(#[case] pattern: [u8; 4], #[case] bayer: bool) {
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![Field(CFA_PATTERN, 1, pattern.map(u32::from).to_vec())],
+        );
+        match decode(&bytes) {
+            Ok(raw) => assert_that!((bayer, raw.cfa), eq((true, Some(pattern)))),
+            Err(e) => {
+                assert!(!bayer, "{pattern:?}: {e}");
+                assert_that!(e.to_string(), contains_substring("not a Bayer"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_rectangular_filter_layout_is_refused() {
+        let (bytes, _) = cfa_dng(12, true, vec![Field(CFA_LAYOUT, 3, vec![2])]);
+        let err = decode(&bytes).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("2x2 rectangular"));
+    }
+
+    #[rstest]
+    #[case::as_shot_neutral(Field(AS_SHOT_NEUTRAL, 5, ratios(&[1, 2, 4], 4)), [0.25, 0.5, 1.0])]
+    #[case::a_zero_neutral(Field(AS_SHOT_NEUTRAL, 5, ratios(&[0, 1, 1], 1)), [1.0; 3])]
+    #[case::d65_white(Field(AS_SHOT_WHITE_XY, 5, ratios(&[3127, 3290], 10_000)), [0.950_456, 1.0, 1.089_058])]
+    #[case::white_without_blue(Field(AS_SHOT_WHITE_XY, 5, ratios(&[1, 1], 2)), [1.0; 3])]
+    fn the_neutral_comes_from_the_shot(#[case] field: Field, #[case] expected: [f32; 3]) {
+        let mut extra = d65_identity();
+        extra.push(field);
+        let raw = decode(&cfa_dng(12, true, extra).0).unwrap();
+        for (got, want) in raw.neutral.iter().zip(expected) {
+            assert_that!(*got, near(want, 1e-4));
+        }
+    }
+
+    #[test]
+    fn a_white_of_no_luminance_is_ignored() {
+        // With every matrix entry positive, x / 0 would reach the camera as an infinite but
+        // positive neutral.
+        let raw = decode(
+            &cfa_dng(
+                12,
+                true,
+                vec![
+                    Field(CALIBRATION_ILLUMINANT[0], 3, vec![21]),
+                    Field(COLOR_MATRIX[0], 10, ratios(&[1; 9], 1)),
+                    Field(AS_SHOT_WHITE_XY, 5, vec![3, 10, 0, 1]),
+                ],
+            )
+            .0,
+        )
+        .unwrap();
+        assert_that!(raw.neutral, eq([1.0; 3]));
+    }
+
+    #[rstest]
+    #[case::offsets(TILE_OFFSETS)]
+    #[case::byte_counts(TILE_BYTE_COUNTS)]
+    fn every_tile_must_be_listed(#[case] tag: u16) {
+        // 5x3 in 2x2 tiles needs six.
+        let mut bytes = linear_dng(5, 3, 2, false, vec![]);
+        set_count(&mut bytes, tag, 5);
+        let err = decode(&bytes).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("fewer tiles"));
+    }
+
+    /// A 5x7 linear DNG in lossless strips of four rows, the last encoding `last_rows`.
+    fn short_last_strip(last_rows: usize) -> (Vec<u8>, Vec<u16>) {
+        let samples: Vec<u16> = (0..105).collect();
+        let strips = [
+            encode(&samples[..60], 5, 3, 8, 1),
+            encode(&samples[60..60 + 15 * last_rows], 5, 3, 8, 1),
+        ];
+        let mut fields = image_fields(5, 7, 8, LOSSLESS_JPEG, LINEAR_RAW, 3);
+        fields.push(Field(ROWS_PER_STRIP, 4, vec![4]));
+        (build(fields, &strips, false, true), samples)
+    }
+
+    #[gtest]
+    fn a_last_strip_may_hold_only_the_rows_left() {
+        let (bytes, samples) = short_last_strip(3);
+        expect_that!(decode(&bytes).map(|r| r.data), ok(eq(&samples)));
+        // A row short of the three left: refused by the stream's sample count.
+        let (bytes, _) = short_last_strip(2);
+        expect_that!(
+            decode(&bytes),
+            err(displays_as(contains_substring("lossless JPEG holds")))
+        );
+    }
+
+    #[rstest]
+    #[case::colour_filter(CFA, 1)]
+    #[case::monochrome(LINEAR_RAW, 1)]
+    fn lossy_tiles_are_only_taken_for_linear_rgb(#[case] photometric: u32, #[case] cpp: u32) {
+        let jpeg = include_bytes!("../testdata/grey16.jpg").to_vec();
+        let mut fields = image_fields(16, 16, 8, LOSSY_JPEG, photometric, cpp);
+        fields.extend([
+            Field(TILE_WIDTH, 4, vec![16]),
+            Field(TILE_LENGTH, 4, vec![16]),
+        ]);
+        let err = decode(&build(fields, &[jpeg], true, true)).unwrap_err();
+        assert_that!(err.to_string(), contains_substring("compression 34892"));
     }
 
     /// One small DNG per decoder path, for the fuzzer to start from.

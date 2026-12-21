@@ -178,7 +178,8 @@ mod tests {
     use rstest::rstest;
 
     /// A one-directory TIFF in either byte order: a SHORT, a RATIONAL out of line, an inline
-    /// 4-byte UNDEFINED array and a DOUBLE.
+    /// 4-byte UNDEFINED array, a DOUBLE, and negative SBYTE, SSHORT, SLONG and SRATIONAL
+    /// values with a FLOAT.
     fn sample(little: bool) -> Vec<u8> {
         let w16 = |v: u16| {
             if little {
@@ -201,19 +202,32 @@ mod tests {
         };
         out.extend(w16(42));
         out.extend(w32(8));
-        out.extend(w16(4));
-        let data = 8 + 2 + 4 * 12 + 4;
+        out.extend(w16(9));
+        let data = 8 + 2 + 9 * 12 + 4;
+        // A 16-bit value inline sits in the entry's first two bytes, whichever the order.
+        let short = |v: u16| {
+            if little {
+                u32::from(v)
+            } else {
+                u32::from(v) << 16
+            }
+        };
         for (tag, kind, count, value) in [
-            (259u16, 3u16, 1u32, if little { 7 } else { 7 << 16 }),
+            (259u16, 3u16, 1u32, short(7)),
             (282, 5, 1, data),
             (33422, 1, 4, u32::from_ne_bytes([0, 1, 1, 2])),
             (50000, 12, 1, data + 8),
+            (50001, 6, 1, u32::from_ne_bytes([0xFD, 0, 0, 0])),
+            (50002, 8, 1, short((-300i16) as u16)),
+            (50003, 9, 1, (-70_000i32) as u32),
+            (50004, 11, 1, 1.25f32.to_bits()),
+            (50005, 10, 1, data + 16),
         ] {
             out.extend(w16(tag));
             out.extend(w16(kind));
             out.extend(w32(count));
             // Inline bytes keep file order; numbers go in the file's byte order.
-            if kind == 1 {
+            if kind == 1 || kind == 6 {
                 out.extend(value.to_ne_bytes());
             } else {
                 out.extend(w32(value));
@@ -231,6 +245,8 @@ mod tests {
             out.extend(w32(high));
             out.extend(w32(low));
         }
+        out.extend(w32((-3i32) as u32));
+        out.extend(w32(2));
         out
     }
 
@@ -243,6 +259,11 @@ mod tests {
         assert_that!(tiff.need(&ifd, 282), ok(elements_are![near(1.5, 1e-12)]));
         assert_eq!(tiff.bytes_of(&ifd, 33422), Ok(Some(&[0u8, 1, 1, 2][..])));
         assert_that!(tiff.need(&ifd, 50000), ok(elements_are![eq(&2.5)]));
+        assert_that!(tiff.need(&ifd, 50001), ok(elements_are![eq(&-3.0)]));
+        assert_that!(tiff.need(&ifd, 50002), ok(elements_are![eq(&-300.0)]));
+        assert_that!(tiff.need(&ifd, 50003), ok(elements_are![eq(&-70_000.0)]));
+        assert_that!(tiff.need(&ifd, 50004), ok(elements_are![eq(&1.25)]));
+        assert_that!(tiff.need(&ifd, 50005), ok(elements_are![eq(&-1.5)]));
         assert_that!(tiff.get(&ifd, 1), ok(none()));
         assert_that!(tiff.uint_or(&ifd, 1, 9), ok(eq(&9)));
     }

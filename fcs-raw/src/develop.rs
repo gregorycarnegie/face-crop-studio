@@ -94,6 +94,7 @@ mod tests {
     use super::*;
     use crate::Black;
     use googletest::prelude::*;
+    use rstest::rstest;
 
     fn raw(cpp: usize, cfa: Option<[u8; 4]>, data: Vec<u16>, width: usize, height: usize) -> Raw {
         Raw {
@@ -156,5 +157,84 @@ mod tests {
         let mut r = raw(1, None, vec![0; 4], 2, 2);
         r.active_area = (1, 1, 2, 2);
         assert!(r.develop().is_err());
+    }
+
+    #[test]
+    fn three_samples_a_pixel_need_three_times_the_data() {
+        let r = raw(3, None, vec![0; 4 * 3 * 3 - 1], 4, 3);
+        assert!(r.develop().is_err());
+    }
+
+    #[test]
+    fn linear_samples_come_from_the_active_area_and_crop() {
+        // Linear levels whose sRGB values are known: 0 -> 0, 0.18 -> 118, 0.5 -> 188, 1 -> 255.
+        let levels = [0.0, 0.18, 0.5, 1.0];
+        let srgb = [0, 118, 188, 255];
+        let pick = |y: usize, x: usize, s: usize| (y * 3 + x + s) % 4;
+        // A 3x2 active area at (1, 1) of a 5x4 image; everything outside it reads 0.8.
+        let mut data = vec![900u16; 5 * 4 * 3];
+        for y in 0..2 {
+            for x in 0..3 {
+                for s in 0..3 {
+                    data[((1 + y) * 5 + 1 + x) * 3 + s] =
+                        (100.0 + levels[pick(y, x, s)] * 1000.0) as u16;
+                }
+            }
+        }
+        let mut r = raw(3, None, data, 5, 4);
+        r.active_area = (1, 1, 3, 2);
+        r.crop = (1, 0, 2, 2);
+        r.black.levels = vec![100.0; 3];
+        r.white = [1100.0; 3];
+        let image = r.develop().unwrap();
+        let expected: Vec<u8> = (0..2)
+            .flat_map(|y| (1..3).flat_map(move |x| (0..3).map(move |s| srgb[pick(y, x, s)])))
+            .collect();
+        assert_that!((image.width, image.height), eq((2, 2)));
+        assert_that!(image.pixels, eq(&expected));
+    }
+
+    #[gtest]
+    fn white_balance_follows_the_filter_colour_of_each_sample() {
+        // Neutral (0.5, 1, 0.25) means gains (2, 1, 4): a mosaic of red 0.1, green 0.2 and
+        // blue 0.05 of white is a grey of 0.2 once balanced.
+        let cfa = [0, 1, 1, 2];
+        let (width, height) = (8, 6);
+        let data = (0..width * height)
+            .map(|i| [100, 200, 50][usize::from(cfa[((i / width) & 1) * 2 + ((i % width) & 1)])])
+            .collect();
+        let mut r = raw(1, Some(cfa), data, width, height);
+        r.neutral = [0.5, 1.0, 0.25];
+        let image = r.develop().unwrap();
+        let first = image.pixels[0];
+        expect_that!(image.pixels, each(eq(&first)));
+        expect_that!(first, all!(ge(123), le(125)));
+    }
+
+    #[test]
+    fn monochrome_samples_develop_to_grey() {
+        let image = raw(1, None, vec![0, 500, 1000], 3, 1).develop().unwrap();
+        assert_that!(image.pixels, eq(&[0, 0, 0, 188, 188, 188, 255, 255, 255]));
+    }
+
+    #[rstest]
+    #[case::data_short_of_the_image(|r: &mut Raw| { r.data.pop(); }, false)]
+    #[case::area_past_the_right(|r: &mut Raw| r.active_area = (2, 0, 3, 3), false)]
+    #[case::area_past_the_bottom(|r: &mut Raw| r.active_area = (0, 1, 4, 3), false)]
+    #[case::area_inside(|r: &mut Raw| { r.active_area = (1, 1, 2, 1); r.crop = (0, 0, 2, 1); }, true)]
+    #[case::crop_past_the_right(|r: &mut Raw| r.crop = (1, 0, 4, 1), false)]
+    #[case::crop_past_the_bottom(|r: &mut Raw| r.crop = (0, 1, 1, 3), false)]
+    #[case::crop_inside(|r: &mut Raw| r.crop = (1, 1, 2, 1), true)]
+    fn areas_and_crops_must_fit(#[case] change: fn(&mut Raw), #[case] fits: bool) {
+        let mut r = raw(1, None, vec![0; 12], 4, 3);
+        change(&mut r);
+        assert_that!(r.develop().is_ok(), eq(fits));
+    }
+
+    #[gtest]
+    fn gains_lift_every_channel_to_the_least_sensitive_one() {
+        expect_that!(balance([2.0, 1.0, 0.5]), eq([1.0, 2.0, 4.0]));
+        // A channel with no neutral gets no gain of its own.
+        expect_that!(balance([0.0, 0.5, 1.0]), eq([1.0, 2.0, 1.0]));
     }
 }

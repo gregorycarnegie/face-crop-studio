@@ -56,6 +56,7 @@ mod tests {
     #[case::whole(10, 8, (0, 0, 8, 10), Some((0, 0, 10, 8)))]
     #[case::inset(10, 8, (1, 2, 7, 9), Some((2, 1, 7, 6)))]
     #[case::empty(10, 8, (3, 2, 3, 9), None)]
+    #[case::no_width(10, 8, (0, 3, 8, 3), None)]
     #[case::past_the_bottom(10, 8, (0, 0, 9, 10), None)]
     #[case::past_the_right(10, 8, (0, 0, 8, 11), None)]
     fn active_area_cases(
@@ -69,6 +70,17 @@ mod tests {
             active_area(width, height, top, left, bottom, right),
             eq(expected)
         );
+    }
+
+    #[rstest]
+    #[case::exact_fit((3, 2, 7, 6), Some((3, 2, 7, 6)))]
+    #[case::one_too_wide((3, 2, 8, 6), None)]
+    #[case::one_too_tall((3, 2, 7, 7), None)]
+    #[case::no_width((3, 2, 0, 6), None)]
+    #[case::no_height((3, 2, 7, 0), None)]
+    fn default_crop_cases(#[case] crop: (u32, u32, u32, u32), #[case] expected: Option<Rect>) {
+        let (x, y, w, h) = crop;
+        assert_that!(default_crop(10, 8, x, y, w, h), eq(expected));
     }
 
     #[gtest]

@@ -129,6 +129,51 @@ mod tests {
         }
     }
 
+    #[rstest]
+    fn linear_ramps_are_reproduced_away_from_the_edges(#[values(0, 1, 2, 3)] pattern: usize) {
+        // Each channel its own plane a + bx + cy, slopes distinct and non-zero in both
+        // directions: Malvar's symmetric filters reproduce any plane exactly, so a tap
+        // moved to the wrong side shows wherever the slope along it is non-zero.
+        let planes = [
+            (0.2, 0.011, 0.023),
+            (0.3, 0.031, -0.013),
+            (0.6, -0.017, 0.007),
+        ];
+        let (width, height) = (11, 9);
+        let cfa = PATTERNS[pattern];
+        let value = |c: usize, x: usize, y: usize| {
+            let (a, b, d) = planes[c];
+            a + b * x as f32 + d * y as f32
+        };
+        let plane: Vec<f32> = (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                value(usize::from(cfa[(y & 1) * 2 + (x & 1)]), x, y)
+            })
+            .collect();
+        let out = malvar(&plane, width, height, cfa);
+        for y in 2..height - 2 {
+            for x in 2..width - 2 {
+                for c in 0..3 {
+                    assert_that!(out[(y * width + x) * 3 + c], near(value(c, x, y), 1e-5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn padding_reflects_about_the_edge_pixels() {
+        // A 5x3 plane numbered row by row; two reflected pixels on every side.
+        let plane: Vec<f32> = (0..15).map(|v| v as f32).collect();
+        let padded = pad(&plane, 5, 3);
+        let row = |r: usize| padded[r * 9..(r + 1) * 9].to_vec();
+        assert_that!(row(2), eq(&[2.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0]));
+        // Row -2 reflects to row 2, row -1 to row 1, and row 3 (past the bottom) to row 1.
+        assert_that!(row(0)[2..7], eq(&plane[10..15]));
+        assert_that!(row(1)[2..7], eq(&plane[5..10]));
+        assert_that!(row(5)[2..7], eq(&plane[5..10]));
+    }
+
     proptest! {
         #[test]
         fn output_stays_in_range(
