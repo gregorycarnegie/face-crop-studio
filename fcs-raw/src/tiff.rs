@@ -99,6 +99,23 @@ impl<'a> Tiff<'a> {
         }
     }
 
+    /// Where the directory at `at` ends: its entries and every value they point at.
+    pub fn ifd_end(&self, at: usize, ifd: &Ifd) -> usize {
+        ifd.0.iter().fold(at + 2 + ifd.0.len() * 12 + 4, |end, &e| {
+            let width = match e.kind {
+                3 | 8 => 2,
+                4 | 9 | 11 | 13 => 4,
+                5 | 10 | 12 => 8,
+                _ => 1,
+            };
+            let bytes = e.count.saturating_mul(width);
+            match self.start(e, bytes) {
+                Ok(start) if bytes > 4 => end.max(start.saturating_add(bytes)),
+                _ => end,
+            }
+        })
+    }
+
     /// A numeric tag's values; `None` when the tag is absent.
     pub fn get(&self, ifd: &Ifd, tag: u16) -> Result<Option<Vec<f64>>> {
         let Some(e) = ifd.find(tag) else {
@@ -261,6 +278,25 @@ mod tests {
         out.extend(w32((-3i32) as u32));
         out.extend(w32(2));
         out
+    }
+
+    #[rstest]
+    fn a_directory_ends_after_its_last_value(#[values(true, false)] little: bool) {
+        let bytes = sample(little);
+        let tiff = Tiff::new(&bytes).unwrap();
+        let ifd = tiff.ifd(tiff.first_ifd).unwrap();
+        // The SRATIONAL out of line is last; inline values reach no further than the entries.
+        assert_that!(tiff.ifd_end(tiff.first_ifd, &ifd), eq(bytes.len()));
+        let inline = Ifd(ifd
+            .0
+            .iter()
+            .copied()
+            .filter(|e| e.count * 8 > 4 && e.kind < 5)
+            .collect());
+        assert_that!(
+            tiff.ifd_end(8, &inline),
+            eq(8 + 2 + inline.0.len() * 12 + 4)
+        );
     }
 
     #[rstest]

@@ -51,6 +51,11 @@ const KODAK_CURVE: u16 = 0x90d;
 /// Where Samsung's compressed rows start, as offsets from the strip.
 const SAMSUNG_ROWS: u16 = 0xa010;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
+/// Kodak's KDC directory and in it the sensor's width, height and filter as letters.
+const KDC_IFD: u16 = 0xfe00;
+const KDC_WIDTH: u16 = 0xfa13;
+const KDC_HEIGHT: u16 = 0xfa14;
+const KDC_FILTER: u16 = 0xfa15;
 /// Where the EOS-1D and 1Ds TIF keep their lossless JPEG, in the maker note.
 const CANON_RAW_DATA: u16 = 0x0081;
 const NIKON_BLACK_LEVEL: u16 = 0x003d;
@@ -262,6 +267,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         return match make {
             "Nikon" => scan_image(tiff, ifds, max_pixels),
             "Canon" => canon_tif(tiff, &ifds[0], max_pixels),
+            _ if tiff.uint(&ifds[0], KDC_IFD).is_ok() => kdc_packed(tiff, &ifds[0], max_pixels),
             _ => Err(format!("{make} file has no raw image fcs-raw can find").into()),
         };
     };
@@ -994,6 +1000,66 @@ fn canon_tif(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
     canon_lossless(tiff, ifd0, stream, &[0.0, 0.0, jw as f64], max_pixels)
 }
 
+/// Kodak's later KDCs (P712 to Z1015) hold 12-bit samples, most significant bits first, in
+/// no directory: they follow the last of the header's directories and the values they
+/// point at, and 16 bytes nothing points at after the first sub-directory's, then any 0xFF
+/// padding.
+fn kdc_packed(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
+    let kdc_at = tiff.uint(ifd0, KDC_IFD)? as usize;
+    let kdc = tiff.ifd(kdc_at)?;
+    let (w, h) = (
+        tiff.uint(&kdc, KDC_WIDTH)? as usize,
+        tiff.uint(&kdc, KDC_HEIGHT)? as usize,
+    );
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+        return Err(format!("Kodak KDC has unsupported size {w}x{h}").into());
+    }
+    let sub = tiff.uint(ifd0, SUB_IFDS)? as usize;
+    let mut end = tiff.ifd_end(sub, &tiff.ifd(sub)?) + 16;
+    end = end.max(tiff.ifd_end(tiff.first_ifd, ifd0));
+    end = end.max(tiff.ifd_end(kdc_at, &kdc));
+    if let Ok(at) = tiff.uint(ifd0, EXIF_IFD) {
+        end = end.max(tiff.ifd_end(at as usize, &tiff.ifd(at as usize)?));
+    }
+    let pad = tiff
+        .bytes
+        .get(end..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&b| b == 0xff)
+        .count();
+    let body = tiff.bytes.get(end + pad..).unwrap_or_default();
+    let stride = Packing::Msb
+        .row_bytes(w, 12)
+        .ok_or("Kodak KDC is too large")?;
+    let data = unpack_as(body, w, h, 12, Packing::Msb, stride, "Kodak KDC")?;
+    // A hint: the Z981's and Z990's letters are wrong, and the P712's preview is grey.
+    let hint = tiff.bytes_of(&kdc, KDC_FILTER)?.and_then(filter_letters);
+    Ok(Image {
+        width: w,
+        height: h,
+        data,
+        cfa: None,
+        hint,
+        area: (0, 0, w as u32, h as u32),
+        crop: (0, 0, w as u32, h as u32),
+        black: None,
+        white: Some(4095.0),
+    })
+}
+
+/// A filter written as letters, "RGGB" and the like, as colour indices.
+pub(crate) fn filter_letters(letters: &[u8]) -> Option<[u8; 4]> {
+    let colour = |c: &u8| match c {
+        b'R' => Some(0),
+        b'G' => Some(1),
+        b'B' => Some(2),
+        _ => None,
+    };
+    let v: Option<Vec<u8>> = letters.get(..4)?.iter().map(colour).collect();
+    v?.try_into().ok()
+}
+
 /// A Canon lossless JPEG cut into `slices` (count, width, last width), whole if none.
 fn canon_lossless(
     tiff: &Tiff,
@@ -1472,15 +1538,23 @@ pub(crate) fn finish_with(
         })
     };
     let mut fitted = fit(&raw);
-    if let (false, Some(guess)) = (stated, guess) {
+    if let Some(guess) = guess {
         // The filter was read from the samples: keep whichever reading fits the preview
-        // best, red and blue either way round and the greens on either diagonal.
+        // best, red and blue either way round and the greens on either diagonal. A hint the
+        // greens agree with gives way only to red and blue swapped fitting at least twice as
+        // well: Kodak's Z990 says RGGB of a BGGR sensor (fits 4x apart), while a monochrome
+        // preview (the P712's) fits either within a percent.
+        let margin = if stated { 2.0 } else { 1.0 };
         let bayers = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]];
-        for other in bayers.into_iter().filter(|&b| b != guess) {
+        let swapped = guess.map(|c| 2 - c);
+        for other in bayers
+            .into_iter()
+            .filter(|&b| b != guess && (!stated || b == swapped))
+        {
             let keep = raw.cfa;
             raw.cfa = Some(Cfa::bayer(other));
             match fit(&raw) {
-                Some(found) if fitted.is_none_or(|(_, residual)| found.1 < residual) => {
+                Some(found) if fitted.is_none_or(|(_, residual)| found.1 * margin < residual) => {
                     fitted = Some(found)
                 }
                 _ => raw.cfa = keep,

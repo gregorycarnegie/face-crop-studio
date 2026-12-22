@@ -124,14 +124,7 @@ fn kodak_header(bytes: &[u8], max_pixels: usize) -> Option<Found<'_, Cfa>> {
     };
     let len = u16_at(84)? | u16_at(86)? << 16;
     let (w, h) = (u16_at(88)?, u16_at(90)?);
-    let colour = |c: &u8| match c {
-        b'R' => Some(0),
-        b'G' => Some(1),
-        b'B' => Some(2),
-        _ => None,
-    };
-    let letters = bytes.get(92..96)?;
-    let cfa = <[u8; 4]>::try_from(letters.iter().map(colour).collect::<Option<Vec<u8>>>()?).ok()?;
+    let cfa = camera::filter_letters(bytes.get(92..96)?)?;
     let body = bytes.get(len..)?;
     (w > 0 && w.saturating_mul(h) <= max_pixels && body.len() >= w * h)
         .then(|| (body, (w, h, w, 8, Packing::Msb), Some(Cfa::bayer(cfa))))
