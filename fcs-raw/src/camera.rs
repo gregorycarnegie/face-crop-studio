@@ -20,6 +20,9 @@ const MAKE: u16 = 271;
 const STRIP_OFFSETS: u16 = 273;
 const ORIENTATION: u16 = 274;
 const STRIP_BYTE_COUNTS: u16 = 279;
+const TILE_WIDTH: u16 = 322;
+const TILE_OFFSETS: u16 = 324;
+const TILE_BYTE_COUNTS: u16 = 325;
 const SUB_IFDS: u16 = 330;
 const JPEG_OFFSET: u16 = 513;
 const JPEG_LENGTH: u16 = 514;
@@ -115,7 +118,18 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else {
         tiff_image(&tiff, &ifds, &make, max_pixels)?
     };
-    let orientation = tiff.uint_or(ifd0, ORIENTATION, 1)?;
+    // IFD0's, else Leaf's rotation, else the first other directory's (Sinar's STI says it
+    // only of the raw).
+    let orientation = match tiff.uint_or(ifd0, ORIENTATION, 1)? {
+        1 => leaf_rotation(&tiff, ifd0)
+            .or_else(|| {
+                ifds.iter()
+                    .filter_map(|ifd| tiff.uint_or(ifd, ORIENTATION, 1).ok())
+                    .find(|&o| o != 1)
+            })
+            .unwrap_or(1),
+        o => o,
+    };
     let previews = previews(&tiff, &ifds);
     Ok(finish_with(
         image,
@@ -344,7 +358,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         LOSSLESS_JPEG
             if hasselblad::pairs_scan(
                 tiff.bytes
-                    .get(tiff.uint(raw, STRIP_OFFSETS)? as usize..)
+                    .get(tiff.uint_or(raw, STRIP_OFFSETS, 0)? as usize..)
                     .unwrap_or_default(),
             )
             .is_some() =>
@@ -367,7 +381,8 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             let (mcus, luma) = ycc_tiles(tiff, &layout, w, h)?;
             ycc_rgb(&mcus, w / 2, h / (luma / 2), luma).0
         }
-        LOSSLESS_JPEG => {
+        // Leaf's MOS mark their lossless JPEG 99.
+        LOSSLESS_JPEG | 99 => {
             let layout = Layout::of(tiff, raw, w, h, max_pixels)?;
             match quad_tiles(tiff, &layout, w, h)? {
                 Some(data) => data,
@@ -488,6 +503,11 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         }
         c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
     };
+    let data = if leaf_folded(tiff, &ifds[0]) {
+        unfold_rows(&data, w, h)
+    } else {
+        data
+    };
     let area = (0, 0, w as u32, h as u32);
     let crop = match (
         tiff.get(raw, DEFAULT_CROP_ORIGIN)?,
@@ -530,7 +550,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         cfa: cfa_of(tiff, raw)
             .or_else(|| exif_cfa(tiff, ifd0))
             .map(Cfa::bayer),
-        hint: None,
+        hint: leaf_filter(tiff, ifd0),
         area,
         crop,
         black,
@@ -664,8 +684,15 @@ fn pentax_note<'a>(tiff: &Tiff<'a>, ifd0: &Ifd) -> Option<(Tiff<'a>, Ifd)> {
 
 /// A directory's strips, joined.
 fn strips<'a>(tiff: &Tiff<'a>, ifd: &Ifd) -> Result<std::borrow::Cow<'a, [u8]>> {
-    let offsets = tiff.need(ifd, STRIP_OFFSETS)?;
-    let counts = tiff.need(ifd, STRIP_BYTE_COUNTS)?;
+    // Tiles as wide as the image are strips by another name (Leaf's MOS, Sinar's STI).
+    let tiled = !ifd.has(STRIP_OFFSETS)
+        && tiff.uint_or(ifd, TILE_WIDTH, 0)? == tiff.uint_or(ifd, IMAGE_WIDTH, 1)?;
+    let (offsets, counts) = if tiled {
+        (TILE_OFFSETS, TILE_BYTE_COUNTS)
+    } else {
+        (STRIP_OFFSETS, STRIP_BYTE_COUNTS)
+    };
+    let (offsets, counts) = (tiff.need(ifd, offsets)?, tiff.need(ifd, counts)?);
     let piece = |o: f64, c: f64| {
         let (o, c) = (o as usize, c as usize);
         o.checked_add(c)
@@ -1026,6 +1053,67 @@ fn canon_tif(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
     let stream = tiff.bytes.get(at..).ok_or(none)?;
     let (_, jw, _, _) = lossless_frame(stream).ok_or(none)?;
     canon_lossless(tiff, ifd0, stream, &[0.0, jw as f64, jw as f64], max_pixels)
+}
+
+/// Leaf's private data, named entries ("PKTS"), one of which marks rows stored folded.
+const LEAF_DATA: u16 = 0x8606;
+
+/// The value of the entry `name` in a Leaf file's private data.
+/// Each entry: "PKTS", a 4-byte version, a 40-byte name, a 4-byte size, the value.
+fn leaf_entry<'a>(tiff: &Tiff<'a>, ifd0: &Ifd, name: &[u8]) -> Option<&'a [u8]> {
+    let data = tiff.bytes_of(ifd0, LEAF_DATA).ok()??;
+    let at = data.windows(4).enumerate().find_map(|(at, w)| {
+        let named = data.get(at + 8..at + 48)?.split(|&b| b == 0).next() == Some(name);
+        (w == b"PKTS" && named).then_some(at)
+    })?;
+    let size = u32::from_be_bytes(data.get(at + 48..at + 52)?.try_into().ok()?) as usize;
+    data.get(at + 52..(at + 52).checked_add(size)?)
+}
+
+/// Whether a Leaf file stores its rows folded, top and bottom in turn: its private data
+/// has a non-zero "Rows_data" entry, as only the AFi-II 12 of the corpus's Leaf backs does.
+fn leaf_folded(tiff: &Tiff, ifd0: &Ifd) -> bool {
+    leaf_entry(tiff, ifd0, b"Rows_data").is_some_and(|v| v.iter().any(|&b| b != 0))
+}
+
+/// A Leaf back's filter, its entry giving each position's colour (0 blue, 1 red, 2 and 3
+/// the greens): "1 3 2 0" is RGGB and "2 0 1 3" GBRG, as LibRaw reads the corpus's three.
+fn leaf_filter(tiff: &Tiff, ifd0: &Ifd) -> Option<[u8; 4]> {
+    let text = leaf_entry(tiff, ifd0, b"CaptProf_mosaic_pattern")?;
+    let codes = text
+        .split(|&b| b == 0)
+        .next()?
+        .split(|b| b.is_ascii_whitespace());
+    let colours: Option<Vec<u8>> = codes
+        .map(|c| match c {
+            b"0" => Some(2),
+            b"1" => Some(0),
+            b"2" | b"3" => Some(1),
+            _ => None,
+        })
+        .collect();
+    colours?.try_into().ok()
+}
+
+/// A Leaf back's rotation of the image (degrees, as text) as an EXIF orientation.
+fn leaf_rotation(tiff: &Tiff, ifd0: &Ifd) -> Option<u32> {
+    let text = leaf_entry(tiff, ifd0, b"ImgProf_rotation_angle")?;
+    match text.split(|&b| b == 0).next()? {
+        b"90" => Some(6),
+        b"180" => Some(3),
+        b"270" => Some(8),
+        _ => None,
+    }
+}
+
+/// Rows stored top, bottom, second, second from the bottom and so on, in their order.
+fn unfold_rows(data: &[u16], w: usize, h: usize) -> Vec<u16> {
+    let mut out = vec![0; data.len()];
+    for (i, row) in data.chunks_exact(w).take(h).enumerate() {
+        let y = if i % 2 == 0 { i / 2 } else { h - 1 - i / 2 };
+        out[y * w..][..w].copy_from_slice(row);
+    }
+    out
 }
 
 /// Kodak's DCS 460 and EOS DCS write companded 8-bit samples: the largest uncompressed
@@ -1879,6 +1967,50 @@ mod tests {
             };
             expect_that!(filter_of(&image), eq(want));
         }
+    }
+
+    #[gtest]
+    fn leaf_entries_give_filter_rotation_and_folding() {
+        let entry = |name: &str, value: &[u8]| {
+            let mut e = b"PKTS\0\0\0\x01".to_vec();
+            let mut n = name.as_bytes().to_vec();
+            n.resize(40, 0);
+            e.extend(n);
+            e.extend((value.len() as u32).to_be_bytes());
+            e.extend(value);
+            e
+        };
+        let mut blob = entry("CaptProf_mosaic_pattern", b"2\n0\n1\n3\0");
+        blob.extend(entry("ImgProf_rotation_angle", b"90\0"));
+        blob.extend(entry("Rows_data", &[0, 0, 0, 1]));
+        // One directory holding the blob as an ASCII tag.
+        let mut file = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        file.extend(LEAF_DATA.to_le_bytes());
+        file.extend(2u16.to_le_bytes());
+        file.extend((blob.len() as u32).to_le_bytes());
+        file.extend(26u32.to_le_bytes());
+        file.extend([0; 4]);
+        file.extend(&blob);
+        let tiff = Tiff::new(&file).unwrap();
+        let ifd0 = tiff.ifd(8).unwrap();
+        expect_that!(leaf_filter(&tiff, &ifd0), some(eq([1, 2, 0, 1])));
+        expect_that!(leaf_rotation(&tiff, &ifd0), some(eq(6)));
+        expect_that!(leaf_folded(&tiff, &ifd0), eq(true));
+        expect_that!(leaf_entry(&tiff, &ifd0, b"Rows"), none());
+    }
+
+    #[rstest]
+    fn folded_rows_are_put_in_order(#[values(5, 6)] h: usize) {
+        let w = 3;
+        let stored: Vec<u16> = (0..w * h).map(|i| (i / w) as u16).collect();
+        let out = unfold_rows(&stored, w, h);
+        let rows: Vec<u16> = out.iter().step_by(w).copied().collect();
+        let want: Vec<u16> = if h == 5 {
+            vec![0, 2, 4, 3, 1]
+        } else {
+            vec![0, 2, 4, 5, 3, 1]
+        };
+        assert_that!(rows, eq(&want));
     }
 
     #[rstest]
