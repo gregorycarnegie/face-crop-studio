@@ -129,12 +129,12 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             }
         }
     }
-    let image = if bytes.get(8..10) == Some(b"CR") {
-        cr2(&tiff, &chain, max_pixels)?
+    let (image, partial) = if bytes.get(8..10) == Some(b"CR") {
+        (cr2(&tiff, &chain, max_pixels)?, false)
     } else if tiff.u16_at(2) == Some(0x55) {
         panasonic_image(&tiff, ifd0, &make, max_pixels)?
     } else {
-        tiff_image(&tiff, &ifds, &make, max_pixels)?
+        (tiff_image(&tiff, &ifds, &make, max_pixels)?, false)
     };
     // IFD0's, else Leaf's rotation, else the first other directory's (Sinar's STI says it
     // only of the raw).
@@ -150,12 +150,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     let mut previews = previews(&tiff, &ifds);
     previews.extend(olympus_preview(&tiff, ifd0));
-    Ok(finish_with(
-        image,
-        &previews,
-        &thumbnails(&tiff, &ifds),
-        orientation,
-    ))
+    let thumbnails = thumbnails(&tiff, &ifds);
+    let raw = finish_with(image, &previews, &thumbnails, orientation);
+    Ok(Raw { partial, ..raw })
 }
 
 /// The directories' uncompressed 8-bit RGB thumbnails, for files without a JPEG preview.
@@ -1546,7 +1543,13 @@ const PANA_JPEG: u16 = 0x2e;
 const PANA_COMPRESSED: u32 = 34316;
 
 /// Panasonic RW2 and RWL, and the RAW files before them.
-fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Result<Image> {
+/// The image, and whether damage left only part of it.
+fn panasonic_image(
+    tiff: &Tiff,
+    ifd0: &Ifd,
+    make: &str,
+    max_pixels: usize,
+) -> Result<(Image, bool)> {
     let w = tiff.uint(ifd0, PANA_WIDTH)? as usize;
     let h = tiff.uint(ifd0, PANA_HEIGHT)? as usize;
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
@@ -1563,6 +1566,7 @@ fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Re
         .bytes
         .get(start..)
         .ok_or("Panasonic raw data lies outside the file")?;
+    let mut partial = false;
     let samples = match (format, compression) {
         (0..=5, _) => {
             // The generations differ in ways the tags do not all say: the 14-pixel codec, or
@@ -1633,15 +1637,19 @@ fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Re
             }
             panasonic::decode_packed(data, w, h, bits, 0, false)
         }
-        (8, _) => panasonic::decode_v8(
-            tiff.bytes,
-            |t| {
-                tiff.bytes_of(ifd0, t)?
-                    .ok_or_else(|| format!("Panasonic raw format 8 lacks tag {t:#x}").into())
-            },
-            w,
-            h,
-        )?,
+        (8, _) => {
+            let samples;
+            (samples, partial) = panasonic::decode_v8(
+                tiff.bytes,
+                |t| {
+                    tiff.bytes_of(ifd0, t)?
+                        .ok_or_else(|| format!("Panasonic raw format 8 lacks tag {t:#x}").into())
+                },
+                w,
+                h,
+            )?;
+            samples
+        }
         (f, _) => return Err(format!("Panasonic raw format {f} is not supported yet").into()),
     };
     let [top, left, bottom, right] = PANA_BORDERS.map(|t| tiff.uint_or(ifd0, t, 0).unwrap_or(0));
@@ -1665,7 +1673,7 @@ fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Re
         _ => None,
     }
     .map(|c: [u8; 4]| shifted(c, area.0, area.1));
-    Ok(Image {
+    let image = Image {
         width: w,
         height: h,
         data: samples,
@@ -1675,7 +1683,8 @@ fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Re
         crop: (0, 0, area.2, area.3),
         black,
         white: None,
-    })
+    };
+    Ok((image, partial))
 }
 
 /// A 2x2 filter given at the sensor's corner, as seen from `(x, y)`.
@@ -1905,6 +1914,7 @@ pub(crate) fn finish_with(
         } else {
             1
         },
+        partial: false,
     };
     let fit = |raw: &Raw| {
         fit::fit(raw, previews, &DEFAULT_TONE_CURVE).or_else(|| {

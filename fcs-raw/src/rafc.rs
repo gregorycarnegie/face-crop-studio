@@ -72,7 +72,7 @@ pub(crate) fn decode(
     height: usize,
     bits: u32,
     xtrans: bool,
-) -> Result<Vec<u16>> {
+) -> Result<(Vec<u16>, bool)> {
     let h = src.get(..16).ok_or_else(|| corrupt("truncated header"))?;
     if !h.starts_with(b"IS") {
         return Err(corrupt("missing compression signature"));
@@ -136,10 +136,8 @@ pub(crate) fn decode(
         let end = offset
             .checked_add(size)
             .ok_or_else(|| corrupt("stripe size overflow"))?;
-        let bytes = src
-            .get(offset..end)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| corrupt("stripe outside file"))?;
+        // A file cut short leaves its last stripes short or empty: damage, as below.
+        let bytes = &src[offset.min(src.len())..end.min(src.len())];
         let quantizers = if flag == 0 {
             Some(
                 src.get(
@@ -159,7 +157,7 @@ pub(crate) fn decode(
         offset = end;
     }
     // The stripes are independent: a thread each (a few to a dozen).
-    let decoded: Vec<Vec<u16>> = std::thread::scope(|scope| {
+    let decoded: Vec<(Vec<u16>, usize)> = std::thread::scope(|scope| {
         let jobs: Vec<_> = stripes
             .iter()
             .map(|s| scope.spawn(move || decode_stripe(s, height, bits, xtrans)))
@@ -168,8 +166,12 @@ pub(crate) fn decode(
             .map(|j| j.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect::<Result<_>>()
     })?;
+    if decoded.iter().all(|(_, rows)| *rows == 0) {
+        return Err(corrupt("no stripe decodes"));
+    }
+    let partial = decoded.iter().any(|(_, rows)| *rows < height);
     let mut output = vec![0; n];
-    for (i, (stripe, data)) in stripes.iter().zip(&decoded).enumerate() {
+    for (i, (stripe, (data, _))) in stripes.iter().zip(&decoded).enumerate() {
         for (row, samples) in output
             .chunks_exact_mut(width)
             .zip(data.chunks_exact(stripe.width))
@@ -179,7 +181,7 @@ pub(crate) fn decode(
                 .copy_from_slice(samples);
         }
     }
-    Ok(output)
+    Ok((output, partial))
 }
 
 struct Bits<'a> {
@@ -574,7 +576,14 @@ fn placement(xtrans: bool, width: usize, stride: usize) -> [Vec<usize>; 6] {
     })
 }
 
-fn decode_stripe(stripe: &Stripe<'_>, height: usize, bits: u32, xtrans: bool) -> Result<Vec<u16>> {
+/// A stripe's samples and how many of its rows they are: on damage, the rows decoded
+/// before it (each six-row group is checked only as a whole).
+fn decode_stripe(
+    stripe: &Stripe<'_>,
+    height: usize,
+    bits: u32,
+    xtrans: bool,
+) -> Result<(Vec<u16>, usize)> {
     let size = if xtrans { BLOCK * 2 / 3 } else { BLOCK / 2 };
     let stride = size + 2;
     let max = (1u32 << bits) - 1;
@@ -612,7 +621,9 @@ fn decode_stripe(stripe: &Stripe<'_>, height: usize, bits: u32, xtrans: bool) ->
             group = Group::new(near, max, bits);
             last_near = Some(near);
         }
-        coder.group(&group, &mut buf, size)?;
+        if coder.group(&group, &mut buf, size).is_err() {
+            return Ok((output, index * 6));
+        }
         for row in &place {
             output.extend(row.iter().map(|&at| buf[at] as u16));
         }
@@ -624,7 +635,7 @@ fn decode_stripe(stripe: &Stripe<'_>, height: usize, bits: u32, xtrans: bool) ->
             );
         }
     }
-    Ok(output)
+    Ok((output, height))
 }
 
 #[cfg(test)]
@@ -635,15 +646,15 @@ mod tests {
     /// A one-byte stripe declaring the tallest height the header can carry fails as corrupt (its capacity hint is
     /// capped at the stripe's bits, not the declared height × 768 samples).
     #[test]
-    fn a_tiny_stripe_with_a_huge_height_is_corrupt() {
+    fn a_tiny_stripe_with_a_huge_height_decodes_nothing() {
         let stripe = Stripe {
             bytes: &[0],
             quantizers: None,
             width: BLOCK,
         };
         for xtrans in [false, true] {
-            let got = decode_stripe(&stripe, 65532, 14, xtrans);
-            assert!(got.is_err(), "xtrans {xtrans}: {got:?}");
+            let (samples, rows) = decode_stripe(&stripe, 65532, 14, xtrans).unwrap();
+            assert_eq!((samples.len(), rows), (0, 0), "xtrans {xtrans}");
         }
     }
 
@@ -734,7 +745,7 @@ mod tests {
                 for q in [None, Some([2, 0, 5].as_slice())] {
                     let src = compressed(bits, xtrans, q);
                     let out = decode(&src, 780, 18, bits, xtrans).unwrap();
-                    assert_eq!(out, vec![0; 780 * 18]);
+                    assert_eq!(out, (vec![0; 780 * 18], false));
                 }
             }
         }
@@ -743,20 +754,44 @@ mod tests {
     #[test]
     fn malformed_headers_and_truncated_entropy_are_errors() {
         let valid = compressed(14, true, Some(&[1, 2, 0]));
-        for len in (0..96).chain([valid.len() / 2, valid.len() - 1]) {
+        for len in 0..96 {
             assert!(
                 decode(&valid[..len], 780, 18, 14, true).is_err(),
                 "length {len}"
             );
         }
-        for at in [2, 3, 4, 5, 7, 9, 11, 13, 14, 16] {
+        for at in [2, 3, 4, 5, 7, 9, 11, 13, 14] {
             let mut src = valid.clone();
             src[at] ^= 0xff;
             assert!(decode(&src, 780, 18, 14, true).is_err(), "header byte {at}");
         }
+        // A stripe size past the end of the file reads as the file cut short.
+        let mut src = valid.clone();
+        src[16] ^= 0xff;
+        assert!(decode(&src, 780, 18, 14, true).unwrap().1);
         assert!(decode(&valid, usize::MAX, usize::MAX, 14, true).is_err());
         let mut reader = Bits::new(&[0; 64]);
         assert!(reader.residual(0, 14, 16384, 41).is_err());
+    }
+
+    #[test]
+    fn damage_keeps_the_groups_before_it() {
+        let valid = compressed(14, false, Some(&[1, 2, 0]));
+        let (full, partial) = decode(&valid, 780, 18, 14, false).unwrap();
+        assert!(!partial);
+        // The second stripe cut short by the end of the file: flagged, the first intact.
+        let stream = (valid.len() - 96) / 2;
+        let (out, partial) =
+            decode(&valid[..valid.len() - stream / 2], 780, 18, 14, false).unwrap();
+        assert!(partial);
+        assert_eq!(out, full);
+        // Ones where the first stripe's codes should be: an escape out of range at once.
+        let mut damaged = valid.clone();
+        damaged[96..96 + stream / 2].fill(0);
+        let (_, partial) = decode(&damaged, 780, 18, 14, false).unwrap();
+        assert!(partial);
+        // With no stripe left there is no image.
+        assert!(decode(&valid[..96], 780, 18, 14, false).is_err());
     }
 
     #[test]

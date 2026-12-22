@@ -118,6 +118,9 @@ pub struct Raw {
     pub warp: Option<Warp>,
     /// EXIF orientation, 1 to 8.
     pub orientation: u16,
+    /// True when the file is damaged and only part of the image could be read: the rest
+    /// is filled with zeros, which develop to black. Worth telling the user.
+    pub partial: bool,
 }
 
 /// Black levels: a repeating pattern plus per-row and per-column deltas.
@@ -326,6 +329,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         } else {
             1
         },
+        partial: false,
     })
 }
 

@@ -134,11 +134,14 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         .ok_or("Fujifilm RAW data lies outside the file")?;
     let xtrans = table.iter().any(|(t, _)| *t == XTRANS);
     let short = samples.len() < w * h * bits as usize / 8;
+    let mut partial = false;
     // Packed samples: most significant first in little-endian 32-bit words, but least
     // significant first in some 12-bit files (X-Pro1), so the two are compared.
     let data = if short && samples.starts_with(b"IS") {
         compressed_layout(&table, xtrans)?;
-        rafc::decode(samples, w, h, bits, xtrans)?
+        let data;
+        (data, partial) = rafc::decode(samples, w, h, bits, xtrans)?;
+        data
     } else if short {
         return Err("Fujifilm RAF data is compressed in a way fcs-raw does not read".into());
     } else if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
@@ -169,7 +172,8 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         black,
         white: None,
     };
-    Ok(camera::finish(image, &previews, orientation))
+    let raw = camera::finish(image, &previews, orientation);
+    Ok(Raw { partial, ..raw })
 }
 
 /// The compressor fixes where the colours lie: one X-Trans arrangement, or a Bayer pattern

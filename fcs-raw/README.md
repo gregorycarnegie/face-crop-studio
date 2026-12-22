@@ -46,6 +46,18 @@ GPR; and headerless sensor dumps (CHDK, Raspberry Pi and others). Four-colour fi
 (CMYG, and Sony's red, green, blue and emerald) are developed to RGB before the colour fit.
 Nikon's High Efficiency NEFs (TicoRAW) are refused with an error that says so.
 
+Other pictures open too, as finished images: a JPEG under any name (phones have saved them
+as `.dng`), Casio's CAM files (the QV-10 series' own coding and the QV-5000SX's JPEG), and
+any file compressed with bzip2. They come back as linear RGB with no colour matrix, which
+develops back to the same picture.
+
+Damaged files cost only what the damage touches, where a format's pieces decode on their
+own (RW2 strips, compressed RAF stripes, CR3 tiles and planes): the image comes back with
+`raw.partial` set and zeros, black once developed, where data was lost. A piece the end of
+the file cuts short keeps the rows read before; damage inside the data is found where the
+coding breaks its own rules, which can be some rows after it began. When none of the
+picture survives, decoding fails.
+
 ## How it is checked
 
 - **Verus** proves the readers, inline in the source: TIFF integer reads

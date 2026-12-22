@@ -174,6 +174,7 @@ mod tests {
             exposure: 0.0,
             warp: None,
             orientation: 1,
+            partial: false,
         }
     }
 

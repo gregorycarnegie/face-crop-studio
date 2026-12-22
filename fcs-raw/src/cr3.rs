@@ -554,25 +554,29 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// A whole band, `width` x `height`, each coefficient multiplied by `scale(row, column)`.
+/// A whole band, `width` x `height`, each coefficient multiplied by `scale(row, column)`,
+/// and how many of its lines decoded: on damage the rest are zero.
 fn band(
     data: &[u8],
     width: usize,
     height: usize,
     base: bool,
     scale: impl Fn(usize, usize) -> i32,
-) -> Result<Vec<i32>> {
+) -> (Vec<i32>, usize) {
     let mut lines = Lines::new(data, width);
     let mut out = Vec::with_capacity(width * height);
     for y in 0..height {
-        let line = if base { lines.base()? } else { lines.high()? };
+        let Ok(line) = (if base { lines.base() } else { lines.high() }) else {
+            out.resize(width * height, 0);
+            return (out, y);
+        };
         out.extend(
             line.iter()
                 .enumerate()
                 .map(|(x, &v)| v.wrapping_mul(scale(y, x))),
         );
     }
-    Ok(out)
+    (out, height)
 }
 
 /// The quantiser step for a q parameter (section 7.1).
@@ -798,9 +802,17 @@ fn tile_plane(
     (left, right): (bool, bool),
     steps: Option<&[Vec<i32>; LEVELS]>,
     qw: usize,
-) -> Result<Vec<i32>> {
+) -> (Vec<i32>, usize) {
     if levels == 0 {
-        return band(bands[0].data, w, h, true, |_, _| 1);
+        // Lossless values are 14-bit samples less 8192: a line straying outside is where
+        // damage began, though the data runs out only later.
+        let (plane, good) = band(bands[0].data, w, h, true, |_, _| 1);
+        let good = plane
+            .chunks_exact(w)
+            .take(good)
+            .position(|line| line.iter().any(|v| !(-8192..8192).contains(v)))
+            .unwrap_or(good);
+        return (plane, good);
     }
     let geo = widths(w, left, right);
     let mut m = [h; LEVELS + 1];
@@ -825,23 +837,28 @@ fn tile_plane(
             (i64::from(qbase) + ((i64::from(s) * i64::from(qmult)) >> 3)).clamp(1, 0x168000) as i32
         }
     };
-    let mut ll = band(
+    // A damaged band of a transform spoils every row, so the plane is lost whole.
+    let mut whole = true;
+    let ll = band(
         bands[0].data,
         geo[LEVELS - 1].1,
         m[LEVELS],
         true,
         scale(&bands[0], LEVELS, 0),
-    )?;
+    );
+    whole &= ll.1 == m[LEVELS];
+    let mut ll = ll.0;
     for l in (1..=LEVELS).rev() {
         let (hw, lw, ow) = geo[l - 1];
         let b = &bands[1 + 3 * (LEVELS - l)..][..3];
         let (top, bottom) = (m[l - 1].div_ceil(2), m[l - 1] / 2);
-        let hl = band(b[0].data, hw, top, false, scale(&b[0], l, extra))?;
-        let lh = band(b[1].data, lw, bottom, false, scale(&b[1], l, 0))?;
-        let hh = band(b[2].data, hw, bottom, false, scale(&b[2], l, extra))?;
-        ll = synth_2d([&ll, &hl, &lh, &hh], (lw, hw), left, ow, m[l - 1]);
+        let hl = band(b[0].data, hw, top, false, scale(&b[0], l, extra));
+        let lh = band(b[1].data, lw, bottom, false, scale(&b[1], l, 0));
+        let hh = band(b[2].data, hw, bottom, false, scale(&b[2], l, extra));
+        whole &= hl.1 == top && lh.1 == bottom && hh.1 == bottom;
+        ll = synth_2d([&ll, &hl.0, &lh.0, &hh.0], (lw, hw), left, ow, m[l - 1]);
     }
-    Ok(ll)
+    (ll, if whole { h } else { 0 })
 }
 
 /// Decode a CR3, refusing images over `max_pixels`.
@@ -864,6 +881,8 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let tiles = tiles(sample, &h)?;
     let mut data = vec![0u16; h.width * h.height];
     let (pw, ph) = (h.width / 2, h.height / 2);
+    // Whether damage cost any rows, and how far down the most whole tile reaches.
+    let (mut partial, mut reach) = (false, 0);
     let mut x0 = 0;
     for (t, tile) in tiles.iter().enumerate() {
         let tw = (h.tile_width / 2).min(pw - x0);
@@ -874,16 +893,24 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         } else {
             None
         };
-        for (p, bands) in tile.planes.iter().enumerate() {
-            let samples = tile_plane(
-                bands,
-                tw,
-                ph,
-                h.levels,
-                seams,
-                qp.as_ref().map(|(s, _)| s),
-                qp.as_ref().map_or(1, |&(_, qw)| qw),
-            )?;
+        let planes: Vec<(Vec<i32>, usize)> = tile
+            .planes
+            .iter()
+            .map(|bands| {
+                tile_plane(
+                    bands,
+                    tw,
+                    ph,
+                    h.levels,
+                    seams,
+                    qp.as_ref().map(|(s, _)| s),
+                    qp.as_ref().map_or(1, |&(_, qw)| qw),
+                )
+            })
+            .collect();
+        let mut rows = ph;
+        for (p, (samples, good)) in planes.iter().enumerate() {
+            rows = rows.min(*good);
             let dy = (p >> 1) ^ usize::from(h.layout >> 1);
             let dx = (p & 1) ^ usize::from(h.layout & 1);
             for y in 0..ph {
@@ -891,6 +918,14 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
                 for (x, &v) in samples[y * tw..][..tw].iter().enumerate() {
                     row[2 * (x0 + x) + dx] = v.saturating_add(8192).clamp(0, 16383) as u16;
                 }
+            }
+        }
+        // Damage: zero the tile from its first lost row, in every plane alike.
+        reach = reach.max(2 * rows);
+        if rows < ph {
+            partial = true;
+            for row in data[2 * rows * h.width..].chunks_exact_mut(h.width) {
+                row[2 * x0..2 * (x0 + tw)].fill(0);
             }
         }
         x0 += tw;
@@ -922,6 +957,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let orientation = tiff_of(b"CMT1")
         .and_then(|t| t.uint_or(&t.ifd(t.first_ifd).ok()?, ORIENTATION, 1).ok())
         .unwrap_or(1);
+    if reach <= area.1 as usize {
+        return Err("CR3 subband is truncated: none of the image survives".into());
+    }
     let black = camera::masked_black(&data, h.width, area);
     let image = Image {
         width: h.width,
@@ -939,7 +977,8 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         .map(|&(_, s)| s)
         .filter(|s| s.starts_with(&[0xff, 0xd8]))
         .collect();
-    Ok(camera::finish(image, &previews, orientation))
+    let raw = camera::finish(image, &previews, orientation);
+    Ok(Raw { partial, ..raw })
 }
 
 #[cfg(test)]
@@ -1267,6 +1306,37 @@ mod tests {
         };
         let at = (ftyp.len() + moov_of(0).len() + 8) as u64;
         [ftyp, moov_of(at), boxed(b"mdat", &sample)].concat()
+    }
+
+    #[gtest]
+    fn a_band_keeps_the_lines_before_its_data_runs_out() {
+        let data = first_line(&[5, -3, 7]);
+        expect_that!(
+            band(&data, 3, 1, true, |_, _| 2),
+            eq(&(vec![10, -6, 14], 1))
+        );
+        expect_that!(
+            band(&data, 3, 2, true, |_, _| 2),
+            eq(&(vec![10, -6, 14, 0, 0, 0], 1))
+        );
+        expect_that!(band(&[], 3, 2, true, |_, _| 2), eq(&(vec![0; 6], 0)));
+        // A lossless value outside 14 bits is damage too, though the data has not run out.
+        let plane = |values: &[i32]| {
+            let data = first_line(values);
+            let bands = [Band {
+                data: &data,
+                q: 0,
+                qbase: 0,
+                qmult: 0,
+            }];
+            tile_plane(&bands, values.len(), 1, 0, (false, false), None, 1).1
+        };
+        // Steps small enough for the Rice parameter to keep up.
+        let ramp = |last: i32| [3, 9, 27, 81, 243, 729, 2187, 6000, last];
+        expect_that!(plane(&ramp(8191)), eq(1));
+        expect_that!(plane(&ramp(8192)), eq(0));
+        expect_that!(plane(&ramp(-8192)), eq(1));
+        expect_that!(plane(&ramp(-8193)), eq(0));
     }
 
     #[rstest]

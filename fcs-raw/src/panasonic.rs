@@ -243,12 +243,16 @@ fn v8_array<const N: usize>(tag: &[u8]) -> Option<Vec<usize>> {
 /// top sample first; a sample is the one two columns left in its row plus a JPEG-style
 /// difference whose bit count is Huffman coded (tag 0x40), and the first two of each row
 /// start from the samples two rows up. Bits are read least significant first within bytes.
+/// Damage comes back flagged partial, with zeros for what is lost: a strip the end of the
+/// file cuts short keeps the rows read before its data ran out, but one that has all the
+/// bytes it declares and still runs out is damaged somewhere unknown and none of it is kept.
+/// With every strip lost there is no image.
 pub(crate) fn decode_v8<'a>(
     file: &'a [u8],
     tag: impl Fn(u16) -> Result<&'a [u8]>,
     width: usize,
     height: usize,
-) -> Result<Vec<u16>> {
+) -> Result<(Vec<u16>, bool)> {
     let lut = v8_codes(tag(0x40)?)?;
     let bad = || Error::from("Panasonic raw format 8 has malformed strips");
     let [offsets, lengths] = [0x44, 0x46].map(|t| tag(t).map(v8_array::<4>));
@@ -269,15 +273,18 @@ pub(crate) fn decode_v8<'a>(
         return Err(bad());
     }
     let mut out = vec![0u16; width * height];
+    let (mut partial, mut lost) = (false, 0);
     let mut left = 0;
     for k in 0..n {
         let data = file
             .get(offsets[k]..)
-            .and_then(|d| d.get(..lengths[k].div_ceil(8)))
             .ok_or("Panasonic raw data lies outside the file")?;
+        let cut_by_file = data.len() < lengths[k].div_ceil(8);
+        let data = &data[..data.len().min(lengths[k].div_ceil(8))];
         let reversed: Vec<u8> = data.iter().map(|b| b.reverse_bits()).collect();
         let mut bits = Bits8::new(&reversed);
-        for y0 in (0..height).step_by(2) {
+        let mut cut = None;
+        'rows: for y0 in (0..height).step_by(2) {
             let mut pred = [[0i32; 2]; 2];
             if y0 > 0 {
                 for (dy, p) in pred.iter_mut().enumerate() {
@@ -289,6 +296,10 @@ pub(crate) fn decode_v8<'a>(
                 for (dy, p) in pred.iter_mut().enumerate() {
                     let (len, s) = lut[usize::from(bits.peek16())];
                     if len == 0 {
+                        if bits.overran() {
+                            cut = Some(y0);
+                            break 'rows;
+                        }
                         return Err("Panasonic raw format 8 data is corrupt".into());
                     }
                     bits.consume(len);
@@ -300,13 +311,25 @@ pub(crate) fn decode_v8<'a>(
                     out[(y0 + dy) * width + left + x] = p[x & 1].clamp(0, 0xffff) as u16;
                 }
             }
+            if bits.overran() {
+                cut = Some(y0);
+                break;
+            }
         }
-        if bits.overran() {
-            return Err("Panasonic raw data ends early".into());
+        if let Some(y0) = cut {
+            let y0 = if cut_by_file { y0 } else { 0 };
+            partial = true;
+            lost += usize::from(y0 == 0);
+            for row in out[y0 * width..].chunks_exact_mut(width) {
+                row[left..left + widths[k]].fill(0);
+            }
         }
         left += widths[k];
     }
-    Ok(out)
+    if lost == n {
+        return Err("Panasonic raw data ends early".into());
+    }
+    Ok((out, partial))
 }
 
 #[cfg(test)]
@@ -631,6 +654,15 @@ mod tests {
         width: usize,
         height: usize,
     ) -> crate::Result<Vec<u16>> {
+        v8_decoded(file, tags, width, height).map(|(samples, _)| samples)
+    }
+
+    fn v8_decoded(
+        file: &[u8],
+        tags: &[(u16, Vec<u8>)],
+        width: usize,
+        height: usize,
+    ) -> crate::Result<(Vec<u16>, bool)> {
         decode_v8(
             file,
             |t| {
@@ -707,28 +739,53 @@ mod tests {
     }
 
     #[gtest]
-    fn format_8_data_cut_short_is_refused() {
-        let samples: Vec<u16> = (0..10 * 4).map(|i| (i * 977 % 16384) as u16).collect();
-        let (file, mut tags) = v8_file(&samples, 10, &[6, 4]);
-        // The last strip claims more bits than the file holds...
-        let lengths = &mut tags.iter_mut().find(|(k, _)| *k == 0x46).unwrap().1;
-        lengths[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
-        expect_that!(
-            v8_decode(&file, &tags, 10, 4).unwrap_err().to_string(),
-            contains_substring("outside the file")
-        );
-        // ...or the data stops before its strip's samples do.
+    fn format_8_data_cut_short_keeps_the_rows_before_the_cut() {
+        let samples: Vec<u16> = (0..10 * 8).map(|i| (i * 977 % 16384) as u16).collect();
         let (mut file, tags) = v8_file(&samples, 10, &[6, 4]);
-        let cut = file.len() - 4;
-        file.truncate(cut);
-        let lengths =
-            (cut - 8 - usize::from(u16::from_le_bytes([tags[2].1[2], tags[2].1[3]])).div_ceil(8))
-                * 8;
-        let mut tags = tags;
-        tags[2].1[6..10].copy_from_slice(&(lengths as u32).to_le_bytes());
+        let (full, _) = v8_decoded(&file, &tags, 10, 8).unwrap();
+        expect_that!(full, eq(&samples));
+        // Half of the last strip's data is gone: its first rows survive, the rest are zero.
+        let offsets = &tags.iter().find(|(k, _)| *k == 0x44).unwrap().1;
+        let start = u32::from_le_bytes(offsets[6..10].try_into().unwrap()) as usize;
+        file.truncate(start + (file.len() - start) / 2);
+        let (cut, partial) = v8_decoded(&file, &tags, 10, 8).unwrap();
+        expect_that!(partial, eq(true));
+        let rows = |v: &[u16], range: std::ops::Range<usize>| -> Vec<Vec<u16>> {
+            v.chunks(10).map(|r| r[range.clone()].to_vec()).collect()
+        };
+        expect_that!(rows(&cut, 0..6), eq(&rows(&samples, 0..6)));
+        let kept = rows(&cut, 6..10)
+            .iter()
+            .zip(rows(&samples, 6..10))
+            .take_while(|(a, b)| *a == b)
+            .count();
+        expect_that!(kept, ge(2));
+        expect_that!(kept, lt(8));
+        expect_that!(kept % 2, eq(0));
+        expect_that!(rows(&cut, 6..10)[kept..].concat(), each(eq(&0)));
+        // A strip declaring fewer bits than its rows need is damaged: none of it is kept.
+        let (file, mut tags) = v8_file(&samples, 10, &[6, 4]);
+        let lengths = &mut tags.iter_mut().find(|(k, _)| *k == 0x46).unwrap().1;
+        let half = u32::from_le_bytes(lengths[6..10].try_into().unwrap()) / 2;
+        lengths[6..10].copy_from_slice(&half.to_le_bytes());
+        let (lost, partial) = v8_decoded(&file, &tags, 10, 8).unwrap();
+        expect_that!(partial, eq(true));
+        expect_that!(rows(&lost, 0..6), eq(&rows(&samples, 0..6)));
+        expect_that!(rows(&lost, 6..10).concat(), each(eq(&0)));
+        // With every strip lost there is no image.
+        let lengths = &mut tags.iter_mut().find(|(k, _)| *k == 0x46).unwrap().1;
+        let half = u32::from_le_bytes(lengths[2..6].try_into().unwrap()) / 2;
+        lengths[2..6].copy_from_slice(&half.to_le_bytes());
         expect_that!(
-            v8_decode(&file, &tags, 10, 4).unwrap_err().to_string(),
+            v8_decode(&file, &tags, 10, 8).unwrap_err().to_string(),
             contains_substring("ends early")
+        );
+        // A strip starting past the end of the file is still refused.
+        let offsets = &mut tags.iter_mut().find(|(k, _)| *k == 0x44).unwrap().1;
+        offsets[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+        expect_that!(
+            v8_decode(&file, &tags, 10, 8).unwrap_err().to_string(),
+            contains_substring("outside the file")
         );
     }
 

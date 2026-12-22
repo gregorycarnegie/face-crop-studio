@@ -1044,6 +1044,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         exposure,
         warp: None,
         orientation: 1,
+        partial: false,
     })
 }
 
