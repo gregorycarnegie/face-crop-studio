@@ -324,6 +324,20 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         }
         // Pentax and Samsung label plain packed samples PackBits; Samsung's 32769 holds
         // 16-bit words and its 32770, without a table of row pointers, 12-bit packing.
+        // Samsung's own 32773 is coded unless the strip holds every sample.
+        PACKBITS
+            if make.eq_ignore_ascii_case("samsung")
+                && strips(tiff, raw)?.len() < w * h * bits as usize / 8 =>
+        {
+            samsung::decode_v3(
+                tiff.bytes
+                    .get(tiff.uint(raw, STRIP_OFFSETS)? as usize..)
+                    .ok_or("Samsung RAW data lies outside the file")?,
+                w,
+                h,
+                bits,
+            )?
+        }
         PACKBITS | SAMSUNG_WORDS => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
         SAMSUNG_PACKED if !raw.has(SAMSUNG_ROWS) => {
             unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?

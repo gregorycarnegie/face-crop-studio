@@ -137,6 +137,104 @@ pub(crate) fn decode_v2(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     Ok(out)
 }
 
+/// Compression 32773's stream: a 14-byte header (option bits at byte 9, a starting value
+/// at bytes 12-13), then rows in Phase One's bit order, each from the next 16-byte boundary.
+/// A row runs in 16-column blocks, even columns then odd (the other way round on odd rows),
+/// and blocks past the last whole one are not coded. A block may change the step every 64
+/// columns, the predictor and the four bit lengths of its quarters; a difference is scaled
+/// by the step and added to the predictor: the previous block's last sample of the colour,
+/// or the mean of two of the colour's samples above (`V3_PICKS`). Samples are held to
+/// `bits`.
+pub(crate) fn decode_v3(data: &[u8], w: usize, h: usize, bits: u32) -> Result<Vec<u16>> {
+    let top = (1i64 << bits.min(16)) - 1;
+    let short = "Samsung RAW data ends early";
+    let header = data.get(..14).ok_or(short)?;
+    let opt = header[9];
+    let init = i64::from(u16::from_le_bytes([header[12], header[13]]));
+    let mut out = vec![0u16; w * h];
+    let mut at = 14usize;
+    for row in 0..h {
+        at = at.next_multiple_of(16);
+        let coded = data.get(at..).ok_or(short)?;
+        let mut bits = Words::new(coded);
+        let mut step = 0i64;
+        let mut mode = 7usize;
+        // The last two lengths given to each of three kinds of quarter.
+        let mut history = [[if row < 2 { 7u32 } else { 4 }; 2]; 3];
+        let mut len = [history[0][0]; 4];
+        for tab in (0..(w + 1).saturating_sub(16)).step_by(16) {
+            if opt & 4 == 0 && tab % 64 == 0 {
+                step = match bits.take(2) {
+                    0 => step,
+                    1 => step - 2,
+                    2 => step + 2,
+                    _ => i64::from(bits.take(12)),
+                };
+            }
+            if opt & 2 != 0 {
+                mode = if bits.take(1) == 1 { 3 } else { 7 };
+            } else if bits.take(1) == 0 {
+                mode = bits.take(3) as usize;
+            }
+            if opt & 1 != 0 || bits.take(1) == 0 {
+                let codes = [0; 4].map(|_| bits.take(2));
+                for (c, code) in codes.into_iter().enumerate() {
+                    let kind = ((row & 1) << 1 | (c & 1)) % 3;
+                    let was = history[kind][0];
+                    len[c] = match code {
+                        0 => was,
+                        1 => was.wrapping_add(1),
+                        2 => was.wrapping_sub(1),
+                        _ => bits.take(4),
+                    };
+                    history[kind] = [history[kind][1], len[c]];
+                }
+            }
+            for c in 0..16 {
+                let col = tab + ((c & 7) << 1 ^ c >> 3 ^ row & 1);
+                let pred = if mode == 7 || row < 2 {
+                    if tab > 0 {
+                        i64::from(out[row * w + tab - 2 + (col & 1)])
+                    } else {
+                        init
+                    }
+                } else {
+                    // A green's neighbours are in the row above, the next column over on
+                    // even rows and the previous on odd ones; red and blue's two rows up.
+                    let base = if col & 1 == row & 1 {
+                        ((row - 1) * w + col + 1 - 2 * (row & 1)) as isize
+                    } else {
+                        ((row - 2) * w + col) as isize
+                    };
+                    let [a, b] = V3_PICKS[mode].map(|d| {
+                        let i = base + d;
+                        usize::try_from(i)
+                            .ok()
+                            .and_then(|i| out.get(i))
+                            .map_or(0, |&v| i64::from(v))
+                    });
+                    (a + b + 1) >> 1
+                };
+                let n = len[c >> 2].min(32);
+                let mut diff = i64::from(bits.take(n));
+                if n > 0 && diff >> (n - 1) != 0 {
+                    diff -= 1 << n;
+                }
+                // The lossy modes overshoot: held to the bit depth, as LibRaw holds them.
+                out[row * w + col] = (pred + diff * (step * 2 + 1) + step).clamp(0, top) as u16;
+            }
+        }
+        at += bits.read();
+        if at > data.len() + 16 {
+            return Err(short.into());
+        }
+    }
+    Ok(out)
+}
+
+/// For predictors 0 to 6, the two columns (relative to the sample) whose mean it takes.
+const V3_PICKS: [[isize; 2]; 7] = [[-4, -4], [-2, -2], [-2, 0], [0, 0], [0, 2], [2, 2], [4, 4]];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +408,19 @@ mod tests {
     }
 
     #[gtest]
+    fn short_v3_streams_are_refused() {
+        expect_that!(
+            decode_v3(&[0; 13], 16, 1, 12).unwrap_err().to_string(),
+            contains_substring("ends early")
+        );
+        let (data, _) = encode_v3(64, 4, 0, &[5, 9, 2]);
+        expect_that!(
+            decode_v3(&data[..40], 64, 4, 12).unwrap_err().to_string(),
+            contains_substring("ends early")
+        );
+    }
+
+    #[gtest]
     fn unused_codes_and_short_data_are_refused() {
         // 1101011111 is the one 10-bit code no category has.
         expect_that!(
@@ -323,6 +434,137 @@ mod tests {
             decode_v2(&data[..2], 20, 20).unwrap_err().to_string(),
             contains_substring("ends early")
         );
+    }
+
+    /// Code an image as compression 32773, choosing options, steps, predictors, lengths and
+    /// differences from `pick`, and return the stream with the samples it decodes to.
+    fn encode_v3(w: usize, h: usize, opt: u8, choices: &[u8]) -> (Vec<u8>, Vec<u16>) {
+        let mut pick = choices.iter().cycle().map(|&c| u32::from(c));
+        let init = 2000i64;
+        let mut data = vec![0u8; 16];
+        data[9] = opt;
+        data[12..14].copy_from_slice(&(init as u16).to_le_bytes());
+        let mut out = vec![0u16; w * h];
+        for row in 0..h {
+            let mut bits = Bits::default();
+            let mut step = 0i64;
+            let mut mode = 7usize;
+            let mut history = [[if row < 2 { 7u32 } else { 4 }; 2]; 3];
+            let mut len = [history[0][0]; 4];
+            for tab in (0..(w + 1).saturating_sub(16)).step_by(16) {
+                if opt & 4 == 0 && tab % 64 == 0 {
+                    match pick.next().unwrap() % 4 {
+                        1 if step >= 2 => {
+                            bits.put(2, 1);
+                            step -= 2;
+                        }
+                        2 => {
+                            bits.put(2, 2);
+                            step += 2;
+                        }
+                        3 => {
+                            step = i64::from(pick.next().unwrap() % 4);
+                            bits.put(2, 3);
+                            bits.put(12, step as u32);
+                        }
+                        _ => bits.put(2, 0),
+                    }
+                }
+                if opt & 2 != 0 {
+                    let b = pick.next().unwrap() % 2;
+                    bits.put(1, b);
+                    mode = if b == 1 { 3 } else { 7 };
+                } else if pick.next().unwrap() % 2 == 0 {
+                    bits.put(1, 0);
+                    mode = (pick.next().unwrap() % 8) as usize;
+                    bits.put(3, mode as u32);
+                } else {
+                    bits.put(1, 1);
+                }
+                if opt & 1 != 0 || pick.next().unwrap() % 2 == 0 {
+                    if opt & 1 == 0 {
+                        bits.put(1, 0);
+                    }
+                    let mut fresh = Vec::new();
+                    for (c, slot) in len.iter_mut().enumerate() {
+                        let kind = ((row & 1) << 1 | (c & 1)) % 3;
+                        let was = history[kind][0];
+                        let code = match pick.next().unwrap() % 4 {
+                            1 if was < 9 => 1,
+                            2 if was > 2 => 2,
+                            0 if (2..=9).contains(&was) => 0,
+                            _ => 3,
+                        };
+                        bits.put(2, code);
+                        *slot = match code {
+                            0 => was,
+                            1 => was + 1,
+                            2 => was - 1,
+                            _ => {
+                                let l = 2 + pick.next().unwrap() % 7;
+                                fresh.push(l);
+                                l
+                            }
+                        };
+                        history[kind] = [history[kind][1], *slot];
+                    }
+                    for l in fresh {
+                        bits.put(4, l);
+                    }
+                } else if opt & 1 == 0 {
+                    bits.put(1, 1);
+                }
+                for c in 0..16 {
+                    let col = tab + ((c & 7) << 1 ^ c >> 3 ^ row & 1);
+                    let pred = if mode == 7 || row < 2 {
+                        if tab > 0 {
+                            i64::from(out[row * w + tab - 2 + (col & 1)])
+                        } else {
+                            init
+                        }
+                    } else {
+                        let base = if col & 1 == row & 1 {
+                            ((row - 1) * w + col + 1 - 2 * (row & 1)) as isize
+                        } else {
+                            ((row - 2) * w + col) as isize
+                        };
+                        let [a, b] = V3_PICKS[mode].map(|d| {
+                            usize::try_from(base + d)
+                                .ok()
+                                .and_then(|i| out.get(i))
+                                .map_or(0, |&v| i64::from(v))
+                        });
+                        (a + b + 1) >> 1
+                    };
+                    // A difference that pulls toward the start value, within its length.
+                    let n = len[c >> 2];
+                    let half = 1i64 << (n - 1);
+                    let scale = step * 2 + 1;
+                    let noise = i64::from(pick.next().unwrap() % 3) - 1;
+                    let d = ((init - pred) / scale + noise).clamp(-half, half - 1);
+                    bits.put(n, (d & ((1 << n) - 1)) as u32);
+                    out[row * w + col] = (pred + d * scale + step) as u16;
+                }
+            }
+            data.extend(bits.words());
+            data.resize(data.len().next_multiple_of(16), 0);
+        }
+        (data, out)
+    }
+
+    proptest! {
+        #[test]
+        fn blocks_round_trip(
+            blocks in 1usize..6,
+            extra in 0usize..3,
+            h in 1usize..6,
+            opt in 0u8..8,
+            choices in proptest::collection::vec(any::<u8>(), 1..64),
+        ) {
+            let w = blocks * 16 + extra;
+            let (data, want) = encode_v3(w, h, opt, &choices);
+            prop_assert_eq!(decode_v3(&data, w, h, 12).unwrap(), want);
+        }
     }
 
     #[gtest]
