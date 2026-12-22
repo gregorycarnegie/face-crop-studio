@@ -4,6 +4,8 @@
 //! [`camera::unpack_guess`] chooses a packing, and the masked borders are read from the
 //! samples.
 
+use std::borrow::Cow;
+
 use crate::camera::{self, Image, Packing};
 use crate::dng::Raw;
 use crate::geometry::Rect;
@@ -12,7 +14,7 @@ use crate::{Cfa, Result};
 /// The depths and packings dumps use: CHDK packs 10, 12 and 14 bits most significant first
 /// in little-endian words; action cameras write 16-bit words or packed 12-bit; Kodak's
 /// compacts write bytes.
-const LAYOUTS: [(u32, Packing); 9] = [
+const LAYOUTS: [(u32, Packing); 10] = [
     (8, Packing::Msb),
     (10, Packing::Msb16),
     (12, Packing::Msb16),
@@ -22,7 +24,13 @@ const LAYOUTS: [(u32, Packing); 9] = [
     (10, Packing::Msb),
     (12, Packing::Msb),
     (12, Packing::Lsb),
+    // Minolta's DiMAGE Z2: most significant bits first in little-endian 32-bit words.
+    (12, Packing::Msb32),
 ];
+
+/// Bytes after the last row that a frame may leave over when no frame fits the file exactly
+/// (the DiMAGE Z2 has 848).
+const MAX_TRAILER: usize = 1024;
 
 /// Widest frame tried, in tenths of its height (16:9 is 17.8).
 const MAX_ASPECT: usize = 18;
@@ -30,23 +38,27 @@ const MAX_ASPECT: usize = 18;
 /// The highest score (summed over three bands) a frame may have and still be taken: the
 /// right frames of the corpus's dumps score under 210,000, wrong ones over 750,000.
 const MAX_SCORE: u64 = 400_000;
+/// The same for a frame that leaves bytes over: few fit so, so a detailed, noisy shot may
+/// score higher (the DiMAGE Z2, 730 000; the next best frame of it, 850 000).
+const MAX_TRAILER_SCORE: u64 = 800_000;
 
 /// Decode a file that is nothing but samples, refusing images over `max_pixels`.
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let unknown = "not a RAW format fcs-raw knows";
     let (body, (w, h, stride, bits, packing), cfa, hint) =
         if let Some((body, frame, hint)) = broadcom(bytes, max_pixels) {
-            (body, frame, None, hint)
+            (Cow::Borrowed(body), frame, None, hint)
         } else if bytes.starts_with(&[0xFF, 0xD8]) {
             // A JPEG is not a dump, even when its length happens to fit one (TIFFs never get
             // here).
             return Err(unknown.into());
         } else if let Some((body, frame, cfa)) = kodak_header(bytes, max_pixels) {
-            (body, frame, cfa, None)
+            (Cow::Borrowed(body), frame, cfa, None)
         } else {
-            (bytes, choose(bytes, max_pixels).ok_or(unknown)?, None, None)
+            let (body, frame) = choose(bytes, max_pixels).ok_or(unknown)?;
+            (body, frame, None, None)
         };
-    let mut data = camera::unpack_as(body, w, h, bits, packing, stride, "headerless")?;
+    let mut data = camera::unpack_as(&body, w, h, bits, packing, stride, "headerless")?;
     let mut white = ((1u32 << bits) - 1) as f32;
     if bits == 8 {
         data.iter_mut().for_each(|v| *v = expand8(*v));
@@ -151,19 +163,22 @@ type Found<'a, F> = (&'a [u8], Frame, Option<F>);
 /// Every frame whose rows fill the length exactly: a height dividing it, the widest
 /// even width a row holds (rows may carry a few bytes of padding), landscape and at most
 /// [`MAX_ASPECT`] tenths wide.
-fn candidates(len: usize, max_pixels: usize) -> Vec<Frame> {
+/// Frames whose rows fill `len` bytes, or leave at most `trailer` over: then only rows
+/// with no padding, as a trailer lets nearly every height fit otherwise.
+fn candidates(len: usize, max_pixels: usize, trailer: usize) -> Vec<Frame> {
     let mut out = Vec::new();
     for (bits, packing) in LAYOUTS {
         let mut h = 2;
         while h * h * bits as usize <= len * 8 {
-            if len.is_multiple_of(h) {
+            if len % h <= trailer {
                 let stride = len / h;
                 let mut w = (stride * 8 / bits as usize) & !1;
                 while w > 0 && packing.row_bytes(w, bits).is_none_or(|n| n > stride) {
                     w -= 2;
                 }
+                let pad = if trailer == 0 { 16 } else { 1 };
                 if w >= 16
-                    && packing.row_bytes(w, bits).is_some_and(|n| stride - n < 16)
+                    && packing.row_bytes(w, bits).is_some_and(|n| stride - n < pad)
                     && w * 10 <= h * MAX_ASPECT
                     && w.saturating_mul(h) <= max_pixels
                 {
@@ -177,10 +192,91 @@ fn candidates(len: usize, max_pixels: usize) -> Vec<Frame> {
 }
 
 /// The frame among [`candidates`] whose samples read most like an image, unless even that
-/// one reads as noise or scores over [`MAX_SCORE`].
-fn choose(bytes: &[u8], max_pixels: usize) -> Option<Frame> {
+/// one reads as noise or scores over [`MAX_SCORE`]. Failing an exact fit, the file may be
+/// two [`fields`], or an image with other data after it.
+fn choose(bytes: &[u8], max_pixels: usize) -> Option<(Cow<'_, [u8]>, Frame)> {
+    if let Some(frame) = choose_among(bytes, candidates(bytes.len(), max_pixels, 0), MAX_SCORE) {
+        return Some((Cow::Borrowed(bytes), frame));
+    }
+    let frame = choose_among(
+        bytes,
+        candidates(bytes.len(), max_pixels, MAX_TRAILER),
+        MAX_TRAILER_SCORE,
+    )?;
+    if let Some(body) = fields(bytes, frame) {
+        return Some((Cow::Owned(body), frame));
+    }
+    Some((
+        Cow::Borrowed(bytes),
+        (frame.0, image_end(bytes, frame), frame.2, frame.3, frame.4),
+    ))
+}
+
+/// Whether a frame's file is two fields, the even rows then the odd, each followed by
+/// the same few bytes over (the DiMAGE Z2's 424), and if so its rows put back in order.
+/// They are fields if each row of the second half matches the row of the first half it
+/// would follow at least twice as well as a row a quarter of the first half away.
+fn fields(bytes: &[u8], (w, h, stride, bits, packing): Frame) -> Option<Vec<u8>> {
+    let rows = h / 2;
+    let gap = bytes.len().checked_sub(h * stride)? / 2;
+    let (first, second) = bytes.split_at_checked(rows * stride + gap)?;
+    let row = |field: &[u8], y: usize| packing.unpack_row(field.get(y * stride..)?, w, bits);
+    // Greens sit diagonally: a row's samples against the next row's one to the right,
+    // every other one, in whichever phase pairs green with green.
+    let apart = |a: &[u16], b: &[u16]| -> u64 {
+        let phase = |p| a.iter().zip(&b[1..]).skip(p).step_by(2);
+        (0..2)
+            .map(|p| phase(p).map(|(&x, &y)| u64::from(x.abs_diff(y))).sum())
+            .min()
+            .unwrap_or(0)
+    };
+    let near = |a: &[u16], b: &[u16]| apart(a, b).min(apart(b, a));
+    let (mut close, mut far) = (0, 0);
+    for y in (0..rows * 3 / 4).step_by((rows / 64).max(1)) {
+        let b = row(second, y)?;
+        close += near(&row(first, y)?, &b);
+        far += near(&row(first, y + rows / 4)?, &b);
+    }
+    if h % 2 != 0 || 2 * close > far {
+        return None;
+    }
+    let mut body = Vec::with_capacity(h * stride);
+    for y in 0..rows {
+        body.extend_from_slice(first.get(y * stride..(y + 1) * stride)?);
+        body.extend_from_slice(second.get(y * stride..(y + 1) * stride)?);
+    }
+    Some(body)
+}
+
+/// Where the image of a frame ends: the first row in its lower half that differs from the
+/// row two above (the same filter colour) by over three times as much as the rows before
+/// did; other data follows (the SJ6 LEGEND's image ends 2.3 MB before the file does).
+fn image_end(bytes: &[u8], (w, h, stride, bits, packing): Frame) -> usize {
+    let row = |y: usize| packing.unpack_row(bytes.get(y * stride..)?, w, bits);
+    let mut recent = Vec::new();
+    for y in (0..h.saturating_sub(2)).step_by(2) {
+        let (Some(a), Some(b)) = (row(y), row(y + 2)) else {
+            return y + 2;
+        };
+        let d = a
+            .iter()
+            .zip(&b)
+            .step_by(7)
+            .map(|(&p, &q)| u64::from(p.abs_diff(q)))
+            .sum::<u64>();
+        let before = recent.iter().rev().take(16).sum::<u64>() / recent.len().clamp(1, 16) as u64;
+        if y > h / 2 && recent.len() >= 16 && d > 3 * before.max(1) {
+            return y + 2;
+        }
+        recent.push(d);
+    }
+    h
+}
+
+/// [`choose`] among the frames given, refusing a best that scores over `max_score`.
+fn choose_among(bytes: &[u8], frames: Vec<Frame>, max_score: u64) -> Option<Frame> {
     let mut best: Option<(u64, Frame, bool)> = None;
-    for frame @ (w, h, stride, bits, packing) in candidates(bytes.len(), max_pixels) {
+    for frame @ (w, h, stride, bits, packing) in frames {
         let band = h.min(16);
         let mut score = 0;
         let mut noisy = 0;
@@ -201,7 +297,7 @@ fn choose(bytes: &[u8], max_pixels: usize) -> Option<Frame> {
             continue;
         }
         if best.is_none_or(|(s, _, _)| score < s) {
-            best = Some((score, frame, noisy >= 2 || score > MAX_SCORE));
+            best = Some((score, frame, noisy >= 2 || score > max_score));
         }
     }
     best.filter(|&(_, _, refused)| !refused)
@@ -450,20 +546,66 @@ mod tests {
         expect_that!((1..256).all(|v| expand8(v) > expand8(v - 1)), eq(true));
     }
 
+    fn le16(samples: &[u16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[gtest]
+    fn two_fields_are_interleaved_and_one_image_is_not() {
+        let (w, h, gap) = (96, 64, [7u8; 6]);
+        let image = le16(&frame(w, h, 0));
+        let rows: Vec<&[u8]> = image.chunks(2 * w).collect();
+        let mut stored = Vec::new();
+        for parity in 0..2 {
+            stored.extend(rows.iter().skip(parity).step_by(2).flat_map(|r| r.iter()));
+            stored.extend(gap);
+        }
+        let shape = (w, h, 2 * w, 16, Packing::Le16);
+        expect_that!(fields(&stored, shape), some(eq(&image)));
+        let trailed = [&image[..], &gap, &gap].concat();
+        expect_that!(fields(&trailed, shape), none());
+    }
+
+    #[gtest]
+    fn an_image_ends_where_its_rows_stop_matching() {
+        let (w, h) = (96, 64);
+        let mut bytes = le16(&frame(w, h, 0));
+        bytes.extend(le16(&vec![4000; w * 16]));
+        expect_that!(
+            image_end(&bytes, (w, h + 16, 2 * w, 16, Packing::Le16)),
+            eq(h)
+        );
+    }
+
     #[gtest]
     fn frames_fit_the_length_exactly() {
         let len = 3152 * 2340 * 10 / 8;
-        for (w, h, stride, bits, packing) in candidates(len, usize::MAX) {
+        for (w, h, stride, bits, packing) in candidates(len, usize::MAX, 0) {
             expect_that!(stride * h, eq(len));
             expect_that!(packing.row_bytes(w, bits), some(le(stride)));
         }
         expect_that!(
-            candidates(len, usize::MAX),
+            candidates(len, usize::MAX, 0),
             contains(eq(&(3152, 2340, 3940, 10, Packing::Msb16)))
         );
+        // With a trailer, unpadded rows only: the DiMAGE Z2's 2288 samples in 3432 bytes.
+        let z2 = 3432 * 1710 + 848;
+        expect_that!(
+            candidates(z2, usize::MAX, 0),
+            not(contains(eq(&(2288, 1710, 3432, 12, Packing::Msb32))))
+        );
+        let trailing = candidates(z2, usize::MAX, MAX_TRAILER);
+        expect_that!(
+            trailing,
+            contains(eq(&(2288, 1710, 3432, 12, Packing::Msb32)))
+        );
+        for (w, h, stride, bits, packing) in trailing {
+            expect_that!(z2 - stride * h, le(MAX_TRAILER));
+            expect_that!(packing.row_bytes(w, bits), some(eq(stride)));
+        }
         // A row of 2346 12-bit samples padded to 3520 bytes (Pentax Optio S4).
         expect_that!(
-            candidates(3520 * 1736, usize::MAX),
+            candidates(3520 * 1736, usize::MAX, 0),
             contains(eq(&(2346, 1736, 3520, 12, Packing::Lsb)))
         );
     }
