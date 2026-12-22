@@ -44,6 +44,7 @@ mod sony;
 mod tiff;
 mod tiff_reads;
 mod tiles;
+mod vc5;
 
 pub use color::HueSatMap;
 pub use demosaic::Cfa;

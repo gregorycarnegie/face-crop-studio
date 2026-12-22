@@ -6,7 +6,7 @@ use crate::demosaic::Cfa;
 use crate::geometry::{self, Rect};
 use crate::opcodes::{self, Warp};
 use crate::tiff::{Ifd, Tiff};
-use crate::{Result, inflate, jpeg, packed, tiles};
+use crate::{Result, inflate, jpeg, packed, tiles, vc5};
 
 const NEW_SUBFILE_TYPE: u16 = 254;
 const IMAGE_WIDTH: u16 = 256;
@@ -216,6 +216,10 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         photometric,
         dng_1_0,
         float,
+        // VC-5 lays its channels out by the filter; a bad filter is refused further on.
+        (photometric == CFA)
+            .then(|| cfa_pattern(&tiff, &raw).ok())
+            .flatten(),
     )?;
 
     opcodes::apply(
@@ -828,6 +832,7 @@ pub(crate) fn read_tiles(
     photometric: u32,
     dng_1_0: bool,
     float: Option<u32>,
+    cfa: Option<Cfa>,
 ) -> Result<Vec<u16>> {
     let total = width
         .checked_mul(height)
@@ -879,6 +884,17 @@ pub(crate) fn read_tiles(
                 jpeg::decode_baseline(tile, layout.tile_w, layout.tile_h)?
             }
             JPEG_XL => (jpeg_xl(tile, layout.tile_w, layout.tile_h, cpp)?, row_len),
+            vc5::COMPRESSION if cpp == 1 => {
+                let red_first = match cfa.map(|c| [c.at(0, 0), c.at(0, 1), c.at(1, 0)]) {
+                    Some([0, 1, 1]) => true,
+                    Some([1, 2, 0]) => false,
+                    _ => return Err("VC-5 DNG is neither RGGB nor GBRG".into()),
+                };
+                (
+                    vc5::decode(tile, layout.tile_w, layout.tile_h, red_first)?,
+                    row_len,
+                )
+            }
             c => return Err(format!("DNG compression {c} is not supported").into()),
         };
         let offset = (y0 * width + x0) * cpp;
@@ -1982,6 +1998,37 @@ mod tests {
                 assert!(!bayer, "{pattern:?}: {e}");
                 assert_that!(e.to_string(), contains_substring("not a Bayer"));
             }
+        }
+    }
+
+    #[rstest]
+    #[case::rggb([0, 1, 1, 2], Some(true))]
+    #[case::gbrg([1, 2, 0, 1], Some(false))]
+    #[case::bggr([2, 1, 1, 0], None)]
+    fn gopro_vc5_strips_decode_under_the_two_filters_gopro_writes(
+        #[case] pattern: [u8; 4],
+        #[case] red_first: Option<bool>,
+    ) {
+        use crate::vc5::tests::{SIDE, flat, zeros};
+        let stream = flat(zeros);
+        let side = SIDE as u32;
+        let mut fields = image_fields(side, side, 16, vc5::COMPRESSION, CFA, 1);
+        fields.extend([
+            Field(ROWS_PER_STRIP, 4, vec![side]),
+            Field(CFA_REPEAT_PATTERN_DIM, 3, vec![2, 2]),
+            Field(CFA_PATTERN, 1, pattern.map(u32::from).to_vec()),
+        ]);
+        let got =
+            decode(&build(fields, std::slice::from_ref(&stream), false, true)).map(|raw| raw.data);
+        match red_first {
+            Some(red_first) => {
+                let want = vc5::decode(&stream, SIDE, SIDE, red_first).unwrap();
+                assert_that!(got.unwrap(), eq(&want));
+            }
+            None => assert_that!(
+                got.err().unwrap().to_string(),
+                contains_substring("neither RGGB nor GBRG")
+            ),
         }
     }
 

@@ -412,6 +412,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                     CFA,
                     false,
                     None,
+                    None,
                 )?,
             }
         }

@@ -16,7 +16,8 @@ DNG, colour-filter (Bayer) and linear (demosaiced) images:
 - uncompressed samples of 1 to 16 bits, lossless-JPEG tiles of 2 to 16 bits (8-bit
   included, which rawler 0.8 refuses; restart intervals of whole rows, as Samsung phones
   write them; DNG 1.0's own coding of the 32768 difference), lossy-JPEG tiles, and DNG
-  1.7's JPEG XL tiles (through jxl-oxide), in tiles or strips;
+  1.7's JPEG XL tiles (through jxl-oxide), and GoPro's VC-5 wavelet tiles (GPR), in
+  tiles or strips;
 - linearization tables, black-level patterns with row and column deltas, white levels,
   the active area and the default crop;
 - colour as chapter 6 of the DNG specification maps it: the two calibrations blended by
@@ -68,7 +69,9 @@ only where a benchmark shows it beats intrinsics.
 
 MIT OR Apache-2.0. fcs-raw is a clean-room implementation: written from the DNG, TIFF and
 JPEG specifications and the published demosaicing literature (Malvar, He and Cutler,
-2004). LibRaw, rawloader and rawler (all LGPL) are consulted for facts about file formats,
+2004). The VC-5 decoder is ported from GoPro's GPR SDK (<https://github.com/gopro/gpr>,
+copyright 2018 GoPro Inc, Apache-2.0 OR MIT), its codebook included. LibRaw, rawloader and
+rawler (all LGPL) are consulted for facts about file formats,
 never copied, and no camera tables are taken from them. rawler is a dev-dependency used
 only as a test oracle; the library never links it.
 
