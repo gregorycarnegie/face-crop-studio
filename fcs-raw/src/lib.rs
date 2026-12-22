@@ -94,7 +94,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else if lri::is_lri(bytes) {
         lri::decode_within(bytes, max_pixels)
     } else if rendered::is_jpeg(bytes) {
-        rendered::jpeg(bytes, max_pixels)
+        // A Raspberry Pi JPEG carries its sensor's samples after the picture.
+        headerless::decode_within(bytes, max_pixels).or_else(|_| rendered::jpeg(bytes, max_pixels))
     } else if rendered::is_cam(bytes) {
         rendered::cam(bytes, max_pixels)
     } else if bzip2::is_bzip2(bytes) {

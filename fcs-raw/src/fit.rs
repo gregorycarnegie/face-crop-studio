@@ -113,8 +113,9 @@ fn crop_area(raw: &Raw, aspect_w: usize, aspect_h: usize) -> Area {
 }
 
 /// Each cell's mean of every camera channel, black 0 and white 1; `None` for a cell that
-/// nears clipping, as clipped samples no longer measure colour, or that holds a zero under
-/// a black level above it: no measurement, but what a damaged file is filled with.
+/// nears clipping, as clipped samples no longer measure colour, or that is mostly zeros under
+/// a black level above them: what a damaged file is filled with (a stray zero is a dead
+/// pixel and counts as it always has).
 fn raw_cells(
     raw: &Raw,
     (ax, ay, aw, ah): Area,
@@ -128,13 +129,12 @@ fn raw_cells(
     // About a thousand filter quads a cell, on even rows and columns.
     let step = ((cw * ch / 4000) as f64).sqrt().max(1.0) as usize * 2;
     let cpp = raw.cpp;
-    let sample = |y: usize, x: usize, s: usize| -> f32 {
+    // The sample, black 0 and white 1, and whether it is a zero under the black level.
+    let sample = |y: usize, x: usize, s: usize| -> (f32, bool) {
         let v = raw.data[((y0 + y) * raw.width + x0 + x) * cpp + s];
         let black = raw.black.at(y, x, s, cpp);
-        if v == 0 && black > 0.0 {
-            return f32::NAN;
-        }
-        (f32::from(v) - black) / (raw.white[s] - black).max(1.0)
+        let level = (f32::from(v) - black) / (raw.white[s] - black).max(1.0);
+        (level, v == 0 && black > 0.0)
     };
     let mut cells = Vec::with_capacity(gx * gy);
     for j in 0..gy {
@@ -142,11 +142,12 @@ fn raw_cells(
             let (left, top) = (ax + i * cw, ay + j * ch);
             let mut sum = [0.0f32; 3];
             let mut count = [0u32; 3];
-            let mut clipped = false;
+            let (mut clipped, mut zeros) = (false, 0u32);
             for y in (top..top + ch - 1).step_by(step) {
                 for x in (left..left + cw - 1).step_by(step) {
-                    let mut add = |c: usize, v: f32| {
-                        clipped |= v.is_nan() || v > 0.95;
+                    let mut add = |c: usize, (v, zero): (f32, bool)| {
+                        clipped |= v > 0.95;
+                        zeros += u32::from(zero);
                         sum[c] += v;
                         count[c] += 1;
                     };
@@ -162,7 +163,7 @@ fn raw_cells(
                 }
             }
             cells.push(
-                (!clipped && count.iter().all(|&n| n > 0))
+                (!clipped && 2 * zeros <= count.iter().sum() && count.iter().all(|&n| n > 0))
                     .then(|| [0, 1, 2].map(|c| sum[c] / count[c] as f32)),
             );
         }
@@ -584,10 +585,16 @@ mod tests {
         let (w, h) = (96, 64);
         let mut raw = mosaic(w, h, |_, _| [0.3, 0.5, 0.2]);
         raw.black.levels = vec![10.0];
-        raw.data[..w * 8].fill(0);
+        raw.data[..w * 16].fill(0);
         let cells = raw_cells(&raw, (0, 0, w, h), (4, 4)).unwrap();
         expect_that!(cells[..4].iter().all(Option::is_none), eq(true));
         expect_that!(cells[4..].iter().all(Option::is_some), eq(true));
+        // A stray zero is a dead pixel, not damage.
+        raw.data[..w * 16].fill(300);
+        raw.data[w * 2 + 2] = 0;
+        let cells = raw_cells(&raw, (0, 0, w, h), (4, 4)).unwrap();
+        expect_that!(cells.iter().all(Option::is_some), eq(true));
+        raw.data[..w * 16].fill(0);
         // Under a black level of zero, a zero is a measurement.
         raw.black.levels = vec![0.0];
         let cells = raw_cells(&raw, (0, 0, w, h), (4, 4)).unwrap();

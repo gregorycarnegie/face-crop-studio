@@ -134,7 +134,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else if tiff.u16_at(2) == Some(0x55) {
         panasonic_image(&tiff, ifd0, &make, max_pixels)?
     } else {
-        (tiff_image(&tiff, &ifds, &make, max_pixels)?, false)
+        tiff_image(&tiff, &ifds, &make, max_pixels)?
     };
     // IFD0's, else Leaf's rotation, else the first other directory's (Sinar's STI says it
     // only of the raw).
@@ -275,7 +275,8 @@ fn scan_image(tiff: &Tiff, ifds: &[Ifd], max_pixels: usize) -> Result<Image> {
 
 /// The raw image of a TIFF-shaped file: the largest image whose samples are deeper than
 /// eight bits.
-fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Result<Image> {
+/// The raw image of a TIFF-based file, and whether damage cut it short.
+fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Result<(Image, bool)> {
     let size = |ifd: &Ifd| -> (usize, usize) {
         let w = tiff.uint_or(ifd, IMAGE_WIDTH, 0).unwrap_or(0) as usize;
         let h = tiff.uint_or(ifd, IMAGE_LENGTH, 0).unwrap_or(0) as usize;
@@ -312,7 +313,8 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 companded_image(tiff, ifds, max_pixels)
             }
             _ => Err(format!("{make} file has no raw image fcs-raw can find").into()),
-        };
+        }
+        .map(|image| (image, false));
     };
     if make.starts_with("Eastman Kodak")
         && tiff.uint_or(raw, BITS_PER_SAMPLE, 0)? == 8
@@ -322,7 +324,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         let data = kodak::dc120(&strips(tiff, raw)?).ok_or("Kodak DC120 is short")?;
         // shortcut: its pixels are 1.53 times as wide as tall and are shown square, until
         // Raw carries a pixel aspect.
-        return Ok(Image {
+        let image = Image {
             width: w,
             height: h,
             data,
@@ -332,7 +334,8 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             crop: (0, 0, w as u32, h as u32),
             black: None,
             white: Some(255.0),
-        });
+        };
+        return Ok((image, false));
     }
     let (mut w, mut h) = size(raw);
     if w == 0 || h == 0 || w.saturating_mul(h + 8) > max_pixels {
@@ -354,6 +357,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     let mut pedestal = 0.0; // added to the black level, for samples lifted off zero
     let mut curve_top = None; // the white of samples mapped through a curve
     let mut unit = 1.0; // the samples' scale against the levels the tags give
+    let mut partial = false; // damage cut the samples short
     let data = match compression {
         // Older Olympus raws ("IIRS") hold the even rows, then the odd, from the first strip
         // on: their strip byte counts cover only part of it.
@@ -429,7 +433,10 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 let meta = note
                     .bytes_of(&ifd, NIKON_COMPRESSION_HEADER)?
                     .unwrap_or_default();
-                nikon::decode(&strips(tiff, raw)?, w, h, bits, meta, note.little)?
+                let samples;
+                (samples, partial) =
+                    nikon::decode(&strips(tiff, raw)?, w, h, bits, meta, note.little)?;
+                samples
             }
             // High Efficiency raws are a JPEG XS codestream (its SOC and CAP markers).
             _ if strips(tiff, raw)?.starts_with(&[0xFF, 0x10, 0xFF, 0x50]) => {
@@ -442,7 +449,10 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                     .and_then(|ifd| tiff.bytes_of(&ifd, NIKON_OLD_HEADER).ok().flatten())
                     .and_then(|m| m.get(NIKON_OLD_HEADER_AT..)) =>
             {
-                nikon::decode(&strips(tiff, raw)?, w, h, bits, meta, tiff.little)?
+                let samples;
+                (samples, partial) =
+                    nikon::decode(&strips(tiff, raw)?, w, h, bits, meta, tiff.little)?;
+                samples
             }
             // Without the header Nikon's 34713 holds plain packed samples.
             _ => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
@@ -621,6 +631,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         }),
         None => Ok(image),
     }
+    .map(|image| (image, partial))
 }
 
 /// `h` rows of `w` stored as two fields, the even rows then the odd, put back in order.
@@ -2209,7 +2220,7 @@ mod tests {
     fn arw6_levels_are_doubled_to_its_samples_units(#[case] white: Option<u32>, #[case] want: f32) {
         let (file, strip) = arw6_file(14, white);
         let tiff = Tiff::new(&file).unwrap();
-        let image = tiff_image(&tiff, &chain(&tiff).unwrap(), "SONY", 1 << 20).unwrap();
+        let (image, _) = tiff_image(&tiff, &chain(&tiff).unwrap(), "SONY", 1 << 20).unwrap();
         assert_that!(image.black, some(eq([1024.0; 4])));
         assert_that!(image.white, some(eq(want)));
         assert_that!(image.data, eq(&arw6::decode(&strip, 64, 48).unwrap()));

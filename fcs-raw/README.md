@@ -53,7 +53,8 @@ any file compressed with bzip2. They come back as linear RGB with no colour matr
 develops back to the same picture.
 
 Damaged files cost only what the damage touches, where a format's pieces decode on their
-own (RW2 strips, compressed RAF stripes, CR3 tiles and planes): the image comes back with
+own (RW2 strips, compressed RAF stripes, CR3 tiles and planes; a compressed NEF up to its
+damage): the image comes back with
 `raw.partial` set and zeros, black once developed, where data was lost. A piece the end of
 the file cuts short keeps the rows read before; damage inside the data is found where the
 coding breaks its own rules, which can be some rows after it began. When none of the
@@ -77,10 +78,11 @@ picture survives, decoding fails.
   sample for sample.
 - **Corpus**: every file of the raw.pixls.us archive (1729 files, December 2026) was
   decoded in its own process, beside LibRaw 0.22.3, rawler 0.8 and FlashRaw as black-box
-  oracles. fcs-raw opens 1705 with no crash or hang; LibRaw opens 1670 and rawler 1602.
-  Of the rest, 12 are Nikon High Efficiency, 6 are damaged (FlashRaw reports the same
-  truncations) and 6 are not camera RAW files. Vendor codecs worked out from an oracle's
-  output match it sample for sample on every undamaged corpus file.
+  oracles. fcs-raw opens 1726 with no crash or hang, 6 of them damaged and flagged
+  `raw.partial`; LibRaw opens 1670 and rawler 1602. Of the 3 it refuses, two are damaged
+  past use (an EOS R6 Mark III CR3 and a DC-S1RM2 RW2) and one holds no raw image (a DP2
+  Merrill X3F). Vendor codecs worked out from an oracle's output match it sample for
+  sample on every undamaged corpus file.
 - **Fuzzing**: the repository's `fuzz/` crate fuzzes decode and develop together.
 - `#![forbid(unsafe_code)]`.
 

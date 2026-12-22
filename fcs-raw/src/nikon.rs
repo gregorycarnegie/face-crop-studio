@@ -140,7 +140,9 @@ pub(crate) fn difference(stream: &mut Bits, n: u32, shift: u32) -> Option<i32> {
 }
 
 /// Decode `w`x`h` samples of `bits` depth from `data`, given tag 0x96 `meta` in the maker
-/// note's byte order.
+/// note's byte order, and whether damage cut them short: the rows from the damage on are
+/// zeros. The stream has no markers to resync at, so damage shows as a code the table lacks or
+/// a sample past the depth, which no camera writes.
 pub(crate) fn decode(
     data: &[u8],
     w: usize,
@@ -148,7 +150,7 @@ pub(crate) fn decode(
     bits: u32,
     meta: &[u8],
     little: bool,
-) -> Result<Vec<u16>> {
+) -> Result<(Vec<u16>, bool)> {
     let u16_at = |at: usize| -> Option<u16> {
         let b = [*meta.get(at)?, *meta.get(at + 1)?];
         Some(if little {
@@ -193,7 +195,8 @@ pub(crate) fn decode(
         .map_or((1i32 << bits) - 1, |m| m.len() as i32 - 1);
     let mut out = vec![0u16; w.checked_mul(h).ok_or("Nikon RAW is too large")?];
     let mut stream = Bits::new(data);
-    for y in 0..h {
+    let mut good = h; // the rows before the damage
+    'rows: for y in 0..h {
         let table = if y < split || split == 0 {
             &first
         } else {
@@ -202,12 +205,17 @@ pub(crate) fn decode(
         let row = &mut out[y * w..(y + 1) * w];
         let mut hpred = [0i32; 2];
         for x in 0..w {
-            let (len, symbol) = table
-                .decode_window(stream.peek16())
-                .ok_or("Nikon RAW holds a code its table lacks")?;
+            let Some((len, symbol)) = table.decode_window(stream.peek16()) else {
+                good = y;
+                break 'rows;
+            };
             stream.consume(len);
-            let diff = difference(&mut stream, u32::from(symbol & 15), u32::from(symbol >> 4))
-                .ok_or("Nikon RAW holds a code its table lacks")?;
+            let Some(diff) =
+                difference(&mut stream, u32::from(symbol & 15), u32::from(symbol >> 4))
+            else {
+                good = y;
+                break 'rows;
+            };
             let v = if x < 2 {
                 vpred[y & 1][x] += diff;
                 hpred[x] = vpred[y & 1][x];
@@ -216,18 +224,28 @@ pub(crate) fn decode(
                 hpred[x & 1] += diff;
                 hpred[x & 1]
             };
-            row[x] = v.clamp(0, top) as u16;
+            // Lossy streams code past their curve's end (Z 6_2), never past the depth.
+            if !(0..1 << bits).contains(&v) {
+                good = y;
+                break 'rows;
+            }
+            row[x] = v.min(top) as u16;
         }
         if stream.overran() && y < h * 3 / 4 {
-            return Err("Nikon RAW data ends early".into());
+            good = y;
+            break;
         }
+    }
+    if good == 0 {
+        return Err("Nikon RAW data is damaged from its first row".into());
     }
     if let Some(map) = map {
         for v in &mut out {
             *v = map[usize::from(*v)];
         }
     }
-    Ok(out)
+    out[good * w..].fill(0);
+    Ok((out, good < h))
 }
 
 #[cfg(test)]
@@ -338,7 +356,7 @@ mod tests {
         put_diffs(&mut bits, LOSSY_12, &[2, -1, 3, 4, -2, -3]);
         // 268 and -380 are category 9, which drops three low bits after the split.
         put_diffs(&mut bits, SPLIT_12, &[268, -5, 1, 0, -380, 7]);
-        let got = decode(&pack(&bits), 6, 2, 12, &m, false).unwrap();
+        let (got, _) = decode(&pack(&bits), 6, 2, 12, &m, false).unwrap();
         expect_that!(
             got,
             eq(&vec![
@@ -387,7 +405,7 @@ mod tests {
             }
             let table = if fourteen { LOSSLESS_14 } else { LOSSLESS_12 };
             let got = decode(&encode(table, &diffs), w, h, bits, &meta(true, vpred, &[]), false);
-            prop_assert_eq!(got.unwrap(), samples);
+            prop_assert_eq!(got.unwrap(), (samples, false));
         }
     }
 
@@ -400,9 +418,26 @@ mod tests {
             pair.swap(0, 1);
         }
         let diffs = [2, -1, 3, 4, -2, -3];
-        let got = decode(&encode(LOSSY_12, &diffs), 6, 1, 12, &m, true).unwrap();
+        let (got, _) = decode(&encode(LOSSY_12, &diffs), 6, 1, 12, &m, true).unwrap();
         // Raw 5, 2, 8, 6, 6, 3 through 0,1,2,3,4,6,8,10,12.
         expect_that!(got, eq(&vec![6, 2, 12, 8, 8, 3]));
+    }
+
+    #[gtest]
+    fn damage_keeps_the_rows_before_it() {
+        // Two good rows, then a difference that takes the third's first sample below zero.
+        let mut diffs = vec![0; 12];
+        diffs.extend([-600, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let m = meta(true, [500, 500, 500, 500], &[]);
+        let got = decode(&encode(LOSSLESS_12, &diffs), 6, 4, 12, &m, false);
+        let mut want = vec![500u16; 12];
+        want.resize(24, 0);
+        expect_that!(got, ok(eq(&(want, true))));
+        // Damage in the first row leaves nothing.
+        expect_that!(
+            decode(&encode(LOSSLESS_12, &diffs[12..]), 6, 2, 12, &m, false),
+            err(anything())
+        );
     }
 
     #[gtest]

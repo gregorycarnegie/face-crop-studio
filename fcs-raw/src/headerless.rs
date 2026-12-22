@@ -730,6 +730,34 @@ mod tests {
     }
 
     #[gtest]
+    fn a_pi_jpeg_opens_as_its_samples_not_its_picture() -> crate::Result<()> {
+        // 16x16 at 12 bits, MIPI-packed (two high bytes, then their low nibbles), BGGR.
+        let mut block = vec![0u8; 32768];
+        block[..4].copy_from_slice(b"BRCM");
+        block[160] = 24;
+        block[208] = 16;
+        block[210] = 16;
+        block[240] = 3;
+        block[246] = 12;
+        // A filter over a gradient: each channel's own spread.
+        for y in 0..16u32 {
+            let base = if y % 2 == 0 { [120, 30] } else { [30, 6] };
+            for x in (0..16u32).step_by(2) {
+                let lit = |b: u32, x: u32| (b * (16 + x + y) / 16) as u8;
+                block.extend([lit(base[0], x), lit(base[1], x + 1), 0]);
+            }
+        }
+        let mut file = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        file.extend(&block);
+        let raw = crate::decode(&file)?;
+        expect_that!(
+            (raw.width, raw.height, raw.cfa.is_some()),
+            eq((16, 16, true))
+        );
+        Ok(())
+    }
+
+    #[gtest]
     fn headers_give_their_frames() {
         // A Broadcom block: stride 8, 6x2 at 10 bits, order 3 (BGGR).
         let mut block = vec![0u8; 32768 + 8 * 2];
