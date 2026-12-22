@@ -34,6 +34,7 @@ mod packed;
 mod panasonic;
 mod pentax;
 mod phaseone;
+mod samsung;
 mod sony;
 mod tiff;
 mod tiff_reads;

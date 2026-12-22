@@ -7,7 +7,7 @@ use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
     Black, Cfa, Raw, Rect, Result, Rgb8, fit, geometry, hasselblad, jpeg, nikon, olympus, packed,
-    panasonic, pentax, sony,
+    panasonic, pentax, samsung, sony,
 };
 
 const IMAGE_WIDTH: u16 = 256;
@@ -41,6 +41,10 @@ const PENTAX: u32 = 65535;
 const PENTAX_HUFFMAN: u16 = 0x220;
 /// PackBits, which Pentax and Samsung write on samples that are only packed.
 const PACKBITS: u32 = 32773;
+const SAMSUNG_WORDS: u32 = 32769;
+const SAMSUNG_PACKED: u32 = 32770;
+/// Where Samsung's compressed rows start, as offsets from the strip.
+const SAMSUNG_ROWS: u16 = 0xa010;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
 const NIKON_BLACK_LEVEL: u16 = 0x003d;
 const NIKON_COMPRESSION_HEADER: u16 = 0x0096;
@@ -317,8 +321,23 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 .ok_or("Pentax compressed RAW lacks its Huffman table")?;
             pentax::decode(&strips(tiff, raw)?, w, h, table, note.little)?
         }
-        // Pentax and Samsung label plain packed samples PackBits.
-        PACKBITS => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
+        // Pentax and Samsung label plain packed samples PackBits; Samsung's 32769 holds
+        // 16-bit words and its 32770, without a table of row pointers, 12-bit packing.
+        PACKBITS | SAMSUNG_WORDS => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
+        SAMSUNG_PACKED if !raw.has(SAMSUNG_ROWS) => {
+            unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?
+        }
+        SAMSUNG_PACKED => {
+            // Little-endian, as the coded rows are, even in a big-endian file.
+            let table = tiff.uint(raw, SAMSUNG_ROWS)? as usize;
+            let starts = crate::tiff_reads::words(tiff.bytes, table, 4, h, true)
+                .ok_or("Samsung RAW row table lies outside the file")?;
+            let data = tiff
+                .bytes
+                .get(tiff.uint(raw, STRIP_OFFSETS)? as usize..)
+                .ok_or("Samsung RAW data lies outside the file")?;
+            samsung::decode_v1(data, &starts, w, h)?
+        }
         c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
     };
     let area = (0, 0, w as u32, h as u32);
