@@ -42,7 +42,8 @@ F700's second photodiodes extend its highlights, which LibRaw drops); Panasonic 
 Leica RWL; Olympus and OM System ORF and ORI; Pentax PEF; Samsung SRW; Minolta MRW and MDC; Phase One
 and Leaf IIQ (L, S, Sv2 and format 8) and MOS; Hasselblad 3FR and FFF; Kodak DCR and KDC
 (the DC50's RADC included); Epson ERF; Mamiya MEF; Sinar STI; ARRI ARI; Sigma X3F; GoPro
-GPR; and headerless sensor dumps (CHDK, Raspberry Pi and others). Four-colour filters
+GPR; Light's L16 (LRI, its first camera module; worked out from a sample file); and
+headerless sensor dumps (CHDK, Raspberry Pi and others). Four-colour filters
 (CMYG, and Sony's red, green, blue and emerald) are developed to RGB before the colour fit.
 Nikon's High Efficiency NEFs (TicoRAW) are refused with an error that says so.
 

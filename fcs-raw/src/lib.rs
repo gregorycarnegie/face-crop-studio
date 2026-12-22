@@ -38,6 +38,7 @@ mod inflate;
 mod jpeg;
 mod kodak;
 mod llvc;
+mod lri;
 mod minolta;
 mod nikon;
 mod olympus;
@@ -90,6 +91,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         x3f::decode_within(bytes, max_pixels)
     } else if cr3::is_cr3(bytes) {
         cr3::decode_within(bytes, max_pixels)
+    } else if lri::is_lri(bytes) {
+        lri::decode_within(bytes, max_pixels)
     } else if rendered::is_jpeg(bytes) {
         rendered::jpeg(bytes, max_pixels)
     } else if rendered::is_cam(bytes) {
