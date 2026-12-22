@@ -5,65 +5,11 @@
 
 use crate::Result;
 use crate::camera::{self, Packing};
-use crate::msb_bits::Bits;
+use crate::msb_lines::{Fault, olympus};
 
 /// What comes before the bit stream: seven bytes, or eight in the OM-1 Mark II's 14-bit
 /// high-resolution files (its code is the same).
 const PREAMBLES: [&[u8]; 2] = [&[0, 0, 0, 0, 1, 0, 0], &[0, 0, 0, 0, 0, 1, 0, 0]];
-
-/// The state each column parity keeps along a row.
-#[derive(Default, Clone, Copy)]
-struct Carry {
-    /// The last magnitude read.
-    magnitude: i32,
-    /// A running average of the differences.
-    average: i32,
-    /// How many small magnitudes in a row.
-    small: i32,
-}
-
-impl Carry {
-    /// How many low bits follow the unary part.
-    fn bits(&self) -> u32 {
-        let wide = if self.small < 3 { 2 } else { 0 };
-        let mut n = 2 + wide;
-        while n < 16 && (self.magnitude & 0xffff) >> (n + wide) != 0 {
-            n += 1;
-        }
-        n
-    }
-
-    /// Records a magnitude and its sign; gives the difference it codes.
-    fn update(&mut self, magnitude: i32, negative: bool) -> i32 {
-        self.magnitude = magnitude;
-        let diff = (if negative { !magnitude } else { magnitude }) + self.average;
-        self.average = (diff * 3 + self.average) >> 5;
-        self.small = if magnitude > 16 { 0 } else { self.small + 1 };
-        diff
-    }
-}
-
-/// The prediction for a sample from its same-colour neighbours (two away).
-fn predict(left: Option<i32>, up: Option<i32>, corner: Option<i32>) -> i32 {
-    match (left, up, corner) {
-        (Some(w), Some(n), Some(nw)) => {
-            if (w < nw && nw < n) || (n < nw && nw < w) {
-                if (w - nw).abs() > 32 || (n - nw).abs() > 32 {
-                    w + n - nw
-                } else {
-                    (w + n) >> 1
-                }
-            } else if (w - nw).abs() > (n - nw).abs() {
-                w
-            } else {
-                n
-            }
-        }
-        (Some(w), None, _) => w,
-        (None, Some(n), _) => n,
-        _ => 0,
-    }
-}
 
 /// The `w` x `h` samples of a compressed ORF strip.
 pub(crate) fn decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
@@ -71,37 +17,14 @@ pub(crate) fn decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
         .iter()
         .find_map(|p| data.strip_prefix(*p))
         .ok_or("this Olympus RAW compression is not supported yet")?;
-    let mut bits = Bits::new(stream);
-    let mut out = vec![0i32; w * h];
-    for y in 0..h {
-        let mut carry = [Carry::default(); 2];
-        for x in 0..w {
-            let c = &mut carry[x & 1];
-            let n = c.bits();
-            let head = u32::from(bits.peek16() >> 1);
-            let negative = head >> 14 != 0;
-            let low = (head >> 12 & 3) as i32;
-            let zeros = (head & 0xfff).leading_zeros() - 20;
-            let high = if zeros == 12 {
-                bits.consume(15);
-                bits.take(16 - n) >> 1
-            } else {
-                bits.consume(zeros + 4);
-                zeros
-            };
-            let magnitude = (high << n | bits.take(n)) as i32;
-            let diff = c.update(magnitude, negative);
-            let at = |dy: usize, dx: usize| -> Option<i32> {
-                Some(out[(y.checked_sub(dy)?) * w + x.checked_sub(dx)?])
-            };
-            let pred = predict(at(0, 2), at(2, 0), at(2, 2));
-            out[y * w + x] = pred + (diff << 2 | low);
+    // Proved in msb_lines.rs.
+    olympus(stream, w, h).map_err(|f| {
+        match f {
+            Fault::Short => "Olympus RAW data ends early",
+            Fault::Code | Fault::Size => "Olympus RAW is too large",
         }
-        if bits.overran() && y < h * 3 / 4 {
-            return Err("Olympus RAW data ends early".into());
-        }
-    }
-    Ok(out.into_iter().map(|v| v.clamp(0, 0xffff) as u16).collect())
+        .into()
+    })
 }
 
 /// The `w` x `h` 12-bit samples of an older Olympus raw (C5050Z, SP-series) stored as two
@@ -132,6 +55,7 @@ pub(crate) fn fields(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msb_lines::{Carry, olympus_predict as predict};
     use googletest::prelude::*;
     use proptest::prelude::*;
 
@@ -167,7 +91,7 @@ mod tests {
         let mut out = Writer::default();
         out.bytes.extend(preamble);
         for y in 0..h {
-            let mut carry = [Carry::default(); 2];
+            let mut carry = [Carry::new(); 2];
             for x in 0..w {
                 let c = &mut carry[x & 1];
                 let n = c.bits();

@@ -5,38 +5,10 @@
 //! no code is taken from another decoder.
 
 use crate::Result;
-use crate::msb_bits::{Bits, difference};
+use crate::msb_lines::{Fault, pentax, pentax_table};
 
-/// The bits of a stored code: each is left-aligned in 12.
-const CODE_BITS: u32 = 12;
-
-/// The code from tag 0x220, in the maker note's byte order, as a table from the next 12
-/// bits to (length, category).
-fn table(tag: &[u8], little: bool) -> Option<Vec<(u8, u8)>> {
-    let word = |at: usize| -> Option<u16> {
-        let b: [u8; 2] = tag.get(at..at + 2)?.try_into().ok()?;
-        Some(if little {
-            u16::from_le_bytes(b)
-        } else {
-            u16::from_be_bytes(b)
-        })
-    };
-    let depth = usize::from((word(0)? + 12) & 15);
-    let mut out = vec![(0u8, 0u8); 1 << CODE_BITS];
-    for i in 0..depth {
-        let code = u32::from(word(14 + 2 * i)?) & 0xfff;
-        let len = u32::from(*tag.get(14 + 2 * depth + i)?);
-        if !(1..=CODE_BITS).contains(&len) {
-            return None;
-        }
-        let free = CODE_BITS - len;
-        let first = (code >> free << free) as usize;
-        out[first..first + (1 << free)].fill((len as u8, i as u8));
-    }
-    Some(out)
-}
-
-/// The `w` x `h` samples of a compressed strip, given tag 0x220.
+/// The `w` x `h` samples of a compressed strip, given tag 0x220; the loop is proved in
+/// msb_lines.rs.
 pub(crate) fn decode(
     data: &[u8],
     w: usize,
@@ -44,36 +16,15 @@ pub(crate) fn decode(
     tag: &[u8],
     little: bool,
 ) -> Result<Vec<u16>> {
-    let codes = table(tag, little).ok_or("Pentax RAW Huffman table is damaged")?;
-    let mut stream = Bits::new(data);
-    let mut out = Vec::with_capacity(w * h);
-    let mut up = [[0i32; 2]; 2];
-    for y in 0..h {
-        let mut left = [0i32; 2];
-        for x in 0..w {
-            let (len, n) = codes[usize::from(stream.peek16() >> (16 - CODE_BITS))];
-            if len == 0 {
-                return Err("Pentax RAW holds a code its table lacks".into());
-            }
-            stream.consume(u32::from(len));
-            let diff = difference(&mut stream, u32::from(n), 0)
-                .ok_or("Pentax RAW holds a code its table lacks")?;
-            // The first two columns follow the samples two rows up; the rest two left.
-            let v = if x < 2 {
-                up[y & 1][x] += diff;
-                left[x] = up[y & 1][x];
-                left[x]
-            } else {
-                left[x & 1] += diff;
-                left[x & 1]
-            };
-            out.push(v.clamp(0, 0xffff) as u16);
+    let codes = pentax_table(tag, little).ok_or("Pentax RAW Huffman table is damaged")?;
+    pentax(data, w, h, &codes).map_err(|f| {
+        match f {
+            Fault::Code => "Pentax RAW holds a code its table lacks",
+            Fault::Short => "Pentax RAW data ends early",
+            Fault::Size => "Pentax RAW is too large",
         }
-        if stream.overran() && y < h * 3 / 4 {
-            return Err("Pentax RAW data ends early".into());
-        }
-    }
-    Ok(out)
+        .into()
+    })
 }
 
 #[cfg(test)]
@@ -131,7 +82,7 @@ mod tests {
 
     #[gtest]
     fn reads_the_code_from_the_tag() {
-        let t = table(&hex(K10D), false).unwrap();
+        let t = pentax_table(&hex(K10D), false).unwrap();
         // Category 3 is "00", 4 is "01", 0 is "11110", 12 is "1111111111".
         expect_that!(t[0b0000_0000_0000], eq((2, 3)));
         expect_that!(t[0b0111_1111_1111], eq((2, 4)));
@@ -140,7 +91,7 @@ mod tests {
         // A length past 12 bits is damage.
         let mut bad = hex(K10D);
         bad[40] = 13;
-        expect_that!(table(&bad, false), none());
+        expect_that!(pentax_table(&bad, false), none());
     }
 
     #[gtest]

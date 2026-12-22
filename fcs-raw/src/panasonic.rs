@@ -2,7 +2,7 @@
 //! image is described by Panasonic's tags in IFD0, and coded by one of several generations
 //! of Panasonic's compressor (tag 0x2d).
 
-use crate::msb_bits::Bits as Bits8;
+use crate::msb_lines::{Fault, panasonic_codes, panasonic_strips};
 use crate::{Error, Result};
 
 /// The bit reader of Panasonic's 2007-2017 compressor: the data is cut into 16 KiB blocks,
@@ -188,43 +188,6 @@ pub(crate) fn decode_v6(data: &[u8], width: usize, height: usize, bits: u32) -> 
         .collect()
 }
 
-/// The Huffman code of Panasonic's 2021 compressor (tag 0x40): a little-endian count, then a
-/// `(length, code)` pair per symbol, as a lookup by the next 16 bits giving `(length, symbol)`.
-fn v8_codes(table: &[u8]) -> Result<Vec<(u32, u32)>> {
-    let bad = || Error::from("Panasonic raw format 8 has a malformed Huffman table");
-    let word = |i: usize| {
-        table
-            .get(i..i + 2)
-            .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
-    };
-    let n = word(0).ok_or_else(bad)? as usize;
-    // A symbol is a difference's bit count, so no more than 17 (0 to 16 bits).
-    if n == 0 || n > 17 {
-        return Err(bad());
-    }
-    let mut codes = Vec::with_capacity(n);
-    for symbol in 0..n {
-        let (len, code) = (
-            word(2 + 4 * symbol).ok_or_else(bad)?,
-            word(4 + 4 * symbol).ok_or_else(bad)?,
-        );
-        if !(1..=16).contains(&len) || code >> len != 0 {
-            return Err(bad());
-        }
-        codes.push((len, code, symbol as u32));
-    }
-    // The 14-bit cameras' table is not prefix free: (8, 0xff) begins both 12-bit codes,
-    // which read bit by bit can never be reached. Writing the longest codes first lets the
-    // shorter ones win, as they do there.
-    codes.sort_by_key(|&(len, _, _)| std::cmp::Reverse(len));
-    let mut lut = vec![(0, 0); 1 << 16];
-    for (len, code, symbol) in codes {
-        let first = (code << (16 - len)) as usize;
-        lut[first..first + (1 << (16 - len))].fill((len, symbol));
-    }
-    Ok(lut)
-}
-
 /// A tag's array: a little-endian count, then that many words of `N` bytes.
 fn v8_array<const N: usize>(tag: &[u8]) -> Option<Vec<usize>> {
     let n = usize::from(u16::from_le_bytes([*tag.first()?, *tag.get(1)?]));
@@ -253,7 +216,8 @@ pub(crate) fn decode_v8<'a>(
     width: usize,
     height: usize,
 ) -> Result<(Vec<u16>, bool)> {
-    let lut = v8_codes(tag(0x40)?)?;
+    let lut = panasonic_codes(tag(0x40)?)
+        .ok_or("Panasonic raw format 8 has a malformed Huffman table")?;
     let bad = || Error::from("Panasonic raw format 8 has malformed strips");
     let [offsets, lengths] = [0x44, 0x46].map(|t| tag(t).map(v8_array::<4>));
     let [widths, heights] = [0x47, 0x48].map(|t| tag(t).map(v8_array::<2>));
@@ -263,73 +227,18 @@ pub(crate) fn decode_v8<'a>(
         widths?.ok_or_else(bad)?,
         heights?.ok_or_else(bad)?,
     );
-    let n = offsets.len();
-    if [lengths.len(), widths.len(), heights.len()] != [n; 3]
-        || widths.iter().sum::<usize>() != width
-        || heights.iter().any(|&h| h != height)
-        || widths.iter().any(|&w| w < 2 || !w.is_multiple_of(2))
-        || !height.is_multiple_of(2)
-    {
+    if heights.len() != offsets.len() || heights.iter().any(|&h| h != height) {
         return Err(bad());
     }
-    let mut out = vec![0u16; width * height];
-    let (mut partial, mut lost) = (false, 0);
-    let mut left = 0;
-    for k in 0..n {
-        let data = file
-            .get(offsets[k]..)
-            .ok_or("Panasonic raw data lies outside the file")?;
-        let cut_by_file = data.len() < lengths[k].div_ceil(8);
-        let data = &data[..data.len().min(lengths[k].div_ceil(8))];
-        let reversed: Vec<u8> = data.iter().map(|b| b.reverse_bits()).collect();
-        let mut bits = Bits8::new(&reversed);
-        let mut cut = None;
-        'rows: for y0 in (0..height).step_by(2) {
-            let mut pred = [[0i32; 2]; 2];
-            if y0 > 0 {
-                for (dy, p) in pred.iter_mut().enumerate() {
-                    let row = (y0 - 2 + dy) * width + left;
-                    *p = [i32::from(out[row]), i32::from(out[row + 1])];
-                }
-            }
-            for x in 0..widths[k] {
-                for (dy, p) in pred.iter_mut().enumerate() {
-                    let (len, s) = lut[usize::from(bits.peek16())];
-                    if len == 0 {
-                        if bits.overran() {
-                            cut = Some(y0);
-                            break 'rows;
-                        }
-                        return Err("Panasonic raw format 8 data is corrupt".into());
-                    }
-                    bits.consume(len);
-                    let mut v = bits.take(s) as i32;
-                    if s > 0 && v >> (s - 1) == 0 {
-                        v -= (1 << s) - 1;
-                    }
-                    p[x & 1] += v;
-                    out[(y0 + dy) * width + left + x] = p[x & 1].clamp(0, 0xffff) as u16;
-                }
-            }
-            if bits.overran() {
-                cut = Some(y0);
-                break;
-            }
-        }
-        if let Some(y0) = cut {
-            let y0 = if cut_by_file { y0 } else { 0 };
-            partial = true;
-            lost += usize::from(y0 == 0);
-            for row in out[y0 * width..].chunks_exact_mut(width) {
-                row[left..left + widths[k]].fill(0);
-            }
-        }
-        left += widths[k];
+    if offsets.iter().any(|&at| at > file.len()) {
+        return Err("Panasonic raw data lies outside the file".into());
     }
-    if lost == n {
-        return Err("Panasonic raw data ends early".into());
-    }
-    Ok((out, partial))
+    // Proved in msb_lines.rs.
+    panasonic_strips(file, &lut, &offsets, &lengths, &widths, width, height).map_err(|f| match f {
+        Fault::Code => "Panasonic raw format 8 data is corrupt".into(),
+        Fault::Short => "Panasonic raw data ends early".into(),
+        Fault::Size => bad(),
+    })
 }
 
 #[cfg(test)]
@@ -699,7 +608,7 @@ mod tests {
 
     #[gtest]
     fn a_format_8_code_that_another_begins_shadows_it() {
-        let lut = v8_codes(&v8_table(&V8_TABLE)).unwrap();
+        let lut = panasonic_codes(&v8_table(&V8_TABLE)).unwrap();
         // (8, 0xff) begins both 12-bit codes, so a read of twelve ones finds it, not them.
         expect_that!(lut[0xfff0], eq((8, 14)));
         expect_that!(lut[0xff00], eq((8, 14)));
@@ -714,10 +623,7 @@ mod tests {
     #[case::code_too_long_for_its_length(v8_table(&[(2, 4), (1, 0)]))]
     #[case::cut(v8_table(&V8_TABLE)[..20].to_vec())]
     fn malformed_format_8_tables_are_refused(#[case] table: Vec<u8>) {
-        assert_that!(
-            v8_codes(&table).unwrap_err().to_string(),
-            contains_substring("malformed Huffman table")
-        );
+        assert_that!(panasonic_codes(&table), none());
     }
 
     #[rstest::rstest]

@@ -25,6 +25,7 @@ $files = @{
     bwt = @('fcs-raw/src/bwt.rs', 'raw', 'bwt')
     msb_bits = @('fcs-raw/src/msb_bits.rs', 'raw', 'msb_bits')
     nikon_lines = @('fcs-raw/src/nikon_lines.rs', 'raw', 'nikon_lines', @('huffman', 'msb_bits'))
+    msb_lines = @('fcs-raw/src/msb_lines.rs', 'raw', 'msb_lines', @('huffman', 'msb_bits'))
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -113,6 +114,11 @@ try {
         @('nikon_lines', 'let kept = if v < top { v } else { top };', 'let kept = v;', 'Nikon sample written past its curve'),
         @('nikon_lines', 'if m.is_empty() || m.len() > 65537 {', 'if m.is_empty() {', 'Nikon decoder that takes a curve too long to index'),
         @('nikon_lines', 'if (step as u64) * (gaps as u64) > 65536 {', 'if (step as u64) * (gaps as u64) > 131074 {', 'Nikon curve longer than its samples can reach'),
+        @('msb_lines', 'let first = (code >> free << free) as usize;', 'let first = code as usize;', 'Pentax table that fills past its end'),
+        @('msb_lines', 'Some(out[row + x - 2])', 'Some(out[row + x + 2])', 'Olympus prediction that reads ahead in its row'),
+        @('msb_lines', 'out.set(row * w + col, sum as u16);', 'out.set(row * w + col + 1, sum as u16);', 'Sony column decoder that writes past its column'),
+        @('msb_lines', 'if sw < 2 || sw % 2 != 0 || sw > width - sum {', 'if sw < 2 || sw % 2 != 0 {', 'Panasonic strips that overrun the image width'),
+        @('msb_lines', 'if l == len && code >> len == 0 {', 'if l == len {', 'Panasonic code that fills past its table'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),
@@ -134,7 +140,7 @@ try {
         & $verus --crate-type lib --no-cheating $mutantWrapperPath *> $log
         $ErrorActionPreference = 'Stop'
         if ($LASTEXITCODE -eq 0) { throw "Verus accepted a $($m[3])" }
-        if (!(Select-String -Path $log -Pattern 'invariant not satisfied|postcondition not satisfied|precondition not satisfied|precondition not met: index in bounds|assertion failed|callee\.requires' -Quiet)) {
+        if (!(Select-String -Path $log -Pattern 'invariant not satisfied|postcondition not satisfied|precondition not satisfied|precondition not met: index in bounds|assertion failed|requires not satisfied|callee\.requires' -Quiet)) {
             Get-Content $log
             throw "Mutation failed for an unexpected reason: $($m[3])"
         }

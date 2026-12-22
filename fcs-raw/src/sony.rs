@@ -7,7 +7,7 @@
 
 use crate::Result;
 use crate::huffman::Huffman;
-use crate::msb_bits::Bits;
+use crate::msb_lines::{Fault, sony_columns};
 
 /// The column-scanned format's code, measured from corpus files as Nikon's were: JPEG
 /// categories under a canonical code with every bit inverted. The all-zero code never
@@ -22,28 +22,15 @@ const COLUMNS: ([u8; 16], &[u8]) = (
 /// sum. The stream holds `rows` rows (eight more than the TIFF says).
 pub(crate) fn decode_columns(data: &[u8], w: usize, rows: usize) -> Result<Vec<u16>> {
     let table = Huffman::new(&COLUMNS.0, COLUMNS.1).ok_or("Sony Huffman table is invalid")?;
-    let mut out = vec![0u16; w.checked_mul(rows).ok_or("Sony RAW is too large")?];
-    let mut stream = Bits::new(data);
-    let mut sum = 0i32;
-    for col in (0..w).rev() {
-        for row in (0..rows).step_by(2).chain((1..rows).step_by(2)) {
-            let (len, cat) = table
-                .decode_window(!stream.peek16())
-                .ok_or("Sony RAW holds a code its table lacks")?;
-            stream.consume(len);
-            let n = u32::from(cat);
-            let mut diff = stream.take(n) as i32;
-            if n > 0 && diff < 1 << (n - 1) {
-                diff -= (1 << n) - 1;
-            }
-            sum = (sum + diff).clamp(0, 4095);
-            out[row * w + col] = sum as u16;
+    // Proved in msb_lines.rs.
+    sony_columns(data, w, rows, &table).map_err(|f| {
+        match f {
+            Fault::Code => "Sony RAW holds a code its table lacks",
+            Fault::Short => "Sony RAW data ends early",
+            Fault::Size => "Sony RAW is too large",
         }
-        if stream.overran() && col > w / 4 {
-            return Err("Sony RAW data ends early".into());
-        }
-    }
-    Ok(out)
+        .into()
+    })
 }
 
 /// The curve: four knees from tag 0x7010 split 0..=4095 into five runs that climb by 1, 2,
@@ -112,6 +99,7 @@ pub(crate) fn decode(data: &[u8], w: usize, h: usize, curve: &[u16]) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msb_bits::Bits;
     use googletest::prelude::*;
     use proptest::prelude::*;
 

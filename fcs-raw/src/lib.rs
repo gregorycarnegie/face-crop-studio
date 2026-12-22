@@ -43,6 +43,7 @@ mod llvc;
 mod lri;
 mod minolta;
 mod msb_bits;
+mod msb_lines;
 mod nikon;
 mod nikon_lines;
 mod olympus;
