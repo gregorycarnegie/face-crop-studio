@@ -330,7 +330,7 @@ fn quad_tiles(tiff: &Tiff, layout: &Layout, w: usize, h: usize) -> Result<Option
             .ok_or_else(|| "RAW tile lies outside the file".into())
     };
     let (tw, th) = (layout.tile_w, layout.tile_h);
-    if lossless_frame(tile(0)?) != Some((th / 2, tw / 2, 4)) || tw % 2 == 1 || th % 2 == 1 {
+    if lossless_frame(tile(0)?) != Some((th / 2, tw / 2, 4, 1)) || tw % 2 == 1 || th % 2 == 1 {
         return Ok(None);
     }
     let mut data = vec![0u16; w * h];
@@ -709,7 +709,7 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
         return Err("CR2 raw image is not lossless JPEG".into());
     }
     let stream = strips(tiff, raw)?;
-    let (jh, jw, comps) =
+    let (jh, jw, comps, luma) =
         lossless_frame(&stream).ok_or("CR2 raw image has no lossless JPEG frame")?;
     let slices = tiff.get(raw, CR2_SLICES)?.unwrap_or_default();
     let widths: Vec<usize> = match slices[..] {
@@ -738,6 +738,20 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
             at += sw;
         }
         x0 += sw;
+    }
+    if luma > 1 {
+        let (data, w, h) = canon_sraw(&data, width / comps, height, luma);
+        return Ok(Image {
+            width: w,
+            height: h,
+            data,
+            cfa: None,
+            hint: None,
+            area: (0, 0, w as u32, h as u32),
+            crop: (0, 0, w as u32, h as u32),
+            black: None,
+            white: None,
+        });
     }
     let (area, black) = match maker_note_ifd(tiff, &chain[0])
         .and_then(|note| tiff.get(&note, CANON_SENSOR_INFO).ok()?)
@@ -768,6 +782,37 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
         black,
         white: None,
     })
+}
+
+/// Canon's sRAW chroma is stored at about a quarter to the full scale of JPEG's, by camera
+/// generation: 2 fits all 16 corpus cameras' previews within a few tenths of their best.
+const CHROMA_GAIN: f32 = 2.0;
+
+/// Canon's sRAW (2x1 luma per MCU) and mRAW (2x2), each MCU's luma then Cb and Cr centred
+/// on 16384, as interleaved RGB the size of the luma plane, chroma repeated over its MCU.
+/// The coefficients are JPEG's with chroma doubled; the preview fit takes up the rest.
+fn canon_sraw(mcus: &[u16], cols: usize, rows: usize, luma: usize) -> (Vec<u16>, usize, usize) {
+    let (sv, n) = (luma / 2, luma + 2);
+    let (w, h) = (cols * 2, rows * sv);
+    let mut rgb = vec![0u16; w * h * 3];
+    for (i, mcu) in mcus.chunks_exact(n).enumerate() {
+        let (r, m) = (i / cols, i % cols);
+        let cb = (f32::from(mcu[luma]) - 16384.0) * CHROMA_GAIN;
+        let cr = (f32::from(mcu[luma + 1]) - 16384.0) * CHROMA_GAIN;
+        for (k, &y) in mcu[..luma].iter().enumerate() {
+            let y = f32::from(y);
+            let px = ((r * sv + k / 2) * w + m * 2 + k % 2) * 3;
+            let out = [
+                y + 1.402 * cr,
+                y - 0.344_136 * cb - 0.714_136 * cr,
+                y + 1.772 * cb,
+            ];
+            for (slot, v) in rgb[px..px + 3].iter_mut().zip(out) {
+                *slot = v.clamp(0.0, 65535.0) as u16;
+            }
+        }
+    }
+    (rgb, w, h)
 }
 
 /// Panasonic's IFD0 tags: the sensor's size, the borders of the area it exposes, the raw
@@ -901,7 +946,9 @@ fn shifted(cfa: [u8; 4], x: u32, y: u32) -> [u8; 4] {
 }
 
 /// The lossless JPEG's frame: height, width and components.
-fn lossless_frame(data: &[u8]) -> Option<(usize, usize, usize)> {
+/// A lossless JPEG's frame in MCUs: rows, columns, samples per MCU, and how many of those
+/// are luma (1 unless chroma is subsampled, as in Canon's sRAW).
+fn lossless_frame(data: &[u8]) -> Option<(usize, usize, usize, usize)> {
     let mut pos = 2;
     while pos + 4 <= data.len() {
         if data[pos] != 0xFF {
@@ -913,7 +960,11 @@ fn lossless_frame(data: &[u8]) -> Option<(usize, usize, usize)> {
             let f = data.get(pos + 4..pos + 10)?;
             let h = usize::from(u16::from_be_bytes([f[1], f[2]]));
             let w = usize::from(u16::from_be_bytes([f[3], f[4]]));
-            return Some((h, w, usize::from(f[5])));
+            let (sh, sv) = match data.get(pos + 11) {
+                Some(&s @ (0x21 | 0x22)) if f[5] == 3 => (2, usize::from(s & 15)),
+                _ => (1, 1),
+            };
+            return Some((h / sv, w / sh, usize::from(f[5]) + sh * sv - 1, sh * sv));
         }
         pos += 2 + len;
     }
@@ -1032,18 +1083,25 @@ pub(crate) fn finish_with(
     thumbnails: &[Rgb8],
     orientation: u32,
 ) -> Raw {
+    // Three samples a pixel are full colour (Canon's sRAW), with no filter to find.
+    let cpp = if image.data.len() == image.width * image.height * 3 {
+        3
+    } else {
+        1
+    };
     let (cfa, stated) = match image.cfa {
-        Some(cfa) => (cfa, true),
+        _ if cpp == 3 => (None, true),
+        Some(cfa) => (Some(cfa), true),
         None => {
             let guess = filter_of(&image);
-            (Cfa::bayer(guess), image.hint == Some(guess))
+            (Some(Cfa::bayer(guess)), image.hint == Some(guess))
         }
     };
     let (ax, ay, aw, ah) = image.area;
     let white = image.white.unwrap_or_else(|| {
         let mut top = 0u16;
         for y in ay as usize..(ay + ah) as usize {
-            for &v in &image.data[y * image.width + ax as usize..][..aw as usize] {
+            for &v in &image.data[(y * image.width + ax as usize) * cpp..][..aw as usize * cpp] {
                 top = top.max(v);
             }
         }
@@ -1053,14 +1111,18 @@ pub(crate) fn finish_with(
     let mut raw = Raw {
         width: image.width,
         height: image.height,
-        cpp: 1,
+        cpp,
         data: image.data,
-        cfa: Some(cfa),
+        cfa,
         active_area: image.area,
         crop: image.crop,
         black: Black {
-            repeat: (2, 2),
-            levels: black.to_vec(),
+            repeat: if cpp == 3 { (1, 1) } else { (2, 2) },
+            levels: if cpp == 3 {
+                vec![black[0]; 3]
+            } else {
+                black.to_vec()
+            },
             ..Black::default()
         },
         white: [white.max(black.iter().copied().fold(0.0, f32::max) + 1.0); 3],
@@ -1085,7 +1147,7 @@ pub(crate) fn finish_with(
         })
     };
     let mut fitted = fit(&raw);
-    if !stated {
+    if let (false, Some(cfa)) = (stated, cfa) {
         // Which non-green is red was a guess: keep whichever reading fits better.
         raw.cfa = Some(cfa.swapped());
         match fit(&raw) {
@@ -1295,6 +1357,45 @@ mod tests {
     #[gtest]
     fn a_lossless_frame_header_is_read() {
         let stream = crate::jpeg::tests::encode(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 2, 12, 1);
-        expect_that!(lossless_frame(&stream), some(eq((2, 2, 2))));
+        expect_that!(lossless_frame(&stream), some(eq((2, 2, 2, 1))));
+        // Canon's mRAW: 2x2 luma per MCU, so 3 rows x 1 column of MCUs of 6 samples.
+        let mraw = crate::jpeg::tests::encode_sampled(&[9; 18], 1, 4, 15);
+        expect_that!(lossless_frame(&mraw), some(eq((3, 1, 6, 4))));
+    }
+
+    #[gtest]
+    fn sraw_luma_lands_in_raster_order_with_chroma_shared() {
+        // Two 2x2 MCUs side by side: grey, then one with Cr above neutral by 100.
+        let mcus = [10, 20, 30, 40, 16384, 16384, 50, 60, 70, 80, 16384, 16484];
+        let (rgb, w, h) = canon_sraw(&mcus, 2, 1, 4);
+        expect_that!((w, h), eq((4, 2)));
+        let red: Vec<u16> = rgb.iter().step_by(3).copied().collect();
+        let green: Vec<u16> = rgb.iter().skip(1).step_by(3).copied().collect();
+        let lift = (1.402 * 100.0 * CHROMA_GAIN) as u16;
+        expect_that!(green[..2], eq([10, 20]));
+        expect_that!(
+            red,
+            eq(&[10, 20, 50 + lift, 60 + lift, 30, 40, 70 + lift, 80 + lift])
+        );
+    }
+
+    #[gtest]
+    fn full_colour_samples_develop_without_a_filter() {
+        let (w, h) = (4, 2);
+        let image = Image {
+            width: w,
+            height: h,
+            data: (0..w * h * 3).map(|v| v as u16 * 100).collect(),
+            cfa: None,
+            hint: Some([0, 1, 1, 2]),
+            area: (0, 0, w as u32, h as u32),
+            crop: (0, 0, w as u32, h as u32),
+            black: None,
+            white: None,
+        };
+        let raw = finish_with(image, &[], &[], 1);
+        expect_that!((raw.cpp, raw.cfa.is_none()), eq((3, true)));
+        expect_that!(raw.white[0], eq(2300.0));
+        expect_that!(raw.black.at(1, 3, 2, 3), eq(0.0));
     }
 }

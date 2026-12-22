@@ -292,7 +292,7 @@ fn fit_to(raw: &Raw, preview: &Rgb8, untone: &impl Fn(f32) -> f32) -> Option<(Fi
                     Some((cells[j * gx + i]?, seen[pj * grid.0 + pi]?))
                 })
                 .collect();
-            solve(&pairs)
+            solve(&pairs, if raw.cpp == 3 { LEAN_FULL_COLOUR } else { LEAN })
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .and_then(|(m, residual)| Some((fitted(&m)?, residual)))
@@ -309,6 +309,11 @@ const PRIOR: Matrix = [
 
 /// How hard the fit leans on [`PRIOR`], against the camera data's own energy.
 const LEAN: f64 = 0.05;
+
+/// The same for full-colour samples (Canon's sRAW), which are not camera RGB the prior
+/// describes, and whose chroma scale varies by camera: leaning harder held their colour
+/// down to the prior's saturation (measured on 16 cameras' sRAW).
+const LEAN_FULL_COLOUR: f64 = LEAN / 500.0;
 
 /// The 3x3 system `a x = b`, in f64.
 fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
@@ -333,7 +338,7 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
 /// [`PRIOR`], which a grey scene still pins down; then every coefficient, leaning on the
 /// balanced prior by [`LEAN`]. Fitted again without the fifth of cells it fits worst
 /// (edges, misregistration); returned with its relative residual.
-fn solve(pairs: &[([f32; 3], [f32; 3])]) -> Option<(Matrix, f32)> {
+fn solve(pairs: &[([f32; 3], [f32; 3])], lean: f64) -> Option<(Matrix, f32)> {
     if pairs.len() < 40 {
         return None;
     }
@@ -365,7 +370,7 @@ fn solve(pairs: &[([f32; 3], [f32; 3])]) -> Option<(Matrix, f32)> {
                 }
             }
         }
-        let lean = LEAN * (rr[0][0] + rr[1][1] + rr[2][2]) / 3.0;
+        let lean = lean * (rr[0][0] + rr[1][1] + rr[2][2]) / 3.0;
         (0..3).for_each(|p| rr[p][p] += lean);
         let rows: Option<Vec<[f64; 3]>> = (0..3)
             .map(|k| solve3(rr, [0, 1, 2].map(|p| rt[k][p] + lean * prior[k][p])))

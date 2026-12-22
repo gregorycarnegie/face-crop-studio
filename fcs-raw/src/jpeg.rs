@@ -22,7 +22,8 @@ pub(crate) fn decode_lossless(
         return Err("lossless JPEG lacks its start marker".into());
     }
     let mut tables: [Option<Huffman>; 4] = Default::default();
-    let mut frame: Option<(u8, usize, usize, usize)> = None; // precision, height, width, components
+    // precision, height and width in MCUs, components, luma samples per MCU
+    let mut frame: Option<(u8, usize, usize, usize, usize)> = None;
     let mut interval = 0; // pixels per restart interval, 0 for none
     let mut pos = 2;
     loop {
@@ -66,11 +67,21 @@ pub(crate) fn decode_lossless(
                 if !(2..=16).contains(&precision) || !(1..=4).contains(&n) {
                     return Err("lossless JPEG frame header is invalid".into());
                 }
-                if comps.len() < n * 3 || comps.chunks(3).take(n).any(|c| c[1] != 0x11) {
+                let sampling = comps.chunks(3).take(n).map(|c| c[1]).collect::<Vec<_>>();
+                let (h, w) = (u16::from_be_bytes([h1, h0]), u16::from_be_bytes([w1, w0]));
+                let (h, w) = (usize::from(h), usize::from(w));
+                // Canon's sRAW subsamples chroma: an MCU of H x V luma samples then Cb and Cr,
+                // decoded as one pixel of H*V + 2 samples.
+                let (sh, sv) = match sampling[..] {
+                    _ if sampling.len() < n => (0, 0),
+                    [0x21 | 0x22, 0x11, 0x11] => (2, usize::from(sampling[0] & 15)),
+                    _ if sampling.iter().all(|&s| s == 0x11) => (1, 1),
+                    _ => (0, 0),
+                };
+                if sh == 0 || w % sh != 0 || h % sv != 0 {
                     return Err("lossless JPEG with subsampled components is not supported".into());
                 }
-                let (h, w) = (u16::from_be_bytes([h1, h0]), u16::from_be_bytes([w1, w0]));
-                frame = Some((precision, usize::from(h), usize::from(w), n));
+                frame = Some((precision, h / sv, w / sh, n, sh * sv));
             }
             0xC0..=0xCF if marker != 0xC8 && marker != 0xCC => {
                 return Err(format!("JPEG frame type {marker:#X} is not lossless").into());
@@ -80,7 +91,7 @@ pub(crate) fn decode_lossless(
                 interval = usize::from(u16::from_be_bytes([b[0], b[1]]));
             }
             0xDA => {
-                let (precision, height, width, n) =
+                let (precision, height, width, n, luma) =
                     frame.ok_or("lossless JPEG scan before its frame header")?;
                 if seg.first() != Some(&(n as u8)) || seg.len() < 1 + 2 * n + 3 {
                     return Err("lossless JPEG must be a single interleaved scan".into());
@@ -95,6 +106,11 @@ pub(crate) fn decode_lossless(
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let predictor = seg[1 + 2 * n];
                 let point_transform = u32::from(seg[3 + 2 * n] & 15);
+                // The luma table serves each of an MCU's luma samples.
+                let comp_tables: Vec<_> = (0..n + luma - 1)
+                    .map(|k| comp_tables[k.saturating_sub(luma - 1)])
+                    .collect();
+                let n = comp_tables.len();
                 if !(1..=7).contains(&predictor) || point_transform >= u32::from(precision) {
                     return Err("lossless JPEG scan header is invalid".into());
                 }
@@ -137,6 +153,23 @@ pub(crate) fn decode_lossless(
                         _ => (entropy, None),
                     };
                     rest = next;
+                    if luma > 1 {
+                        if predictor != 1 || interval != 0 {
+                            return Err(
+                                "subsampled lossless JPEG must use predictor 1 and no restarts"
+                                    .into(),
+                            );
+                        }
+                        decode_sampled(
+                            &mut Bits::new(coded),
+                            &comp_tables,
+                            chunk,
+                            stride,
+                            luma,
+                            initial,
+                        )?;
+                        continue;
+                    }
                     decode_rows(
                         &mut Bits::new(coded),
                         &comp_tables,
@@ -178,6 +211,35 @@ fn decode_rows(
             *slot = decode_difference(tables[k % n], bits, dng_1_0)?;
         }
         tiles::reconstruct_row(out, row, stride, n, predictor, initial, &diffs);
+    }
+    Ok(())
+}
+
+/// Decode a subsampled scan predicted from the left (predictor 1): each MCU is `luma` luma
+/// samples then one of each chroma. Canon predicts each luma sample from the one decoded
+/// before it (the previous MCU's last for the first), measured on 2x1 and 2x2 sRAW; a row's
+/// first MCU is predicted from the one above, and the very first from `initial`.
+fn decode_sampled(
+    bits: &mut Bits,
+    tables: &[&Huffman],
+    out: &mut [u16],
+    stride: usize,
+    luma: usize,
+    initial: u16,
+) -> Result<()> {
+    let n = tables.len();
+    for i in 0..out.len() {
+        let (row, k) = (i / stride, i % stride % n);
+        let first = i % stride < n; // the row's first MCU
+        let diff = decode_difference(tables[k], bits, false)?;
+        let predicted = match () {
+            _ if k > 0 && k < luma => out[i - 1],
+            _ if !first && k == 0 => out[i - n + luma - 1],
+            _ if !first => out[i - n],
+            _ if row > 0 => out[i - stride],
+            _ => initial,
+        };
+        out[i] = (i32::from(predicted) + diff) as u16;
     }
     Ok(())
 }
@@ -323,30 +385,54 @@ pub(crate) mod tests {
                             _ => (a + b) / 2,
                         }
                     };
-                    // Differences are taken modulo 2^16, into (-32768, 32768].
-                    let mut diff = (px(row, col, c) - predicted).rem_euclid(65536);
-                    if diff > 32768 {
-                        diff -= 65536;
-                    }
-                    let category = 32 - diff.unsigned_abs().leading_zeros();
-                    w.put(category, 5);
-                    if category == 16 && dng_1_0 {
-                        w.put(0, 16);
-                    }
-                    if (1..16).contains(&category) {
-                        let extra = if diff > 0 {
-                            diff
-                        } else {
-                            diff + (1 << category) - 1
-                        };
-                        w.put(extra as u32, category);
-                    }
+                    w.difference(px(row, col, c) - predicted, dng_1_0);
                 }
             }
         }
         w.flush();
         let bytes = w.bytes;
         out.extend(bytes);
+        out.extend([0xFF, 0xD9]);
+        out
+    }
+
+    /// A Canon sRAW stream: `rows` x `cols` MCUs of `luma` luma samples (2 for 2x1, 4 for
+    /// 2x2) then Cb and Cr, predicted from the left as Canon does: luma from the sample
+    /// before it, chroma from the previous MCU's, a row's first MCU from the one above.
+    pub(crate) fn encode_sampled(mcus: &[u16], cols: usize, luma: usize, precision: u8) -> Vec<u8> {
+        let n = luma + 2;
+        let rows = mcus.len() / (cols * n);
+        let mut out = vec![0xFF, 0xD8];
+        let mut segment = |marker: u8, body: &[u8]| {
+            out.extend([0xFF, marker]);
+            out.extend(((body.len() + 2) as u16).to_be_bytes());
+            out.extend(body);
+        };
+        let mut dht = vec![0x00, 0, 0, 0, 0, 17];
+        dht.extend([0; 11]);
+        dht.extend(0..=16u8);
+        segment(0xC4, &dht);
+        let mut sof = vec![precision];
+        sof.extend(((rows * luma / 2) as u16).to_be_bytes());
+        sof.extend(((cols * 2) as u16).to_be_bytes());
+        sof.extend([3, 1, 0x20 | (luma / 2) as u8, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        segment(0xC3, &sof);
+        segment(0xDA, &[3, 1, 0, 2, 0, 3, 0, 1, 0, 0]);
+        let mut w = Writer::default();
+        let stride = cols * n;
+        for (i, &v) in mcus.iter().enumerate() {
+            let (row, col, k) = (i / stride, i % stride / n, i % n);
+            let predicted = match k {
+                1.. if k < luma => mcus[i - 1],
+                0 if col > 0 => mcus[i - n + luma - 1],
+                _ if col > 0 => mcus[i - n],
+                _ if row > 0 => mcus[i - stride],
+                _ => 1 << (precision - 1),
+            };
+            w.difference(i32::from(v) - i32::from(predicted), false);
+        }
+        w.flush();
+        out.extend(w.bytes);
         out.extend([0xFF, 0xD9]);
         out
     }
@@ -363,6 +449,28 @@ pub(crate) mod tests {
         fn flush(&mut self) {
             if self.nbits > 0 {
                 self.put((1 << (8 - self.nbits)) - 1, 8 - self.nbits);
+            }
+        }
+
+        /// A difference, taken modulo 2^16 into (-32768, 32768], as its 5-bit category and
+        /// extra bits (16 zero bits after 32768 with `dng_1_0`).
+        fn difference(&mut self, diff: i32, dng_1_0: bool) {
+            let mut diff = diff.rem_euclid(65536);
+            if diff > 32768 {
+                diff -= 65536;
+            }
+            let category = 32 - diff.unsigned_abs().leading_zeros();
+            self.put(category, 5);
+            if category == 16 && dng_1_0 {
+                self.put(0, 16);
+            }
+            if (1..16).contains(&category) {
+                let extra = if diff > 0 {
+                    diff
+                } else {
+                    diff + (1 << category) - 1
+                };
+                self.put(extra as u32, category);
             }
         }
 
@@ -388,6 +496,32 @@ pub(crate) mod tests {
                 ((state >> 16) % (u32::from(max) + 1)) as u16
             })
             .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn canon_sraw_round_trips(
+            luma in prop_oneof![Just(2usize), Just(4)],
+            cols in 1usize..6,
+            rows in 1usize..5,
+            seed in 0u16..1000,
+        ) {
+            let len = cols * rows * (luma + 2);
+            let mcus: Vec<u16> = pseudo_random(len + usize::from(seed), 32767)[usize::from(seed)..].to_vec();
+            let got = decode_lossless(&encode_sampled(&mcus, cols, luma, 15), len..=len, false);
+            prop_assert_eq!(got.ok(), Some(mcus));
+        }
+    }
+
+    #[gtest]
+    fn subsampled_scans_need_predictor_1() {
+        let mut stream = encode_sampled(&[1000; 12], 2, 4, 15);
+        let p = at(&stream, 0xDA) + 4 + 7; // the predictor
+        stream[p] = 2;
+        let err = decode_lossless(&stream, 12..=12, false)
+            .err()
+            .map(|e| e.to_string());
+        expect_that!(err, some(contains_substring("predictor 1")));
     }
 
     #[rstest]
@@ -599,7 +733,7 @@ pub(crate) mod tests {
     #[case::precision_too_high(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 4; s[p] = 17; }, "frame header")]
     #[case::precision_too_low(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 4; s[p] = 1; }, "frame header")]
     #[case::five_components(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 9; s[p] = 5; }, "frame header")]
-    #[case::subsampled(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 11; s[p] = 0x21; }, "subsampled")]
+    #[case::subsampled(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 11; s[p] = 0x12; }, "subsampled")]
     #[case::components_missing(|s: &mut Vec<u8>| *s = shorten(s, 0xC3, 3), "subsampled")]
     #[case::lossy_frame(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 1; s[p] = 0xC1; }, "not lossless")]
     #[case::restart_inside_a_row(|s: &mut Vec<u8>| *s = insert(s, 2, &[0xFF, 0xDD, 0, 4, 0, 3]), "split a row")]
