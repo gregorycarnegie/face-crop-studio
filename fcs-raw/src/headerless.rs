@@ -54,9 +54,10 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             return Err(unknown.into());
         } else if let Some((body, frame, cfa)) = kodak_header(bytes, max_pixels) {
             (Cow::Borrowed(body), frame, cfa, None)
-        } else {
-            let (body, frame) = choose(bytes, max_pixels).ok_or(unknown)?;
+        } else if let Some((body, frame)) = choose(bytes, max_pixels) {
             (body, frame, None, None)
+        } else {
+            return ycbcr(bytes, max_pixels).ok_or_else(|| unknown.into());
         };
     let mut data = camera::unpack_as(&body, w, h, bits, packing, stride, "headerless")?;
     let mut white = ((1u32 << bits) - 1) as f32;
@@ -70,7 +71,8 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         white = f32::from(u16::MAX >> shift);
     }
     if cfa.is_none() && !filtered(&data, w, h) {
-        return Err("headerless file's samples show no colour filter".into());
+        return ycbcr(bytes, max_pixels)
+            .ok_or_else(|| "headerless file's samples show no colour filter".into());
     }
     let area = dark_edges(&data, w, h);
     let image = Image {
@@ -142,16 +144,216 @@ fn kodak_header(bytes: &[u8], max_pixels: usize) -> Option<Found<'_, Cfa>> {
         .then(|| (body, (w, h, w, 8, Packing::Msb), Some(Cfa::bayer(cfa))))
 }
 
-/// 8-bit dump samples are companded: linear to 64 steps of 66, then rising 2.5 times every
-/// 64 to nearly 16 bits. Fitted to LibRaw's reading of Kodak's C603 within half a percent.
+/// 8-bit dump samples are companded: exponential down from 65536 at 255 by a measured rate
+/// a step, until it meets the line through zero that touches it (at 1 / the rate, about 70).
+/// Measured from LibRaw's readings of Kodak's C330 and C603, which it matches exactly.
 fn expand8(v: u16) -> u16 {
+    const RATE: f64 = 0.014_309_798_5;
     let x = f64::from(v);
-    let level = if x <= 64.0 {
-        66.31 * x
+    let level = if x < 1.0 / RATE {
+        x * 65536.0 * RATE * (1.0 - 255.0 * RATE).exp()
     } else {
-        4244.0 * 2.5f64.powf((x - 64.0) / 64.0)
+        65536.0 * (RATE * (x - 255.0)).exp()
     };
-    level.round().min(65535.0) as u16
+    level.min(65535.0) as u16
+}
+
+/// How Kodak's compacts (C330, C603) lay out the Y, Cb, Cr bytes they save beside their raws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Chroma {
+    /// Rows of Y Cb Y Cr (4:2:2): `2w` bytes a row.
+    Pairs,
+    /// Pairs of rows as a row of Y, a row of Cb Cr for both, the second row of Y (4:2:0):
+    /// `3w` bytes for two rows.
+    Shared,
+}
+
+/// A file of Y, Cb, Cr bytes, as RGB. The width is whichever makes each layout's stored rows
+/// most like the next; the layout, whichever reads chroma nearest neutral. Some files keep
+/// other data in the last third of every block of stored rows (the C330's "4:2:0" files, 16
+/// rows after every 32); that is dropped, as are columns at the right past a seam (the
+/// C330's last 16).
+fn ycbcr(bytes: &[u8], max_pixels: usize) -> Option<Raw> {
+    let mut best: Option<(u64, usize, Chroma)> = None;
+    for chroma in [Chroma::Pairs, Chroma::Shared] {
+        let (unit, lines) = match chroma {
+            Chroma::Pairs => (2, 1),
+            Chroma::Shared => (3, 2),
+        };
+        let fits = (16..=8192).step_by(16).filter(|&w| {
+            let rows = bytes.len() / (unit * w);
+            bytes.len().is_multiple_of(unit * w)
+                && w.saturating_mul(rows * lines) <= max_pixels
+                && (w..=9 * w).contains(&(3 * rows * lines))
+        });
+        let Some(w) = fits.min_by_key(|&w| stored_apart(bytes, unit * w)) else {
+            continue;
+        };
+        // How far from neutral its chroma reads, in 1/256ths.
+        let off = (0..bytes.len() / (unit * w))
+            .step_by(7)
+            .flat_map(|r| {
+                let row = &bytes[r * unit * w..(r + 1) * unit * w];
+                match chroma {
+                    Chroma::Pairs => row[1..].iter().step_by(2 * 7),
+                    Chroma::Shared => row[w..2 * w].iter().step_by(7),
+                }
+            })
+            .map(|&c| u64::from(c.abs_diff(128)));
+        let (n, sum) = off.fold((0u64, 0u64), |(n, s), d| (n + 1, s + d));
+        let off = 256 * sum / n.max(1);
+        if best.is_none_or(|b| off < b.0) {
+            best = Some((off, w, chroma));
+        }
+    }
+    let (off, w, chroma) = best?;
+    let unit = if chroma == Chroma::Pairs {
+        2 * w
+    } else {
+        3 * w
+    };
+    // Chroma within 32 of neutral on average (Xiro's raw reads 69).
+    if off > 32 * 256 {
+        return None;
+    }
+    let stored: Vec<&[u8]> = bytes.chunks_exact(unit).collect();
+    let apart: Vec<u64> = stored.windows(2).map(|p| row_apart(p[0], p[1])).collect();
+    let mut sorted = apart.clone();
+    sorted.sort_unstable();
+    // The lower quartile: other data may be a third of the rows.
+    let typical = sorted.get(sorted.len() / 4).copied().unwrap_or(0).max(256);
+    // Rows closer to the next than noise is.
+    if typical > 12 * 256 {
+        return None;
+    }
+    let odd = |i: usize| {
+        let before = i.checked_sub(1).map_or(u64::MAX, |j| apart[j]);
+        let after = apart.get(i).copied().unwrap_or(u64::MAX);
+        before.min(after) > 4 * typical
+    };
+    let keep = match other_rows(stored.len(), odd) {
+        Some(block) => (0..stored.len())
+            .map(|i| {
+                let len = block.min(stored.len() - i / block * block);
+                i % block < len * 2 / 3
+            })
+            .collect(),
+        None => vec![true; stored.len()],
+    };
+    let kept: Vec<&[u8]> = stored
+        .iter()
+        .zip(&keep)
+        .filter(|p| *p.1)
+        .map(|p| *p.0)
+        .collect();
+    let mut rgb = Vec::with_capacity(kept.len() * unit * 2);
+    let mut push = |y: u8, cb: u8, cr: u8| {
+        let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
+        let g = i32::from(y) - ((cb + cr + 2) >> 2);
+        for v in [g + cr, g, g + cb] {
+            rgb.push(expand8(v.clamp(0, 255) as u16));
+        }
+    };
+    for row in &kept {
+        match chroma {
+            Chroma::Pairs => {
+                for q in row.as_chunks::<4>().0 {
+                    push(q[0], q[1], q[3]);
+                    push(q[2], q[1], q[3]);
+                }
+            }
+            Chroma::Shared => {
+                let (luma, shared) = (&row[..w], &row[w..2 * w]);
+                for line in [luma, &row[2 * w..]] {
+                    for (x, &y) in line.iter().enumerate() {
+                        push(y, shared[x & !1], shared[x | 1]);
+                    }
+                }
+            }
+        }
+    }
+    let h = rgb.len() / (3 * w);
+    let keep = seam(&rgb, w, h);
+    if keep < w {
+        rgb = rgb
+            .chunks_exact(3 * w)
+            .flat_map(|r| &r[..3 * keep])
+            .copied()
+            .collect();
+    }
+    let image = Image {
+        width: keep,
+        height: h,
+        data: rgb,
+        cfa: None,
+        hint: None,
+        area: (0, 0, keep as u32, h as u32),
+        crop: (0, 0, keep as u32, h as u32),
+        black: None,
+        white: Some(65535.0),
+    };
+    Some(camera::finish(image, &[], 1))
+}
+
+/// The length of the blocks whose last third holds other data, if runs of `odd` rows (four or
+/// more) start two thirds into blocks of one length, at least three times over and for three
+/// runs in four (a first row of other data may read like the image).
+fn other_rows(n: usize, odd: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let j = (i..n).find(|&j| !odd(j)).unwrap_or(n);
+        if j - i >= 4 {
+            starts.push(i);
+        }
+        i = j.max(i + 1);
+    }
+    let block = starts.get(1)? - starts.first()?;
+    let on = starts
+        .iter()
+        .filter(|&&s| s % block == block * 2 / 3)
+        .count();
+    let periodic = block % 3 == 0 && on >= 3 && 4 * on >= 3 * starts.len();
+    periodic.then_some(block)
+}
+
+/// How far apart bytes `stride` apart read, in 1/256ths, on average.
+fn stored_apart(bytes: &[u8], stride: usize) -> u64 {
+    let n = bytes.len().saturating_sub(stride);
+    let (count, sum) = (0..n)
+        .step_by((n / 20_000).max(1))
+        .fold((0u64, 0u64), |(c, s), i| {
+            (c + 1, s + u64::from(bytes[i].abs_diff(bytes[i + stride])))
+        });
+    256 * sum / count.max(1)
+}
+
+/// How far apart two stored rows read, in 1/256ths, on average.
+fn row_apart(a: &[u8], b: &[u8]) -> u64 {
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .step_by(3)
+        .map(|(&p, &q)| u64::from(p.abs_diff(q)))
+        .sum();
+    256 * sum / (a.len() as u64 / 3).max(1)
+}
+
+/// The columns of an RGB image to keep: all, or those before a seam in its last 64, where
+/// neighbouring columns' greens part four times as far as any of the eight before.
+fn seam(rgb: &[u16], w: usize, h: usize) -> usize {
+    let green = |x: usize, y: usize| rgb[(y * w + x) * 3 + 1];
+    let parted: Vec<u64> = (0..w.saturating_sub(1))
+        .map(|x| {
+            (0..h)
+                .step_by((h / 64).max(1))
+                .map(|y| u64::from(green(x, y).abs_diff(green(x + 1, y))))
+                .sum()
+        })
+        .collect();
+    (w.saturating_sub(64).max(8)..parted.len())
+        .find(|&x| parted[x] > 4 * parted[x - 8..x].iter().max().unwrap_or(&0).max(&1))
+        .map_or(w, |x| x + 1)
 }
 
 /// A frame: width, height, row stride in bytes, depth and packing.
@@ -542,7 +744,11 @@ mod tests {
 
     #[gtest]
     fn eight_bit_samples_expand_to_sixteen() {
-        expect_that!([0, 64, 255].map(expand8), eq([0, 4244, 65370]));
+        // LibRaw's readings of a Kodak C330.
+        expect_that!(
+            [0, 1, 70, 128, 254, 255].map(expand8),
+            eq([0, 66, 4642, 10646, 64604, 65535])
+        );
         expect_that!((1..256).all(|v| expand8(v) > expand8(v - 1)), eq(true));
     }
 
@@ -575,6 +781,73 @@ mod tests {
             image_end(&bytes, (w, h + 16, 2 * w, 16, Packing::Le16)),
             eq(h)
         );
+    }
+
+    /// A smooth luma ramp, brighter past `seam` columns, with Cb 120 and Cr 140.
+    fn luma(x: usize, y: usize, seam: usize) -> u8 {
+        (40 + x / 4 + y / 4 + if x >= seam { 40 } else { 0 }) as u8
+    }
+
+    /// The RGB `ycbcr` should make of luma `y` with Cb 120 and Cr 140.
+    fn tinted(y: u8) -> [u16; 3] {
+        let g = u16::from(y) - 1;
+        [expand8(g + 12), expand8(g), expand8(g - 8)]
+    }
+
+    #[gtest]
+    fn paired_chroma_drops_other_rows_and_a_seam() {
+        let (w, seam) = (128, 112);
+        let mut state = 0x2468_ace1u32;
+        let mut noise = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        let mut bytes = Vec::new();
+        let mut y = 0;
+        // Three blocks of 32 image rows and 16 of other data, then 16 and 8.
+        for (image, other) in [(32, 16), (32, 16), (32, 16), (16, 8)] {
+            for _ in 0..image {
+                for x in (0..w).step_by(2) {
+                    bytes.extend([luma(x, y, seam), 120, luma(x + 1, y, seam), 140]);
+                }
+                y += 1;
+            }
+            bytes.extend((0..other * 2 * w).map(|_| noise()));
+        }
+        let raw = ycbcr(&bytes, usize::MAX).unwrap();
+        expect_that!((raw.width, raw.height, raw.cpp), eq((seam, 112, 3)));
+        let at = |x: usize, y: usize| &raw.data[(y * seam + x) * 3..][..3];
+        expect_that!(at(5, 100), eq(&tinted(luma(5, 100, seam))[..]));
+        expect_that!(at(seam - 1, 40), eq(&tinted(luma(seam - 1, 40, seam))[..]));
+    }
+
+    #[gtest]
+    fn shared_chroma_serves_two_rows() {
+        let (w, h) = (128, 60);
+        let mut bytes = Vec::new();
+        for pair in 0..h / 2 {
+            bytes.extend((0..w).map(|x| luma(x, 2 * pair, w)));
+            bytes.extend((0..w / 2).flat_map(|_| [120, 140]));
+            bytes.extend((0..w).map(|x| luma(x, 2 * pair + 1, w)));
+        }
+        let raw = ycbcr(&bytes, usize::MAX).unwrap();
+        expect_that!((raw.width, raw.height, raw.cpp), eq((w, h, 3)));
+        for (x, y) in [(0, 0), (7, 33), (127, 59)] {
+            let i = (y * w + x) * 3;
+            expect_that!(raw.data[i..i + 3], eq(&tinted(luma(x, y, w))[..]));
+        }
+        let mut state = 0x1357_9bdfu32;
+        let noise: Vec<u8> = (0..w * h * 2)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        expect_that!(ycbcr(&noise, usize::MAX), none());
     }
 
     #[gtest]
