@@ -6,7 +6,8 @@
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
-    Black, Cfa, Raw, Rect, Result, fit, geometry, jpeg, nikon, olympus, packed, panasonic, sony,
+    Black, Cfa, Raw, Rect, Result, fit, geometry, jpeg, nikon, olympus, packed, panasonic, pentax,
+    sony,
 };
 
 const IMAGE_WIDTH: u16 = 256;
@@ -35,6 +36,11 @@ const DEFAULT_CROP_SIZE: u16 = 50720;
 const SONY_BLACK_LEVEL: u16 = 0x7310;
 const SONY_WHITE_LEVEL: u16 = 0x787f;
 const SONY_CURVE: u16 = 0x7010;
+/// Pentax's Huffman-coded samples, and the maker-note tag holding the code.
+const PENTAX: u32 = 65535;
+const PENTAX_HUFFMAN: u16 = 0x220;
+/// PackBits, which Pentax and Samsung write on samples that are only packed.
+const PACKBITS: u32 = 32773;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
 const NIKON_BLACK_LEVEL: u16 = 0x003d;
 const NIKON_COMPRESSION_HEADER: u16 = 0x0096;
@@ -143,9 +149,10 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             let rgb = photometric == 2 && tiff.uint_or(ifd, SAMPLES_PER_PIXEL, 3).unwrap_or(3) != 1;
             photometric == CFA || (bits > 8 && !rgb && photometric != 6)
         })
-        .max_by_key(|ifd| {
+        // The largest; of equals (pixel-shift frames) the first, the primary one.
+        .min_by_key(|ifd| {
             let (w, h) = size(ifd);
-            w.saturating_mul(h)
+            std::cmp::Reverse(w.saturating_mul(h))
         })
         .ok_or_else(|| format!("{make} file has no raw image fcs-raw can find"))?;
     let (w, mut h) = size(raw);
@@ -226,6 +233,16 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             h += 8;
             sony::decode_columns(&strips(tiff, raw)?, w, h)?
         }
+        PENTAX => {
+            let (note, ifd) =
+                pentax_note(tiff, &ifds[0]).ok_or("Pentax compressed RAW lacks its maker note")?;
+            let table = note
+                .bytes_of(&ifd, PENTAX_HUFFMAN)?
+                .ok_or("Pentax compressed RAW lacks its Huffman table")?;
+            pentax::decode(&strips(tiff, raw)?, w, h, table, note.little)?
+        }
+        // Pentax and Samsung label plain packed samples PackBits.
+        PACKBITS => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
         c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
     };
     let area = (0, 0, w as u32, h as u32);
@@ -327,6 +344,27 @@ fn nikon_note<'a>(tiff: &Tiff<'a>, ifd0: &Ifd) -> Option<(Tiff<'a>, Ifd)> {
     }
     let inner = Tiff::new(note.get(10..)?)?;
     let ifd = inner.ifd(inner.first_ifd).ok()?;
+    Some((inner, ifd))
+}
+
+/// Pentax's maker note: "AOC\0" and a byte order, then a directory whose offsets count
+/// from the file's start; or "PENTAX \0" and a byte order, offsets from the note's start.
+fn pentax_note<'a>(tiff: &Tiff<'a>, ifd0: &Ifd) -> Option<(Tiff<'a>, Ifd)> {
+    let exif = tiff.ifd(tiff.uint(ifd0, EXIF_IFD).ok()? as usize).ok()?;
+    let (at, note) = tiff.bytes_at(&exif, MAKER_NOTE).ok()??;
+    let (bytes, order, first_ifd) = if note.starts_with(b"AOC\0") {
+        (tiff.bytes, note.get(4..6)?, at + 6)
+    } else if note.starts_with(b"PENTAX \0") {
+        (note, note.get(8..10)?, 10)
+    } else {
+        return None;
+    };
+    let inner = Tiff {
+        bytes,
+        little: order == b"II",
+        first_ifd,
+    };
+    let ifd = inner.ifd(first_ifd).ok()?;
     Some((inner, ifd))
 }
 

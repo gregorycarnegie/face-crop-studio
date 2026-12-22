@@ -123,7 +123,7 @@ fn curve(points: &[u16]) -> Option<Vec<u16>> {
 /// The difference of category `n` that dropped `shift` low bits, which read back as a
 /// half (binary 10...); a dropped difference that was negative was offset by 2^n, not
 /// 2^n - 1 as JPEG's are.
-fn difference(stream: &mut Bits, n: u32, shift: u32) -> Option<i32> {
+pub(crate) fn difference(stream: &mut Bits, n: u32, shift: u32) -> Option<i32> {
     if n == 0 {
         return Some(0);
     }

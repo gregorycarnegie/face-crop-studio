@@ -30,6 +30,7 @@ mod olympus;
 mod opcodes;
 mod packed;
 mod panasonic;
+mod pentax;
 mod sony;
 mod tiff;
 mod tiff_reads;
