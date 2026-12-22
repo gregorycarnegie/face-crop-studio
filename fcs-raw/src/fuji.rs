@@ -1,6 +1,7 @@
 //! Fujifilm's RAF: a header naming a JPEG preview, a table of tagged values (sizes, crop,
 //! filter) and the raw section, which in all but the oldest files is a TIFF whose
-//! directory 0xF000 describes the samples.
+//! directory 0xF000 describes the samples. The oldest hold bare 16-bit samples, most of them
+//! from SuperCCD sensors, whose photosites lie on a grid turned 45 degrees.
 
 use crate::camera::{self, Image};
 use crate::tiff::Tiff;
@@ -8,9 +9,13 @@ use crate::{Cfa, Raw, Result};
 
 const MAGIC: &[u8] = b"FUJIFILMCCD-RAW ";
 
+const RAW_SIZE: u16 = 0x100;
 const CROP_ORIGIN: u16 = 0x110;
 const CROP_SIZE: u16 = 0x111;
+const SENSOR_SIZE: u16 = 0x121;
+const LAYOUT: u16 = 0x130;
 const XTRANS: u16 = 0x131;
+const BLACK: u16 = 0x4000;
 
 const RAF_DIRECTORY: u16 = 0xF000;
 const RAF_WIDTH: u16 = 0xF001;
@@ -90,8 +95,17 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let preview = section(84).filter(|j| j.starts_with(&[0xFF, 0xD8]));
     let table = tags(section(92).ok_or_else(bad)?);
     let raw = section(100).ok_or_else(bad)?;
+    let previews: Vec<&[u8]> = preview.into_iter().collect();
+    let orientation = preview.map_or(1, jpeg_orientation);
     if !matches!(raw.get(..2), Some(b"II" | b"MM")) {
-        return Err("Fujifilm SuperCCD RAF is not supported yet".into());
+        // The camera's name follows the magic and version.
+        let tiles = if bytes.get(28..41) == Some(b"DBP for GX680") {
+            8
+        } else {
+            1
+        };
+        return bare(raw, &table, tiles, max_pixels)
+            .map(|image| camera::finish(image, &previews, orientation));
     }
     let tiff = Tiff::new(raw).ok_or_else(bad)?;
     let ifd0 = tiff.ifd(tiff.first_ifd)?;
@@ -124,13 +138,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else {
         camera::unpack_choose(samples, w, h, bits, "Fujifilm", !xtrans)?
     };
-    let full = (0, 0, w as u32, h as u32);
-    let crop = match (pair(&table, CROP_ORIGIN), pair(&table, CROP_SIZE)) {
-        (Some((y, x)), Some((ch, cw))) => {
-            crate::geometry::default_crop(w as u32, h as u32, x, y, cw, ch).unwrap_or(full)
-        }
-        _ => full,
-    };
+    let crop = crop_of(&table, w, h);
     let black = camera::masked_black(&data, w, crop).or_else(|| {
         let v = tiff.get(&dir, RAF_BLACK).ok()??;
         Some([*v.first()?, *v.get(1)?, *v.get(2)?, *v.get(3)?].map(|b| b as f32))
@@ -146,14 +154,247 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         data,
         cfa,
         hint: None,
-        area: full,
+        area: (0, 0, w as u32, h as u32),
         crop,
         black,
         white: None,
     };
-    let previews: Vec<&[u8]> = preview.into_iter().collect();
-    let orientation = preview.map_or(1, jpeg_orientation);
     Ok(camera::finish(image, &previews, orientation))
+}
+
+/// The crop the table gives, or the whole frame.
+fn crop_of(table: &[(u16, &[u8])], w: usize, h: usize) -> crate::geometry::Rect {
+    let full = (0, 0, w as u32, h as u32);
+    match (pair(table, CROP_ORIGIN), pair(table, CROP_SIZE)) {
+        (Some((y, x)), Some((ch, cw))) => {
+            crate::geometry::default_crop(w as u32, h as u32, x, y, cw, ch).unwrap_or(full)
+        }
+        _ => full,
+    }
+}
+
+/// Samples stored as `tiles` columns of tiles, each whole tile after the last, put back in
+/// rows. The DBP for GX680 stores eight (688 wide), as LibRaw reads it; no other file in the
+/// corpus does, and neither its samples nor its table told it apart from them.
+fn untile(data: Vec<u16>, w: usize, h: usize, tiles: usize) -> Vec<u16> {
+    if tiles <= 1 || !w.is_multiple_of(tiles) {
+        return data;
+    }
+    let tw = w / tiles;
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x / tw) * tw * h + y * tw + x % tw))
+        .map(|i| data[i])
+        .collect()
+}
+
+/// How a SuperCCD's samples are stored: a stored row to each of the sensor's rows, two
+/// stored rows to one (most compacts), or two stored columns to one (the S2 Pro).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lines {
+    Rows,
+    Pairs,
+    Columns,
+}
+
+/// A bare raw section: 16-bit samples, sized by the table. On a turned (SuperCCD) sensor,
+/// which byte 1 of the layout tag marks by bit 3 clear (so in all 16 of the corpus, and
+/// set in its two others), they come back as upright RGB.
+fn bare(raw: &[u8], table: &[(u16, &[u8])], tiles: usize, max_pixels: usize) -> Result<Image> {
+    let (h, w) = pair(table, RAW_SIZE).ok_or("Fujifilm RAF gives no raw size")?;
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+        return Err(format!("Fujifilm RAW has unsupported size {w}x{h}").into());
+    }
+    let data = untile(
+        camera::unpack_choose(raw, w, h, 16, "Fujifilm", false)?,
+        w,
+        h,
+        tiles,
+    );
+    // Black per filter position: the masked borders around these frames are fills.
+    let black = table.iter().find(|(t, _)| *t == BLACK).and_then(|(_, v)| {
+        let at = |i: usize| {
+            Some(f32::from(u16::from_be_bytes([
+                *v.get(2 * i)?,
+                *v.get(2 * i + 1)?,
+            ])))
+        };
+        Some([at(0)?, at(1)?, at(2)?, at(3)?])
+    });
+    let layout = table.iter().find(|(t, _)| *t == LAYOUT);
+    let turned = layout
+        .and_then(|(_, v)| v.get(1))
+        .is_some_and(|b| b & 8 == 0);
+    if !turned {
+        let crop = crop_of(table, w, h);
+        return Ok(Image {
+            width: w,
+            height: h,
+            black,
+            data,
+            // RGGB from the corner, as LibRaw reads both in the corpus (S5500, S200EXR, whose
+            // samples mislead the guess).
+            cfa: Some(Cfa::bayer([0, 1, 1, 2])),
+            hint: None,
+            area: (0, 0, w as u32, h as u32),
+            crop,
+            white: None,
+        });
+    }
+    let (lh, lw) = pair(table, SENSOR_SIZE).ok_or("Fujifilm SuperCCD RAF gives no sensor size")?;
+    // SuperCCD SR (F700): each site's second, less sensitive photodiode fills alternate rows.
+    let level = |parity: usize| -> u64 {
+        (parity..h)
+            .step_by(2 * 7)
+            .flat_map(|y| data[y * w..(y + 1) * w].iter().step_by(5))
+            .map(|&v| u64::from(v))
+            .sum()
+    };
+    if 4 * level(1) < level(0) {
+        return Err(
+            "Fujifilm SuperCCD SR RAF (two photodiodes a site) is not supported yet".into(),
+        );
+    }
+    let black = black.map_or(0.0, |b| b.iter().sum::<f32>() / 4.0);
+    upright(&data, w, h, lw as usize / 2, lh as usize, black)
+        .ok_or_else(|| "Fujifilm SuperCCD RAF's sizes do not fit its samples".into())
+}
+
+/// The site under a cell of the turned grid: the sensor's row and column, or with two
+/// stored rows to one, the stored row and column (see [`upright`]).
+fn site(lines: Lines, fw: usize, hh: usize, row: isize, col: isize) -> Option<(usize, usize)> {
+    let fw = fw as isize;
+    let ((r, c), (rows, cols)) = match lines {
+        Lines::Rows => {
+            let c = col + fw - 1 - row;
+            ((col - (c + 1).div_euclid(2), c), (hh, 2 * fw as usize))
+        }
+        _ => {
+            let r = row + col - (fw - 1);
+            ((r, col - (r + 1).div_euclid(2)), (2 * hh, fw as usize))
+        }
+    };
+    (r >= 0 && c >= 0 && (r as usize) < rows && (c as usize) < cols)
+        .then_some((r as usize, c as usize))
+}
+
+/// A SuperCCD's samples, `w` x `h` as stored, put upright. Its sensor, `2 * fw` sites by
+/// `hh` rows, is centred in what is stored. Turned 45 degrees, each site is a cell of a
+/// Bayer grid (GBRG, as LibRaw has it) `fw + hh` wide: for the sensor's row `r` and
+/// column `c`, row `fw - 1 + r - c / 2` and column `r + (c + 1) / 2` (with two stored rows
+/// to one, row `r` of the stored pair and column `c`: row `fw - 1 - c + r / 2` and column
+/// `c + (r + 1) / 2`). Both measured from LibRaw's unrotated output. Each upright pixel is
+/// sampled between cells, demosaiced from its 3x3 neighbours, one cell apart.
+fn upright(data: &[u16], w: usize, h: usize, fw: usize, hh: usize, black: f32) -> Option<Image> {
+    let lines = if w >= 2 * fw && h >= hh {
+        Lines::Rows
+    } else if w >= fw && h >= 2 * hh {
+        Lines::Pairs
+    } else if h >= fw && w >= 2 * hh {
+        Lines::Columns
+    } else {
+        return None;
+    };
+    if fw == 0 || hh == 0 {
+        return None;
+    }
+    // The stored frame's corner and size, and the sample at row `r`, column `c` of the
+    // sensor (or of the stored pair).
+    let (cw, ch) = match lines {
+        Lines::Rows => (2 * fw, hh),
+        Lines::Pairs => (fw, 2 * hh),
+        Lines::Columns => (2 * hh, fw),
+    };
+    let (x0, y0) = ((w - cw) / 2, (h - ch) / 2);
+    let at = |r: usize, c: usize| match lines {
+        Lines::Columns => data[(y0 + c) * w + x0 + r],
+        _ => data[(y0 + r) * w + x0 + c],
+    };
+    let (width, height) = (fw + hh, fw + hh - 1);
+    let cell = |row: isize, col: isize| -> Option<f32> {
+        if row < 0 || col < 0 || row >= height as isize || col >= width as isize {
+            return None;
+        }
+        let (r, c) = site(lines, fw, hh, row, col)?;
+        Some((f32::from(at(r, c)) - black).max(0.0))
+    };
+    let colour = |row: isize, col: isize| [[1, 2], [0, 1]][(row & 1) as usize][(col & 1) as usize];
+    let rgb = |row: isize, col: isize| -> Option<[f32; 3]> {
+        cell(row, col)?;
+        let mut sum = [0.0f32; 3];
+        let mut n = [0u32; 3];
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(v) = cell(row + dy, col + dx) {
+                    let k = colour(row + dy, col + dx);
+                    // A cell's own colour is its own value.
+                    if (dy, dx) == (0, 0) {
+                        sum[k] = v;
+                        n[k] = u32::MAX;
+                    } else if n[k] != u32::MAX {
+                        sum[k] += v;
+                        n[k] += 1;
+                    }
+                }
+            }
+        }
+        Some(std::array::from_fn(|k| match n[k] {
+            u32::MAX => sum[k],
+            0 => 0.0,
+            n => sum[k] / n as f32,
+        }))
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let (wo, ho) = (
+        ((fw - 1) as f64 / half) as usize,
+        ((hh - 1) as f64 / half) as usize,
+    );
+    let mut out = Vec::with_capacity(wo * ho * 3);
+    for v in 0..ho {
+        for u in 0..wo {
+            // Turned on its side, the sensor comes out mirrored: read its rows from the end.
+            let u = if lines == Lines::Columns {
+                wo - 1 - u
+            } else {
+                u
+            };
+            let row = (fw - 1) as f64 + (v as f64 - u as f64) * half;
+            let col = (u + v) as f64 * half;
+            let (r0, c0) = (row.floor(), col.floor());
+            let (fr, fc) = ((row - r0) as f32, (col - c0) as f32);
+            let mut px = [0.0f32; 3];
+            let mut weight = 0.0;
+            for (dr, dc, wgt) in [
+                (0, 0, (1.0 - fr) * (1.0 - fc)),
+                (0, 1, (1.0 - fr) * fc),
+                (1, 0, fr * (1.0 - fc)),
+                (1, 1, fr * fc),
+            ] {
+                if let Some(c) = rgb(r0 as isize + dr, c0 as isize + dc) {
+                    px.iter_mut().zip(c).for_each(|(p, c)| *p += wgt * c);
+                    weight += wgt;
+                }
+            }
+            out.extend(px.map(|p| (p / weight.max(f32::EPSILON)).round() as u16));
+        }
+    }
+    let peak = (y0..y0 + ch)
+        .flat_map(|y| &data[y * w + x0..y * w + x0 + cw])
+        .max()
+        .copied()
+        .unwrap_or(0);
+    let white = ((1u32 << (16 - peak.leading_zeros())) - 1) as f32 - black;
+    Some(Image {
+        width: wo,
+        height: ho,
+        data: out,
+        cfa: None,
+        hint: None,
+        area: (0, 0, wo as u32, ho as u32),
+        crop: (0, 0, wo as u32, ho as u32),
+        black: None,
+        white: Some(white),
+    })
 }
 
 #[cfg(test)]
@@ -187,6 +428,69 @@ mod tests {
         jpeg.extend([0xFF, 0xDA, 0, 2]);
         expect_that!(jpeg_orientation(&jpeg), eq(6));
         expect_that!(jpeg_orientation(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), eq(1));
+    }
+
+    proptest::proptest! {
+        /// Every site has the cell LibRaw puts it in (measured on an S3 Pro and an E550).
+        #[test]
+        fn sites_are_found_from_their_cells(fw in 2usize..60, hh in 2usize..60, a in 0usize..10_000, b in 0usize..10_000) {
+            let (r, c) = (a % hh, b % (2 * fw));
+            let (row, col) = (fw - 1 + r - c / 2, r + c.div_ceil(2));
+            proptest::prop_assert_eq!(site(Lines::Rows, fw, hh, row as isize, col as isize), Some((r, c)));
+            let (r, c) = (a % (2 * hh), b % fw);
+            let (row, col) = (fw - 1 - c + r / 2, c + r.div_ceil(2));
+            proptest::prop_assert_eq!(site(Lines::Pairs, fw, hh, row as isize, col as isize), Some((r, c)));
+        }
+    }
+
+    #[gtest]
+    fn cells_off_the_sensor_have_no_site() {
+        // The turned grid's corner holds no site in either layout.
+        expect_that!(site(Lines::Rows, 7, 5, 0, 0), none());
+        expect_that!(site(Lines::Pairs, 7, 5, 0, 0), none());
+        expect_that!(site(Lines::Pairs, 7, 5, 6, 0), some(eq((0, 0))));
+    }
+
+    #[gtest]
+    fn tiles_are_put_back_in_rows() {
+        // Two tiles of 2x3: the left one stored first.
+        let stored = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        expect_that!(
+            untile(stored.clone(), 4, 3, 2),
+            eq(&vec![1, 2, 7, 8, 3, 4, 9, 10, 5, 6, 11, 12])
+        );
+        expect_that!(untile(stored.clone(), 4, 3, 1), eq(&stored));
+    }
+
+    #[rstest::rstest]
+    #[case::rows(Lines::Rows, 2 * 40 + 6, 24 + 4)]
+    #[case::pairs(Lines::Pairs, 40 + 6, 2 * 24 + 4)]
+    #[case::columns(Lines::Columns, 2 * 24 + 4, 40 + 6)]
+    fn an_even_sensor_comes_out_upright_and_even(
+        #[case] lines: Lines,
+        #[case] w: usize,
+        #[case] h: usize,
+    ) {
+        let (fw, hh) = (40, 24);
+        // A frame of 7 around the sensor, whose sites all read 1000 over a black of 100.
+        let mut data = vec![7u16; w * h];
+        let (cw, ch) = match lines {
+            Lines::Rows => (2 * fw, hh),
+            Lines::Pairs => (fw, 2 * hh),
+            Lines::Columns => (2 * hh, fw),
+        };
+        let (x0, y0) = ((w - cw) / 2, (h - ch) / 2);
+        for y in y0..y0 + ch {
+            data[y * w + x0..y * w + x0 + cw].fill(1100);
+        }
+        let image = upright(&data, w, h, fw, hh, 100.0).unwrap();
+        let (wo, ho) = (
+            ((fw - 1) as f64 * 2f64.sqrt()) as usize,
+            ((hh - 1) as f64 * 2f64.sqrt()) as usize,
+        );
+        assert_that!((image.width, image.height), eq((wo, ho)));
+        assert_that!(image.data.iter().all(|&v| v == 1000), eq(true));
+        assert_that!(image.white, some(eq(2047.0 - 100.0)));
     }
 
     #[gtest]
