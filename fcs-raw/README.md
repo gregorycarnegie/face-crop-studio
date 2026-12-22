@@ -67,7 +67,8 @@ picture survives, decoding fails.
   tile placement and lossless-JPEG reconstruction (`tiles.rs`), the bit unpacker
   (`packed.rs`), bzip2's inverse Burrows-Wheeler transform (`bwt.rs`), and CR3's Rice bit
   reader and line decoders (`cr3_lines.rs`, which also keeps the Rice parameter at 15 or
-  below). Every read stays in bounds and every output equals its specification.
+  below), the bit reader Nikon, Panasonic, Olympus, Sony and Pentax share (`msb_bits.rs`),
+  and Nikon's sample loop and lossy curve (`nikon_lines.rs`). Every read stays in bounds and every output equals its specification.
   For each file, deliberately broken copies must fail verification.
 - **Lean** proves the geometry (`geometry.rs`): an accepted active area or default crop
   lies inside the image, one is refused only when it doesn't fit, and a packed row's byte

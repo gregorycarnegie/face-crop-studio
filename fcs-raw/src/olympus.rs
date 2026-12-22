@@ -5,7 +5,7 @@
 
 use crate::Result;
 use crate::camera::{self, Packing};
-use crate::nikon::Bits;
+use crate::msb_bits::Bits;
 
 /// What comes before the bit stream: seven bytes, or eight in the OM-1 Mark II's 14-bit
 /// high-resolution files (its code is the same).

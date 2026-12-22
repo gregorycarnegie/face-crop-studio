@@ -12,7 +12,8 @@ function Update-SourceOnce([string] $source, [string] $before, [string] $after) 
     return $source.Replace($before, $after)
 }
 
-# Production files Verus checks, each through a module wrapper of its own.
+# Production files Verus checks, each through a module wrapper of its own. A fourth element
+# names sibling files it calls (`super::...`), checked alongside it.
 $files = @{
     output = @('fcs-core/src/cpu/output.rs', 'cpu', 'output')
     unpack = @('fcs-utils/src/image_utils/unpack.rs', 'image_utils', 'unpack')
@@ -22,10 +23,14 @@ $files = @{
     huffman = @('fcs-raw/src/huffman.rs', 'raw', 'huffman')
     packed = @('fcs-raw/src/packed.rs', 'raw', 'packed')
     bwt = @('fcs-raw/src/bwt.rs', 'raw', 'bwt')
+    msb_bits = @('fcs-raw/src/msb_bits.rs', 'raw', 'msb_bits')
+    nikon_lines = @('fcs-raw/src/nikon_lines.rs', 'raw', 'nikon_lines', @('huffman', 'msb_bits'))
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
 }
+# Siblings stay findable when -Only narrows the files checked.
+$allFiles = $files.Clone()
 if ($Only) {
     # pwsh -File passes a,b as one string; an unknown name must fail, not check nothing.
     $Only = $Only -split ','
@@ -36,9 +41,13 @@ $log = Join-Path $cache 'mutation.log'
 function Write-Wrapper([string] $name, [string] $modulePath) {
     $parent, $module = $files[$name][1], $files[$name][2]
     $wrapperPath = Join-Path $cache "$name-wrapper.rs"
+    $siblings = foreach ($sibling in @($files[$name][3] | Where-Object { $_ })) {
+        $siblingPath = (Join-Path $root $allFiles[$sibling][0]).Replace('\', '/')
+        "    #[path = `"$siblingPath`"]`n    mod $sibling;`n"
+    }
     $wrapper = @"
 mod $parent {
-    #[path = "$($modulePath.Replace('\', '/'))"]
+$($siblings -join '')    #[path = "$($modulePath.Replace('\', '/'))"]
     mod $module;
 }
 "@
@@ -98,6 +107,12 @@ try {
         @('cr3_lines', 'while i < from + n', 'while i <= from + n', 'run fill that writes one past the run'),
         @('cr3_lines', 'let c0 = if y == 0 || qw == 0 { 0 } else { prev[1] };', 'let c0 = if y == 0 { 0 } else { prev[1] };', 'QP map that reads past a row no values wide'),
         @('cr3_lines', 'if width > usize::MAX / 4 {', 'if false {', 'line decoder whose padded rows can overflow'),
+        @('msb_bits', 'if self.pos < self.data.len() + SLACK {', 'if true {', 'shared bit reader whose position grows without bound'),
+        @('msb_bits', 'let v = (buf >> ((64 - n) as u64)) as u32;', 'let v = (buf >> ((63 - n) as u64)) as u32;', 'shared bit reader that returns one bit too many'),
+        @('msb_bits', 'w - top })', 'w - top - top })', 'Nikon difference offset twice'),
+        @('nikon_lines', 'let kept = if v < top { v } else { top };', 'let kept = v;', 'Nikon sample written past its curve'),
+        @('nikon_lines', 'if m.is_empty() || m.len() > 65537 {', 'if m.is_empty() {', 'Nikon decoder that takes a curve too long to index'),
+        @('nikon_lines', 'if (step as u64) * (gaps as u64) > 65536 {', 'if (step as u64) * (gaps as u64) > 131074 {', 'Nikon curve longer than its samples can reach'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

@@ -2,7 +2,7 @@
 //! image is described by Panasonic's tags in IFD0, and coded by one of several generations
 //! of Panasonic's compressor (tag 0x2d).
 
-use crate::nikon::Bits as Bits8;
+use crate::msb_bits::Bits as Bits8;
 use crate::{Error, Result};
 
 /// The bit reader of Panasonic's 2007-2017 compressor: the data is cut into 16 KiB blocks,

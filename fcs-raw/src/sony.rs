@@ -7,7 +7,7 @@
 
 use crate::Result;
 use crate::huffman::Huffman;
-use crate::nikon::Bits;
+use crate::msb_bits::Bits;
 
 /// The column-scanned format's code, measured from corpus files as Nikon's were: JPEG
 /// categories under a canonical code with every bit inverted. The all-zero code never

@@ -11,6 +11,7 @@
 
 use crate::Result;
 use crate::huffman::Huffman;
+use crate::nikon_lines::{curve, samples};
 
 /// Counts of codes of length 1..=16, and the symbols in code order: a JPEG category in
 /// the low nibble, and in the high one how many low bits the difference dropped.
@@ -50,95 +51,6 @@ const LOSSLESS: u8 = 0x46;
 /// Where tag 0x96 gives the row a lossy stream changes table at.
 const SPLIT: usize = 562;
 
-/// MSB-first bits with no byte stuffing, reading zeros past the end.
-pub(crate) struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize,
-    buf: u64,
-    count: u32,
-}
-
-impl<'a> Bits<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Bits {
-            data,
-            pos: 0,
-            buf: 0,
-            count: 0,
-        }
-    }
-
-    fn fill(&mut self) {
-        while self.count <= 56 {
-            let b = self.data.get(self.pos).copied().unwrap_or(0);
-            self.pos += 1;
-            self.buf |= u64::from(b) << (56 - self.count);
-            self.count += 8;
-        }
-    }
-
-    pub(crate) fn peek16(&mut self) -> u16 {
-        self.fill();
-        (self.buf >> 48) as u16
-    }
-
-    pub(crate) fn consume(&mut self, n: u32) {
-        self.buf <<= n;
-        self.count -= n;
-    }
-
-    pub(crate) fn take(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        self.fill();
-        let v = (self.buf >> (64 - n)) as u32;
-        self.consume(n);
-        v
-    }
-
-    /// Whether the reads so far went past the data.
-    pub(crate) fn overran(&self) -> bool {
-        self.pos.saturating_sub(self.count as usize / 8) > self.data.len()
-    }
-}
-
-/// The curve of a lossy file: tag 0x96 holds `n` points every `step` raw values, where
-/// `step` is the first gap (the curve starts as the identity), joined by straight lines.
-fn curve(points: &[u16]) -> Option<Vec<u16>> {
-    let (&first, &second) = (points.first()?, points.get(1)?);
-    let step = usize::from(second.checked_sub(first)?);
-    if step == 0 || step * (points.len() - 1) > 1 << 16 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(step * (points.len() - 1) + 1);
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0] as usize, pair[1] as usize);
-        out.extend((0..step).map(|f| ((a * (step - f) + b * f) / step) as u16));
-    }
-    out.push(*points.last()?);
-    Some(out)
-}
-
-/// The difference of category `n` that dropped `shift` low bits, which read back as a
-/// half (binary 10...); a dropped difference that was negative was offset by 2^n, not
-/// 2^n - 1 as JPEG's are.
-pub(crate) fn difference(stream: &mut Bits, n: u32, shift: u32) -> Option<i32> {
-    if n == 0 {
-        return Some(0);
-    }
-    let v = stream.take(n.checked_sub(shift)?) as i32;
-    if shift == 0 {
-        return Some(if v >> (n - 1) != 0 {
-            v
-        } else {
-            v - (1 << n) + 1
-        });
-    }
-    let v = v << shift | 1 << (shift - 1);
-    Some(if v >> (n - 1) != 0 { v } else { v - (1 << n) })
-}
-
 /// Decode `w`x`h` samples of `bits` depth from `data`, given tag 0x96 `meta` in the maker
 /// note's byte order, and whether damage cut them short: the rows from the damage on are
 /// zeros. The stream has no markers to resync at, so damage shows as a code the table lacks or
@@ -172,8 +84,8 @@ pub(crate) fn decode(
     let (first, after) = build(first)
         .zip(build(after))
         .ok_or("Nikon Huffman table is invalid")?;
-    let mut vpred = [[0i32; 2]; 2];
-    for (i, v) in vpred.iter_mut().flatten().enumerate() {
+    let mut vpred = [0i32; 4];
+    for (i, v) in vpred.iter_mut().enumerate() {
         *v = i32::from(u16_at(2 + 2 * i).ok_or_else(bad)? as i16);
     }
     let mut split = h;
@@ -190,61 +102,22 @@ pub(crate) fn decode(
         }
         Some(curve(&points.ok_or_else(bad)?).ok_or_else(bad)?)
     };
-    let top = map
-        .as_ref()
-        .map_or((1i32 << bits) - 1, |m| m.len() as i32 - 1);
-    let mut out = vec![0u16; w.checked_mul(h).ok_or("Nikon RAW is too large")?];
-    let mut stream = Bits::new(data);
-    let mut good = h; // the rows before the damage
-    'rows: for y in 0..h {
-        let table = if y < split || split == 0 {
-            &first
-        } else {
-            &after
-        };
-        let row = &mut out[y * w..(y + 1) * w];
-        let mut hpred = [0i32; 2];
-        for x in 0..w {
-            let Some((len, symbol)) = table.decode_window(stream.peek16()) else {
-                good = y;
-                break 'rows;
-            };
-            stream.consume(len);
-            let Some(diff) =
-                difference(&mut stream, u32::from(symbol & 15), u32::from(symbol >> 4))
-            else {
-                good = y;
-                break 'rows;
-            };
-            let v = if x < 2 {
-                vpred[y & 1][x] += diff;
-                hpred[x] = vpred[y & 1][x];
-                hpred[x]
-            } else {
-                hpred[x & 1] += diff;
-                hpred[x & 1]
-            };
-            // Lossy streams code past their curve's end (Z 6_2), never past the depth.
-            if !(0..1 << bits).contains(&v) {
-                good = y;
-                break 'rows;
-            }
-            row[x] = v.min(top) as u16;
-        }
-        if stream.overran() && y < h * 3 / 4 {
-            good = y;
-            break;
-        }
-    }
+    // Proved in nikon_lines.rs: every write in the image, every curve lookup in the curve.
+    let (out, good) = samples(
+        data,
+        w,
+        h,
+        bits,
+        &first,
+        &after,
+        split,
+        vpred,
+        map.as_deref(),
+    )
+    .ok_or("Nikon RAW is too large")?;
     if good == 0 {
         return Err("Nikon RAW data is damaged from its first row".into());
     }
-    if let Some(map) = map {
-        for v in &mut out {
-            *v = map[usize::from(*v)];
-        }
-    }
-    out[good * w..].fill(0);
     Ok((out, good < h))
 }
 

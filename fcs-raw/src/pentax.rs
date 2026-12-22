@@ -5,7 +5,7 @@
 //! no code is taken from another decoder.
 
 use crate::Result;
-use crate::nikon::{Bits, difference};
+use crate::msb_bits::{Bits, difference};
 
 /// The bits of a stored code: each is left-aligned in 12.
 const CODE_BITS: u32 = 12;
