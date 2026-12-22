@@ -15,6 +15,10 @@
 #![forbid(unsafe_code)]
 
 mod arri;
+mod arw6;
+mod arw6_curve;
+#[cfg(test)]
+mod arw6_testenc;
 mod camera;
 mod cmyg;
 mod color;
@@ -32,6 +36,7 @@ mod huffman;
 mod inflate;
 mod jpeg;
 mod kodak;
+mod llvc;
 mod minolta;
 mod nikon;
 mod olympus;

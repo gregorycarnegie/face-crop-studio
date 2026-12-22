@@ -79,7 +79,9 @@ consulted LibRaw's source to understand behaviour, so we read only that descript
 libcrx's code. The compressed RAF (Fujifilm) decoder is ported from craft-libs
 (<https://github.com/storytold/craft-libs>, copyright 2026 ArtCraft Team and the craft-libs
 contributors, MIT OR Apache-2.0, its MIT notice kept in `src/rafc.rs`), itself a clean-room
-work from Fabian's prose description of the format and black-box comparisons. Panasonic's
+work from Fabian's prose description of the format and black-box comparisons; so is Sony's
+ARW6 ("Compressed RAW 2", `src/arw6.rs`, `src/arw6_curve.rs`, `src/llvc.rs`), written there
+from SMPTE RDD 34 and black-box inspection. Panasonic's
 RW2 format 8 was worked out from LibRaw's decoded output alone. LibRaw, rawloader and
 rawler (all LGPL) are consulted for facts about file formats,
 never copied, and no camera tables are taken from them. rawler is a dev-dependency used

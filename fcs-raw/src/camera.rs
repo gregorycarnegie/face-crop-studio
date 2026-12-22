@@ -7,8 +7,8 @@ use crate::cmyg;
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
-    Black, Cfa, Raw, Rect, Result, Rgb8, fit, geometry, hasselblad, jpeg, kodak, nikon, olympus,
-    packed, panasonic, pentax, samsung, sony,
+    Black, Cfa, Raw, Rect, Result, Rgb8, arw6, fit, geometry, hasselblad, jpeg, kodak, nikon,
+    olympus, packed, panasonic, pentax, samsung, sony,
 };
 
 const IMAGE_WIDTH: u16 = 256;
@@ -87,6 +87,8 @@ const NIKON: u32 = 34713;
 const NIKON_OLD_HEADER: u16 = 0x8c;
 const NIKON_OLD_HEADER_AT: usize = 2110;
 const SONY: u32 = 32767;
+/// Sony's ARW6 ("Compressed RAW 2"), a wavelet code.
+const ARW6: u32 = 32766;
 
 /// The raw image before colour: what each format's reader finds.
 pub(crate) struct Image {
@@ -346,6 +348,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     let compression = tiff.uint_or(raw, COMPRESSION, UNCOMPRESSED)?;
     let mut pedestal = 0.0; // added to the black level, for samples lifted off zero
     let mut curve_top = None; // the white of samples mapped through a curve
+    let mut unit = 1.0; // the samples' scale against the levels the tags give
     let data = match compression {
         // Older Olympus raws ("IIRS") hold the even rows, then the odd, from the first strip
         // on: their strip byte counts cover only part of it.
@@ -450,6 +453,12 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 })
                 .unwrap_or([0x3ffc; 4]);
             sony::decode(&strips(tiff, raw)?, w, h, &sony::curve(knees))?
+        }
+        // Its samples come out in units of half a 14-bit step (white 32766).
+        ARW6 if bits == 14 => {
+            unit = 2.0;
+            curve_top = Some(16383.0);
+            arw6::decode(&strips(tiff, raw)?, w, h)?
         }
         SONY if strips(tiff, raw)?.len() == w * h / 2 * 3 => {
             unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?
@@ -556,7 +565,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .or_else(|| four(tiff.get(raw, BLACK_LEVEL).ok()??))
         .or_else(|| nikon_black(tiff, ifd0, bits))
         .or_else(|| olympus_black(tiff, ifd0))
-        .map(|b| b.map(|v| v + pedestal))
+        .map(|b| b.map(|v| (v + pedestal) * unit))
         // Sony's YCbCr keeps the sensor's black, given at 14 bits, as a luma pedestal at
         // the samples' depth (1024 at 15 bits, measured on 10 files): an offset in R, G and B.
         .map(|b| match ycc {
@@ -568,6 +577,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .find_map(|ifd| Some(*tiff.get(ifd, SONY_WHITE_LEVEL).ok()??.first()? as f32))
         .or_else(|| Some(*tiff.get(raw, WHITE_LEVEL).ok()??.first()? as f32 + pedestal))
         .or(curve_top)
+        .map(|v| v * unit)
         .filter(|_| !ycc); // the sensor's, not that of YCbCr developed from it
     // Nikon's CMYG Coolpix (the E5700) store the even rows, then the odd.
     // shortcut: keyed on make, seen on one camera; read it from the samples if another differs.
@@ -2063,6 +2073,55 @@ mod tests {
                 proptest::prop_assert_eq!(got, Some(samples));
             }
         }
+    }
+
+    /// A one-directory Sony TIFF around an ARW6 strip of one 64 x 48 tile, and the strip.
+    fn arw6_file(bits: u32, white: Option<u32>) -> (Vec<u8>, Vec<u8>) {
+        use crate::arw6_testenc::{Qis, arw6_strip, one_tile_quantised};
+        let (tile, _) = one_tile_quantised(64, 48, 0, Qis::REAL);
+        let strip = arw6_strip(&[(0, 0, 64, 48, tile)]);
+        let n = 9 + u32::from(white.is_some());
+        let black_at = 8 + 2 + 12 * n + 4;
+        let (make_at, data_at) = (black_at + 8, black_at + 14);
+        let mut entries = vec![
+            (IMAGE_WIDTH, 4, 1, 64),
+            (IMAGE_LENGTH, 4, 1, 48),
+            (BITS_PER_SAMPLE, 3, 1, bits),
+            (COMPRESSION, 3, 1, ARW6),
+            (PHOTOMETRIC, 3, 1, CFA),
+            (MAKE, 2, 6, make_at),
+            (STRIP_OFFSETS, 4, 1, data_at),
+            (STRIP_BYTE_COUNTS, 4, 1, strip.len() as u32),
+            (SONY_BLACK_LEVEL, 3, 4, black_at),
+        ];
+        entries.extend(white.map(|w| (WHITE_LEVEL, 4, 1, w)));
+        entries.sort_by_key(|e| e.0);
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        file.extend(directory(&entries));
+        file.extend([512u16; 4].iter().flat_map(|v| v.to_le_bytes()));
+        file.extend(b"SONY\0\0");
+        file.extend(&strip);
+        (file, strip)
+    }
+
+    #[rstest]
+    #[case::white_from_its_tag(Some(15360), 30720.0)]
+    #[case::white_at_the_top_of_fourteen_bits(None, 32766.0)]
+    fn arw6_levels_are_doubled_to_its_samples_units(#[case] white: Option<u32>, #[case] want: f32) {
+        let (file, strip) = arw6_file(14, white);
+        let tiff = Tiff::new(&file).unwrap();
+        let image = tiff_image(&tiff, &chain(&tiff).unwrap(), "SONY", 1 << 20).unwrap();
+        assert_that!(image.black, some(eq([1024.0; 4])));
+        assert_that!(image.white, some(eq(want)));
+        assert_that!(image.data, eq(&arw6::decode(&strip, 64, 48).unwrap()));
+    }
+
+    #[gtest]
+    fn arw6_at_twelve_bits_is_refused() {
+        let (file, _) = arw6_file(12, None);
+        let tiff = Tiff::new(&file).unwrap();
+        let ifds = chain(&tiff).unwrap();
+        expect_that!(tiff_image(&tiff, &ifds, "SONY", 1 << 20).is_err(), eq(true));
     }
 
     #[rstest]
