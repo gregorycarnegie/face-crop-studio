@@ -10,6 +10,12 @@
 //! levels as 32-bit floats.
 //! Another holds each module's colour calibrations under three illuminants; the module
 //! returned takes its daylight one and the shot's white balance gains.
+//!
+//! The colour is experimental, checked by eye on one photo with no reference rendering.
+//! Two readings are inferences: that the daylight illuminant is D65 (its matrix fits D65
+//! best of the CIE daylights, to 3%), and the filter order, which no tag states. The order
+//! is guessed from the samples (GRBG on the sample); the camera's gains balancing that
+//! guess's sky supports it but does not establish it.
 
 use crate::camera::{self, Image, Packing};
 use crate::{Raw, Result};

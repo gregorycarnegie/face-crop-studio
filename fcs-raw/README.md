@@ -43,7 +43,7 @@ Leica RWL; Olympus and OM System ORF and ORI; Pentax PEF; Samsung SRW; Minolta M
 and Leaf IIQ (L, S, Sv2 and format 8) and MOS; Hasselblad 3FR and FFF; Kodak DCR and KDC
 (the DC50's RADC included); Epson ERF; Mamiya MEF; Sinar STI; ARRI ARI; Sigma X3F; GoPro
 GPR; Light's L16 (LRI, its first camera module in its own daylight calibration; worked out
-from a sample file); and headerless sensor
+from a sample file, its colour experimental); and headerless sensor
 dumps (CHDK, Raspberry Pi and others). Four-colour filters
 (CMYG, and Sony's red, green, blue and emerald) are developed to RGB before the colour fit.
 Nikon's High Efficiency NEFs (TicoRAW) are refused with an error that says so.
