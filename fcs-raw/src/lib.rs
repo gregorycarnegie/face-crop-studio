@@ -26,6 +26,7 @@ mod hasselblad;
 mod huffman;
 mod inflate;
 mod jpeg;
+mod kodak;
 mod minolta;
 mod nikon;
 mod olympus;

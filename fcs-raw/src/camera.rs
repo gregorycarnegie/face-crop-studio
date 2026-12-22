@@ -6,8 +6,8 @@
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
-    Black, Cfa, Raw, Rect, Result, Rgb8, fit, geometry, hasselblad, jpeg, nikon, olympus, packed,
-    panasonic, pentax, samsung, sony,
+    Black, Cfa, Raw, Rect, Result, Rgb8, fit, geometry, hasselblad, jpeg, kodak, nikon, olympus,
+    packed, panasonic, pentax, samsung, sony,
 };
 
 const IMAGE_WIDTH: u16 = 256;
@@ -44,6 +44,10 @@ const PACKBITS: u32 = 32773;
 const SAMSUNG_WORDS: u32 = 32769;
 const SAMSUNG_PACKED: u32 = 32770;
 const SAMSUNG_CODED: u32 = 32772;
+const KODAK: u32 = 65000;
+/// Kodak's private directory, and the linearisation curve in it.
+const KODAK_IFD: u16 = 0x8290;
+const KODAK_CURVE: u16 = 0x90d;
 /// Where Samsung's compressed rows start, as offsets from the strip.
 const SAMSUNG_ROWS: u16 = 0xa010;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
@@ -213,6 +217,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     let bits = tiff.uint_or(raw, BITS_PER_SAMPLE, 16)?;
     let compression = tiff.uint_or(raw, COMPRESSION, UNCOMPRESSED)?;
     let mut pedestal = 0.0; // added to the black level, for samples lifted off zero
+    let mut curve_top = None; // the white of samples mapped through a curve
     let data = match compression {
         // Older Olympus raws ("IIRS") hold the even rows, then the odd, from the first strip
         // on: their strip byte counts cover only part of it.
@@ -361,6 +366,27 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 .ok_or("Samsung RAW data lies outside the file")?;
             samsung::decode_v1(data, &starts, w, h)?
         }
+        KODAK => {
+            let mut data = kodak::decode_65000(&strips(tiff, raw)?, w, h, tiff.little)?;
+            // Samples index the curve in Kodak's own directory, when it has one.
+            let curve = tiff
+                .uint(&ifds[0], KODAK_IFD)
+                .ok()
+                .and_then(|at| tiff.ifd(at as usize).ok())
+                .and_then(|ifd| tiff.get(&ifd, KODAK_CURVE).ok().flatten());
+            if let Some(curve) = curve.filter(|c| !c.is_empty()) {
+                let curve: Vec<u16> = curve
+                    .iter()
+                    .map(|&v| v.clamp(0.0, 65535.0) as u16)
+                    .collect();
+                let last = curve[curve.len() - 1];
+                curve_top = Some(f32::from(last));
+                for v in &mut data {
+                    *v = curve.get(usize::from(*v)).copied().unwrap_or(last);
+                }
+            }
+            data
+        }
         c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
     };
     let area = (0, 0, w as u32, h as u32);
@@ -396,6 +422,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .into_iter()
         .find_map(|ifd| Some(*tiff.get(ifd, SONY_WHITE_LEVEL).ok()??.first()? as f32))
         .or_else(|| Some(*tiff.get(raw, WHITE_LEVEL).ok()??.first()? as f32 + pedestal))
+        .or(curve_top)
         .filter(|_| !ycc); // the sensor's, not that of YCbCr developed from it
     Ok(Image {
         width: w,
