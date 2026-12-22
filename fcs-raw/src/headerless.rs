@@ -45,6 +45,9 @@ const MAX_TRAILER_SCORE: u64 = 800_000;
 /// Decode a file that is nothing but samples, refusing images over `max_pixels`.
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let unknown = "not a RAW format fcs-raw knows";
+    if let Some(raw) = crate::minolta::rd175(bytes) {
+        return Ok(raw);
+    }
     let (body, (w, h, stride, bits, packing), cfa, hint) =
         if let Some((body, frame, hint)) = broadcom(bytes, max_pixels) {
             (Cow::Borrowed(body), frame, None, hint)
@@ -147,7 +150,7 @@ fn kodak_header(bytes: &[u8], max_pixels: usize) -> Option<Found<'_, Cfa>> {
 /// 8-bit dump samples are companded: exponential down from 65536 at 255 by a measured rate
 /// a step, until it meets the line through zero that touches it (at 1 / the rate, about 70).
 /// Measured from LibRaw's readings of Kodak's C330 and C603, which it matches exactly.
-fn expand8(v: u16) -> u16 {
+pub(crate) fn expand8(v: u16) -> u16 {
     const RATE: f64 = 0.014_309_798_5;
     let x = f64::from(v);
     let level = if x < 1.0 / RATE {

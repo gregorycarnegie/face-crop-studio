@@ -2,8 +2,9 @@
 //! TIFF with the EXIF), then the samples, big-endian at the sensor's full size.
 
 use crate::camera::{self, Image, Packing};
+use crate::headerless::expand8;
 use crate::tiff::Tiff;
-use crate::{Raw, Result};
+use crate::{Cfa, Raw, Result};
 
 const MAGIC: &[u8] = b"\0MRM";
 const ORIENTATION: u16 = 274;
@@ -98,6 +99,73 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     Ok(camera::finish(image, &previews, orientation))
 }
 
+/// The RD-175's MDC: no header this reads, known by its length. After 512 bytes come its
+/// three CCDs' 768-byte lines, read out interleaved: six groups of 82 lines of the odd rows'
+/// green then 82 of the red and blue, then six groups of 82 of the even rows' green, and the
+/// last row of each apart. Measured against LibRaw's samples.
+const RD175_LINE: usize = 768;
+const RD175_ROWS: usize = 493;
+const RD175_LEN: usize = 512 + 3 * RD175_LINE * 494;
+
+/// File lines of sensor row `k`'s odd-row green, red and blue, and even-row green.
+fn rd175_lines(k: usize) -> (usize, usize, usize) {
+    if k < 492 {
+        let (g, j) = (k % 6, k / 6);
+        (g * 164 + j, g * 164 + 82 + j, 984 + g * 82 + j)
+    } else {
+        (1480, 1478, 1476)
+    }
+}
+
+/// The RD-175's samples as a GRBG mosaic twice each CCD's size, as LibRaw lays them: the
+/// two greens' CCDs sit half a pixel apart diagonally; the third holds red on even columns
+/// and blue on odd, doubled where its colour falls in the mosaic and its two neighbours
+/// summed where it does not (greens doubled to match).
+pub(crate) fn rd175(bytes: &[u8]) -> Option<Raw> {
+    if bytes.len() != RD175_LEN {
+        return None;
+    }
+    let line = |r: usize| &bytes[512 + r * RD175_LINE..][..RD175_LINE];
+    // Column 0 of each line is not a sample.
+    let (w, h) = (2 * (RD175_LINE - 1), 2 * RD175_ROWS);
+    let mut data = vec![0u16; w * h];
+    for k in 0..RD175_ROWS {
+        let (odd, colours, even) = rd175_lines(k);
+        let (g2, c, g1) = (line(odd), line(colours), line(even));
+        let at = |d: &[u8], i: usize| u32::from(expand8(u16::from(d[i])));
+        // At the edges the one neighbour that is a sample stands alone.
+        let pick = |red: bool, col: usize| {
+            (match (col.is_multiple_of(2) == red, col) {
+                (true, _) => at(c, col),
+                (false, 1) => at(c, 2),
+                (false, _) if col + 1 == RD175_LINE => at(c, col - 1),
+                _ => (at(c, col - 1) + at(c, col + 1)) / 2,
+            }) as u16
+        };
+        for j in 0..RD175_LINE - 1 {
+            let col = j + 1;
+            let (top, bottom) = (2 * k * w + 2 * j, (2 * k + 1) * w + 2 * j);
+            data[top] = at(g1, col) as u16;
+            data[top + 1] = pick(true, col);
+            data[bottom] = pick(false, col);
+            data[bottom + 1] = at(g2, col) as u16;
+        }
+    }
+    let full = (0, 0, w as u32, h as u32);
+    let image = Image {
+        width: w,
+        height: h,
+        data,
+        cfa: Some(Cfa::bayer([1, 0, 2, 1])),
+        hint: None,
+        area: full,
+        crop: full,
+        black: Some([0.0; 4]),
+        white: Some(f32::from(expand8(255))),
+    };
+    Some(camera::finish(image, &[], 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +186,31 @@ mod tests {
         out.extend((body.len() as u32).to_be_bytes());
         out.extend(body);
         out
+    }
+
+    #[gtest]
+    fn the_rd175s_lines_are_put_in_their_rows() {
+        // Every line holds its own number (mod 251) in each byte.
+        let mut bytes = vec![0u8; 512];
+        for r in 0..3 * 494 {
+            bytes.extend([(r % 251) as u8; RD175_LINE]);
+        }
+        let raw = rd175(&bytes).unwrap();
+        let w = raw.width;
+        expect_that!((w, raw.height), eq((1534, 986)));
+        let level = |line: usize| expand8((line % 251) as u16);
+        for (k, (odd, colours, even)) in [
+            (0, (0, 82, 984)),
+            (7, (165, 247, 1067)),
+            (492, (1480, 1478, 1476)),
+        ] {
+            let (top, bottom) = (2 * k * w + 10, (2 * k + 1) * w + 10);
+            expect_that!(raw.data[top], eq(level(even)));
+            expect_that!(raw.data[top + 1], eq(level(colours)));
+            expect_that!(raw.data[bottom], eq(level(colours)));
+            expect_that!(raw.data[bottom + 1], eq(level(odd)));
+        }
+        expect_that!(rd175(&bytes[1..]).is_none(), eq(true));
     }
 
     #[gtest]
