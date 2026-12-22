@@ -113,7 +113,9 @@ fn sections(bytes: &[u8]) -> Result<Vec<&[u8]>> {
 
 /// An image section's type and format, as one word.
 fn image_type(section: &[u8]) -> Option<u32> {
-    (section.get(..4)? == IMAGE).then(|| Some((le32(section, 8)? << 16) + le32(section, 12)?))?
+    // A format past 16 bits is garbage: let it wrap into a word no image type matches.
+    (section.get(..4)? == IMAGE)
+        .then(|| Some((le32(section, 8)? << 16).wrapping_add(le32(section, 12)?)))?
 }
 
 /// What a line fault means in an X3F file.
@@ -868,7 +870,18 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        vec![("merrill.x3f", merrill())]
+    }
+
+    #[gtest]
+    fn a_huge_image_format_does_not_overflow_its_type_word() {
+        // Found by the fuzzer: format 0xFFFFFFFF overflowed `type << 16 + format`.
+        let section = [IMAGE, &[0; 4], &[2, 0, 0, 0], &[0xFF; 4]].concat();
+        expect_that!(image_type(&section), some(eq(0x0001_FFFF)));
+    }
+
     use super::*;
     use crate::x3f_lines::Bits;
     use googletest::prelude::*;

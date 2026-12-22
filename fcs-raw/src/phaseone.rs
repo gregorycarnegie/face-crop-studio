@@ -151,7 +151,15 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        let s = format!(
+            "000000000000{}",
+            format!("{:016b}{:016b}", 40000, 10000).repeat(4)
+        );
+        vec![("phaseone.iiq", iiq(3, &words(&s), 8))]
+    }
+
     use super::*;
     use crate::phaseone_lines::{SV2_LITERAL, sv2_range};
     use crate::words::Words;

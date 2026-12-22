@@ -51,8 +51,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "dng"
-path = "fuzz_targets/dng.rs"
+name = "raw"
+path = "fuzz_targets/raw.rs"
 test = false
 doc = false
 bench = false

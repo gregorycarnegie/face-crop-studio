@@ -167,7 +167,13 @@ pub(crate) fn rd175(bytes: &[u8]) -> Option<Raw> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        let mut bytes = header(8, 6, [12, 12, 0x59]);
+        bytes.extend([0xAB, 0xC1, 0x23].repeat(24));
+        vec![("minolta.mrw", bytes)]
+    }
+
     use super::*;
     use googletest::prelude::*;
 

@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [onnx_initializers, metadata, metadata_roundtrip, color, dng]
+        target: [onnx_initializers, metadata, metadata_roundtrip, color, raw]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

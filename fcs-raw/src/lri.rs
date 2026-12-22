@@ -210,7 +210,12 @@ fn int(message: &[u8], number: u64) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        let samples: Vec<u16> = (0..32).map(|i| (i * 37 % 1024) as u16).collect();
+        vec![("light.lri", lri(8, 4, &samples))]
+    }
+
     use super::*;
     use googletest::prelude::*;
 

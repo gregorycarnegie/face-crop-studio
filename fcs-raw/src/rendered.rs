@@ -252,7 +252,12 @@ pub(crate) fn linear(rgb: &Rgb8, orientation: u16) -> Raw {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        let jpeg = greyscale_jpeg(&luma_scan(), 480, 240, &[8; 64], false);
+        vec![("casio.cam", cam_file(&[(1, &[0; 46]), (12, &jpeg)]))]
+    }
+
     use super::*;
     use googletest::prelude::*;
 

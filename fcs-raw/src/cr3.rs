@@ -592,7 +592,11 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        vec![("canon.cr3", cr3(0, 14))]
+    }
+
     use super::*;
     use crate::cr3_lines::{Bits, ESCAPE, ESCAPE_BITS, adapt, med, signed};
     use crate::cr3_wavelet::{level, line};

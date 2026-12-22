@@ -1442,7 +1442,11 @@ fn canon_lossless(
         }
         _ => vec![jw * comps],
     };
-    let width: usize = widths.iter().sum();
+    // The widths come from the file: a wrapped sum could pass the tiling check below.
+    let width = widths
+        .iter()
+        .try_fold(0usize, |a, &w| a.checked_add(w))
+        .ok_or("CR2 slices are too wide")?;
     let total = jh.checked_mul(jw * comps).ok_or("CR2 is too large")?;
     if width == 0 || total % width != 0 || total > max_pixels {
         return Err(
@@ -1972,7 +1976,11 @@ pub(crate) fn finish_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        vec![("sony_lossless.arw", arw6_file(14, None).0)]
+    }
+
     use super::*;
     use googletest::prelude::*;
     use rstest::rstest;
@@ -2185,6 +2193,24 @@ mod tests {
         let cut = file.len() - stream.len() / 2;
         file.truncate(cut);
         expect_true!(decode_within(&file, 1 << 20).is_err());
+    }
+
+    #[gtest]
+    fn cr2_slice_widths_that_wrap_around_are_refused() {
+        let stream = crate::jpeg::tests::encode(&[100; 16], 4, 1, 12, 1);
+        let file = b"II*\0\x08\0\0\0"
+            .iter()
+            .copied()
+            .chain(directory(&[]))
+            .collect::<Vec<_>>();
+        let tiff = Tiff::new(&file).unwrap();
+        let ifd0 = tiff.ifd(8).unwrap();
+        // 1e20 saturates to usize::MAX; adding 5 wraps to 4, the frame's own width.
+        let error = canon_lossless(&tiff, &ifd0, &stream, &[1.0, 1e20, 5.0], 1 << 20);
+        expect_that!(
+            error.err().map(|e| e.to_string()),
+            some(contains_substring("too wide"))
+        );
     }
 
     #[gtest]

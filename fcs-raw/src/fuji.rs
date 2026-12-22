@@ -537,7 +537,11 @@ fn upright(data: &[u16], w: usize, h: usize, fw: usize, hh: usize, black: f32) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        vec![("compressed.raf", compressed_raf())]
+    }
+
     use super::*;
     use googletest::prelude::*;
 

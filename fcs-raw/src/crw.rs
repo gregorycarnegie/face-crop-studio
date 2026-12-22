@@ -318,7 +318,29 @@ const AC1: [(u16, u8, u8); 106] = [
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        vec![("canon.crw", earliest_crw())]
+    }
+
+    /// An 8x8 frame of 534s, ten bits each, most significant first in little-endian words.
+    fn earliest_crw() -> Vec<u8> {
+        let bits: Vec<bool> = (0..64)
+            .flat_map(|_| (0..10).rev().map(|i| 534 >> i & 1 == 1))
+            .collect();
+        let samples: Vec<u8> = bits
+            .chunks(16)
+            .flat_map(|word| {
+                word.iter()
+                    .fold(0u16, |a, &b| a << 1 | u16::from(b))
+                    .to_le_bytes()
+            })
+            .collect();
+        let mut info = vec![0u8; 28];
+        info[4..8].copy_from_slice(&8u32.to_le_bytes());
+        crw(&[(RAW_DATA, samples), (IMAGE_INFO, info)])
+    }
+
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;
@@ -347,21 +369,7 @@ mod tests {
     #[gtest]
     fn the_earliest_crws_are_packed_under_a_four_colour_filter() {
         let (w, h) = (8usize, 8usize);
-        // Every sample 534, ten bits each, most significant first in little-endian words.
-        let bits: Vec<bool> = (0..w * h)
-            .flat_map(|_| (0..10).rev().map(|i| 534 >> i & 1 == 1))
-            .collect();
-        let samples: Vec<u8> = bits
-            .chunks(16)
-            .flat_map(|word| {
-                word.iter()
-                    .fold(0u16, |a, &b| a << 1 | u16::from(b))
-                    .to_le_bytes()
-            })
-            .collect();
-        let mut info = vec![0u8; 28];
-        info[4..8].copy_from_slice(&(h as u32).to_le_bytes());
-        let raw = decode_within(&crw(&[(RAW_DATA, samples), (IMAGE_INFO, info)]), 1 << 20).unwrap();
+        let raw = decode_within(&earliest_crw(), 1 << 20).unwrap();
         expect_that!((raw.width, raw.height, raw.cpp), eq((w, h, 3)));
         // 500 over black in each of C, M, Y and G: red and blue 3/7 of it, green 5/7, on 256.
         let p = (3 * w + 3) * 3;

@@ -2359,18 +2359,43 @@ mod tests {
 
 #[cfg(test)]
 mod seeds {
-    /// Regenerate the DNG fuzz seeds: one file per decoder path. Run with
-    /// `FCS_RAW_SEEDS=../fuzz/seeds/dng cargo test -- --ignored write_fuzz_seeds`.
+    /// Regenerate the seeds of the `raw` fuzz target, which takes every format: one file per
+    /// DNG decoder path and one per other container, so the fuzzer starts past each magic. Run
+    /// with `FCS_RAW_SEEDS=../fuzz/seeds/raw cargo test -- --ignored write_fuzz_seeds`.
     #[test]
     #[ignore = "writes files"]
     fn write_fuzz_seeds() {
         let dir =
             std::path::PathBuf::from(std::env::var_os("FCS_RAW_SEEDS").expect("FCS_RAW_SEEDS"));
         std::fs::create_dir_all(&dir).unwrap();
-        let files = super::tests::seed_files();
-        for (name, bytes) in files {
-            crate::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (name, bytes) in all_seeds() {
             std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+
+    fn all_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        [
+            super::tests::seed_files(),
+            crate::arri::tests::fuzz_seeds(),
+            crate::camera::tests::fuzz_seeds(),
+            crate::cr3::tests::fuzz_seeds(),
+            crate::crw::tests::fuzz_seeds(),
+            crate::fuji::tests::fuzz_seeds(),
+            crate::lri::tests::fuzz_seeds(),
+            crate::minolta::tests::fuzz_seeds(),
+            crate::phaseone::tests::fuzz_seeds(),
+            crate::rendered::tests::fuzz_seeds(),
+            crate::x3f::tests::fuzz_seeds(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn every_seed_decodes_and_fits_the_fuzzers_input_cap() {
+        for (name, bytes) in all_seeds() {
+            // safety.yml runs libFuzzer with -max_len=16384; a longer seed is cut short.
+            assert!(bytes.len() <= 16384, "{name}: {} bytes", bytes.len());
+            crate::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
 }

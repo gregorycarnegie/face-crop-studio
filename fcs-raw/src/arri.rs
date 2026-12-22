@@ -78,7 +78,11 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        vec![("arri.ari", file(6, 4, 36))]
+    }
+
     use super::*;
     use googletest::prelude::*;
 
