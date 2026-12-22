@@ -4,6 +4,7 @@
 use crate::color::{self, HueSatMap, IDENTITY};
 use crate::demosaic::Cfa;
 use crate::geometry::{self, Rect};
+use crate::opcodes::{self, Warp};
 use crate::tiff::{Ifd, Tiff};
 use crate::{Result, jpeg, packed, tiles};
 
@@ -105,6 +106,9 @@ pub struct Raw {
     /// asks for: `0.0` develops as LibRaw and rawler do, and `exposure.min(1.0)` tames the
     /// +2 to +4 EV some cinema cameras (Blackmagic) declare on data already well exposed.
     pub exposure: f32,
+    /// A lens distortion correction to apply after demosaicing (the DNG's
+    /// WarpRectilinear opcode), if the file asks for one.
+    pub warp: Option<Warp>,
     /// EXIF orientation, 1 to 8.
     pub orientation: u16,
 }
@@ -147,7 +151,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         return Err("not a DNG: the file has no DNGVersion tag".into());
     }
     let raw = main_image(&tiff, &ifd0)?.ok_or("DNG has no full-resolution image")?;
-    refuse_required_opcodes(&tiff, &raw)?;
+    let [list1, list2, list3] = opcode_lists(&tiff, &raw)?;
 
     let photometric = tiff.uint(&raw, PHOTOMETRIC)?;
     let cpp = tiff.uint_or(&raw, SAMPLES_PER_PIXEL, 1)? as usize;
@@ -196,6 +200,18 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         dng_1_0,
     )?;
 
+    opcodes::apply(
+        &list1,
+        &mut opcodes::Stage {
+            data: &mut data,
+            width: w,
+            cpp,
+            area: (0, 0, w, h),
+            cfa: None,
+            levels: None,
+        },
+    )?;
+
     let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
     let mut white_default = ((1u32 << bits) - 1) as f32;
     if let Some(&last) = table.last() {
@@ -221,12 +237,29 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     let crop = default_crop(&tiff, &raw, area)?;
     let cfa = if photometric == CFA {
-        Some(Cfa::bayer(cfa_pattern(&tiff, &raw)?))
+        Some(cfa_pattern(&tiff, &raw)?)
     } else {
         None
     };
     let black = black_levels(&tiff, &raw, cpp, area)?;
     let white = per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, white_default)?;
+    // Lists 2 and 3 work on the active area mapped to 0..1; list 3 per colour plane.
+    let mut warp = None;
+    for (list, planes) in [(&list2, None), (&list3, cfa)] {
+        let (x, y, aw, ah) = area;
+        warp = opcodes::apply(
+            list,
+            &mut opcodes::Stage {
+                data: &mut data,
+                width: w,
+                cpp,
+                area: (x as usize, y as usize, aw as usize, ah as usize),
+                cfa: planes,
+                levels: Some((&black, white)),
+            },
+        )?
+        .or(warp);
+    }
     let (xyz_to_cam, neutral, hue_sat_map) = if cpp == 1 && cfa.is_none() {
         (None, [1.0; 3], None)
     } else {
@@ -265,6 +298,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         look_table,
         tone_curve,
         exposure,
+        warp,
         orientation: if (1..=8).contains(&orientation) {
             orientation as u16
         } else {
@@ -290,16 +324,24 @@ fn main_image(tiff: &Tiff, ifd0: &Ifd) -> Result<Option<Ifd>> {
     Ok(None)
 }
 
-/// The 2x2 colour filter. shortcut: Bayer only; X-Trans (6x6) and four-colour CFAs error
-/// until a decoder for them lands.
-fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<[u8; 4]> {
+/// The colour filter: a 2x2 Bayer pattern, or any other of red, green and blue up to 6x6
+/// (X-Trans). Four-colour filters are refused.
+fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<Cfa> {
     let dim = tiff.get(raw, CFA_REPEAT_PATTERN_DIM)?.unwrap_or_default();
-    if dim != [2.0, 2.0] || tiff.uint_or(raw, CFA_LAYOUT, 1)? != 1 {
-        return Err("only 2x2 rectangular colour filters are supported".into());
+    let (rows, cols) = match dim[..] {
+        [r, c] if (1.0..=6.0).contains(&r) && (1.0..=6.0).contains(&c) => (r as usize, c as usize),
+        _ => return Err("only colour filters up to 6x6 are supported".into()),
+    };
+    if tiff.uint_or(raw, CFA_LAYOUT, 1)? != 1 {
+        return Err("only rectangular colour filters are supported".into());
     }
     let pattern = tiff
         .bytes_of(raw, CFA_PATTERN)?
         .ok_or("DNG lacks its CFAPattern")?;
+    if (rows, cols) != (2, 2) {
+        return Cfa::new(cols, rows, pattern)
+            .ok_or_else(|| format!("CFA pattern {pattern:?} is not red, green and blue").into());
+    }
     let cfa: [u8; 4] = pattern
         .try_into()
         .map_err(|_| "DNG CFAPattern is not 2x2")?;
@@ -310,43 +352,16 @@ fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<[u8; 4]> {
     if sorted != [0, 1, 1, 2] || !greens_diagonal {
         return Err(format!("CFA pattern {cfa:?} is not a Bayer filter").into());
     }
-    Ok(cfa)
+    Ok(Cfa::bayer(cfa))
 }
 
-/// shortcut: no opcode is applied. Optional ones (flag bit 0) may be skipped, as the DNG
-/// specification allows; a required one (a gain map, a lens warp) is refused rather than
-/// developed wrongly. Implement GainMap and WarpRectilinear for phone and lens-corrected DNGs.
-fn refuse_required_opcodes(tiff: &Tiff, raw: &Ifd) -> Result<()> {
-    for (n, tag) in OPCODE_LISTS.into_iter().enumerate() {
-        // DJI drones write an empty list: no count, no opcodes.
-        let Some(list) = tiff.bytes_of(raw, tag)?.filter(|l| !l.is_empty()) else {
-            continue;
-        };
-        // Opcode lists are big-endian whatever the file's byte order.
-        let word = |at: usize| -> Result<u32> {
-            at.checked_add(4)
-                .and_then(|end| list.get(at..end))
-                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-                .ok_or_else(|| format!("DNG OpcodeList{} is truncated", n + 1).into())
-        };
-        // Each opcode takes at least 16 bytes, so a crafted count runs out of list quickly.
-        let mut at = 4;
-        for _ in 0..word(0)? {
-            let (id, flags, len) = (word(at)?, word(at + 8)?, word(at + 12)?);
-            if flags & 1 == 0 {
-                return Err(format!(
-                    "DNG OpcodeList{} has required opcode {id}, which is not supported",
-                    n + 1
-                )
-                .into());
-            }
-            at = at.saturating_add(16).saturating_add(len as usize);
-        }
-        if at > list.len() {
-            return Err(format!("DNG OpcodeList{} is truncated", n + 1).into());
-        }
-    }
-    Ok(())
+/// The three opcode lists, each holding the opcodes fcs-raw reads (see [`opcodes::parse`]).
+fn opcode_lists<'a>(tiff: &Tiff<'a>, raw: &Ifd) -> Result<[Vec<opcodes::Opcode<'a>>; 3]> {
+    let list = |n: usize| -> Result<Vec<opcodes::Opcode<'a>>> {
+        let bytes = tiff.bytes_of(raw, OPCODE_LISTS[n])?.unwrap_or_default();
+        opcodes::parse(bytes, n + 1)
+    };
+    Ok([list(0)?, list(1)?, list(2)?])
 }
 
 fn default_crop(tiff: &Tiff, raw: &Ifd, area: Rect) -> Result<Rect> {
@@ -781,7 +796,18 @@ pub(crate) fn read_tiles(
             .ok_or("DNG tile lies outside the file")?;
         let (x0, y0, rows, cols) = layout.place(t, width, height, cpp);
         let (samples, src_stride) = match compression {
-            UNCOMPRESSED => (unpack(tile, row_len, rows, bits, tiff.little)?, row_len),
+            UNCOMPRESSED => {
+                // A count short of the rows, with the rows still in the file after it, is a
+                // miscounted strip (Hasselblad L2D-20c): read the rows.
+                let need = geometry::row_bytes(row_len, bits as usize)
+                    .and_then(|r| r.checked_mul(rows))
+                    .unwrap_or(0);
+                let tile = match tiff.bytes.get(start..start.saturating_add(need)) {
+                    Some(whole) if tile.len() < need => whole,
+                    _ => tile,
+                };
+                (unpack(tile, row_len, rows, bits, tiff.little)?, row_len)
+            }
             LOSSLESS_JPEG => {
                 // A tile's lossless stream is its samples in row order, however the encoder
                 // split them into JPEG rows and components. A last strip may hold only the
@@ -1039,6 +1065,23 @@ mod tests {
         assert_that!(raw.data, eq(&samples));
         assert_that!(raw.cfa, some(eq(Cfa::bayer([0, 1, 1, 2]))));
         assert_that!(raw.white, each(eq(((1u32 << bits) - 1) as f32)));
+    }
+
+    #[gtest]
+    fn a_miscounted_strip_is_read_to_its_rows_if_the_file_holds_them() {
+        let (w, h) = (6u32, 4u32);
+        let samples: Vec<u16> = (0..w * h).map(|i| (i * 37) as u16).collect();
+        let strip = pack(&samples, w as usize, 16, true);
+        let mut fields = image_fields(w, h, 16, UNCOMPRESSED, CFA, 1);
+        fields.push(Field(ROWS_PER_STRIP, 4, vec![h]));
+        fields.push(Field(CFA_REPEAT_PATTERN_DIM, 3, vec![2, 2]));
+        fields.push(Field(CFA_PATTERN, 1, vec![0, 1, 1, 2]));
+        // The count stops 8 bytes short; the bytes follow it at the end of the file.
+        let (counted, rest) = strip.split_at(strip.len() - 8);
+        let mut bytes = build(fields, &[counted.to_vec()], false, true);
+        expect_that!(decode(&bytes), err(anything()));
+        bytes.extend(rest);
+        expect_that!(decode(&bytes).map(|r| r.data), ok(eq(&samples)));
     }
 
     #[gtest]
@@ -1735,11 +1778,12 @@ mod tests {
         assert_that!(decode(&bytes).unwrap().crop, eq((0, 0, 4, 3)));
     }
 
-    /// An opcode list's bytes: a 4-byte GainMap (opcode 9) per flag, big-endian.
+    /// An opcode list's bytes: a 4-byte WarpFisheye (opcode 2, not read) per flag,
+    /// big-endian.
     fn opcode_list(flags: &[u32]) -> Vec<u32> {
         let mut words = vec![flags.len() as u32];
         for &f in flags {
-            words.extend([9, 0x0103_0000, f, 4, 0]);
+            words.extend([2, 0x0103_0000, f, 4, 0]);
         }
         words
             .iter()
@@ -1750,7 +1794,7 @@ mod tests {
 
     #[rstest]
     #[case::all_optional(opcode_list(&[1, 3]), None)]
-    #[case::one_required(opcode_list(&[1, 2]), Some("required opcode 9"))]
+    #[case::one_required(opcode_list(&[1, 2]), Some("required opcode 2"))]
     #[case::cut_short(opcode_list(&[1])[..20].to_vec(), Some("truncated"))]
     #[case::empty(vec![], None)]
     #[case::count_cut_short(vec![0, 0], Some("truncated"))]
@@ -1803,7 +1847,44 @@ mod tests {
     fn a_non_rectangular_filter_layout_is_refused() {
         let (bytes, _) = cfa_dng(12, true, vec![Field(CFA_LAYOUT, 3, vec![2])]);
         let err = decode(&bytes).unwrap_err();
-        assert_that!(err.to_string(), contains_substring("2x2 rectangular"));
+        assert_that!(err.to_string(), contains_substring("rectangular"));
+    }
+
+    #[rstest]
+    #[case::x_trans(6, b"GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG".to_vec(), true)]
+    #[case::cmyg(2, vec![3, 4, 5, 6], false)]
+    #[case::too_big(7, vec![1; 49], false)]
+    fn filters_up_to_6x6_of_red_green_and_blue_are_taken(
+        #[case] n: u32,
+        #[case] pattern: Vec<u8>,
+        #[case] taken: bool,
+    ) {
+        let colours: Vec<u32> = pattern
+            .iter()
+            .map(|&c| match c {
+                b'R' => 0,
+                b'G' => 1,
+                b'B' => 2,
+                c => u32::from(c),
+            })
+            .collect();
+        let (bytes, _) = cfa_dng(
+            12,
+            true,
+            vec![
+                Field(CFA_REPEAT_PATTERN_DIM, 3, vec![n, n]),
+                Field(CFA_PATTERN, 1, colours.clone()),
+            ],
+        );
+        match decode(&bytes) {
+            Ok(raw) => {
+                assert!(taken);
+                let cfa = raw.cfa.unwrap();
+                assert_that!(cfa.size(), eq((6, 6)));
+                assert_that!(u32::from(cfa.at(1, 2)), eq(colours[8]));
+            }
+            Err(e) => assert!(!taken, "{e}"),
+        }
     }
 
     #[rstest]

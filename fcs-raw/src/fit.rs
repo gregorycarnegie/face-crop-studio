@@ -440,6 +440,7 @@ mod tests {
             look_table: None,
             tone_curve: None,
             exposure: 0.0,
+            warp: None,
             orientation: 1,
         }
     }

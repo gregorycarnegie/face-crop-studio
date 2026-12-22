@@ -989,6 +989,7 @@ pub(crate) fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw 
         look_table: None,
         tone_curve: Some(DEFAULT_TONE_CURVE.to_vec()),
         exposure: 0.0,
+        warp: None,
         orientation: if (1..=8).contains(&orientation) {
             orientation as u16
         } else {

@@ -27,6 +27,7 @@ mod jpeg;
 mod minolta;
 mod nikon;
 mod olympus;
+mod opcodes;
 mod packed;
 mod panasonic;
 mod sony;
@@ -39,6 +40,7 @@ pub use demosaic::Cfa;
 pub use develop::Rgb8;
 pub use dng::{Black, MAX_PIXELS, Raw};
 pub use geometry::Rect;
+pub use opcodes::Warp;
 
 /// Decode a RAW file's full-resolution image, refusing images over [`MAX_PIXELS`].
 pub fn decode(bytes: &[u8]) -> Result<Raw> {

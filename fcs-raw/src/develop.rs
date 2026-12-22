@@ -1,7 +1,7 @@
 //! Developing a [`Raw`] into 8-bit sRGB: black and white levels, white balance, demosaic,
 //! the default crop, camera to sRGB colour and the sRGB transfer curve.
 
-use crate::{Raw, Result, color, demosaic};
+use crate::{Raw, Result, color, demosaic, opcodes};
 
 /// An 8-bit sRGB image, interleaved RGB, row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +59,11 @@ impl Raw {
                 .flat_map(|y| (0..aw).map(move |x| (y, x)))
                 .flat_map(|(y, x)| [level(y, x, 0, 1.0); 3])
                 .collect(),
+        };
+
+        let rgb = match &self.warp {
+            Some(warp) => opcodes::warp(&rgb, aw, ah, warp),
+            None => rgb,
         };
 
         let to_srgb = color::srgb_from_camera(self.xyz_to_cam.as_ref());
@@ -167,6 +172,7 @@ mod tests {
             look_table: None,
             tone_curve: None,
             exposure: 0.0,
+            warp: None,
             orientation: 1,
         }
     }
