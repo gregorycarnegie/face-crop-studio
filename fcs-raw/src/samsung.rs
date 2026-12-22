@@ -73,7 +73,19 @@ pub(crate) fn decode_v3(data: &[u8], w: usize, h: usize, bits: u32) -> Result<Ve
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// Streams for the fuzzer's seeds, with the row starts only v1 has: v1 (16x4), v2
+    /// (20x20) and v3 (64x4, 12 bits).
+    pub(crate) fn fuzz_strips() -> [(Vec<u8>, Vec<u32>); 3] {
+        let stored: Vec<u16> = (0..64).map(|i| 1000 + i * 7).collect();
+        let v2: Vec<u16> = (0..400).map(|i| 3000 + i % 20 * 5).collect();
+        [
+            encode(&stored, 16, 4, &[1, 2, 3]),
+            (encode_v2(&v2, 20), vec![]),
+            (encode_v3(64, 4, 0, &[5, 9, 2]).0, vec![]),
+        ]
+    }
+
     use super::*;
 
     /// For predictors 0 to 6, the two columns (relative to the sample) whose mean it takes.

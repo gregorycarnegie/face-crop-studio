@@ -1672,6 +1672,10 @@ fn panasonic_image(
         }
         (f, _) => return Err(format!("Panasonic raw format {f} is not supported yet").into()),
     };
+    // A guess that could not read the data comes back empty, and may still score best.
+    if samples.len() < w * h {
+        return Err("Panasonic raw data ends early".into());
+    }
     let [top, left, bottom, right] = PANA_BORDERS.map(|t| tiff.uint_or(ifd0, t, 0).unwrap_or(0));
     let area = geometry::active_area(w as u32, h as u32, top, left, bottom, right)
         .unwrap_or((0, 0, w as u32, h as u32));
@@ -1977,8 +1981,186 @@ pub(crate) fn finish_with(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    type Entry = (u16, u16, u32, u32);
+
+    /// A little-endian TIFF whose IFD0 holds a `w`x`h` CFA raw of `bits`, coded `compression`,
+    /// in one strip. `tail(at)` gives more entries and the bytes to put at `at`, after the strip.
+    fn camera_file(
+        make: &str,
+        compression: u32,
+        (w, h, bits): (u32, u32, u32),
+        strip: &[u8],
+        tail: impl Fn(u32) -> (Vec<Entry>, Vec<u8>),
+    ) -> Vec<u8> {
+        let make = format!("{make}\0");
+        let make_at = 8 + 2 + 12 * (8 + tail(0).0.len() as u32) + 4;
+        let strip_at = make_at + make.len() as u32;
+        let (extra, bytes) = tail(strip_at + strip.len() as u32);
+        let mut entries = vec![
+            (IMAGE_WIDTH, 4, 1, w),
+            (IMAGE_LENGTH, 4, 1, h),
+            (BITS_PER_SAMPLE, 3, 1, bits),
+            (COMPRESSION, 3, 1, compression),
+            (PHOTOMETRIC, 3, 1, CFA),
+            (MAKE, 2, make.len() as u32, make_at),
+            (STRIP_OFFSETS, 4, 1, strip_at),
+            (STRIP_BYTE_COUNTS, 4, 1, strip.len() as u32),
+        ];
+        entries.extend(extra);
+        entries.sort_by_key(|e| e.0);
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        file.extend(directory(&entries));
+        file.extend(make.as_bytes());
+        file.extend(strip);
+        file.extend(bytes);
+        file
+    }
+
+    /// A CR2: "CR" at byte 8, and its fourth directory's lossless JPEG of 8x4 two-component
+    /// samples, one slice 16 wide.
+    fn cr2_file() -> Vec<u8> {
+        let samples: Vec<u16> = (0..64).map(|i| 1000 + i % 16 * 6).collect();
+        let stream = crate::jpeg::tests::encode(&samples, 8, 2, 12, 1);
+        let mut file = b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0".to_vec();
+        // Directories at 16, 34, 52 and 70, each pointing at the next; Make and data after.
+        file.extend(directory(&[(MAKE, 2, 6, 112)]));
+        file.extend(directory(&[(IMAGE_WIDTH, 4, 1, 1)]));
+        file.extend(directory(&[(IMAGE_WIDTH, 4, 1, 1)]));
+        file.extend(directory(&[
+            (COMPRESSION, 3, 1, OLD_JPEG),
+            (STRIP_OFFSETS, 4, 1, 118),
+            (STRIP_BYTE_COUNTS, 4, 1, stream.len() as u32),
+        ]));
+        for (next_at, next) in [(30, 34u32), (48, 52), (66, 70)] {
+            file[next_at..next_at + 4].copy_from_slice(&next.to_le_bytes());
+        }
+        file.extend(b"Canon\0");
+        file.extend(stream);
+        file
+    }
+
+    fn no_tail(_: u32) -> (Vec<Entry>, Vec<u8>) {
+        (vec![], vec![])
+    }
+
+    /// An EXIF directory at `at` whose maker note is `note`.
+    fn exif_note(at: u32, note: &[u8]) -> (Vec<Entry>, Vec<u8>) {
+        let mut bytes = directory(&[(MAKER_NOTE, 7, note.len() as u32, at + 18)]);
+        bytes.extend(note);
+        (vec![(EXIF_IFD, 4, 1, at)], bytes)
+    }
+
+    /// One file per maker codec, for the fuzzer's seeds. Not Kodak's RADC: it always codes
+    /// the whole 768x512 sensor, three times the fuzzer's 16 KiB input cap.
     pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
-        vec![("sony_lossless.arw", arw6_file(14, None).0)]
+        let (nikon, header) = crate::nikon::tests::fuzz_strip();
+        // Big-endian, as its compression header is: one entry, the header at 26.
+        let mut nikon_note = b"Nikon\0\x02\x10\0\0MM\0*\0\0\0\x08\0\x01".to_vec();
+        nikon_note.extend(NIKON_COMPRESSION_HEADER.to_be_bytes());
+        nikon_note.extend(7u16.to_be_bytes());
+        nikon_note.extend((header.len() as u32).to_be_bytes());
+        nikon_note.extend(26u32.to_be_bytes());
+        nikon_note.extend([0; 4]);
+        nikon_note.extend(&header);
+        let (pentax, table) = crate::pentax::tests::fuzz_strip();
+        // Big-endian, as the K10D's table is: one entry, the table 28 bytes into the note.
+        let mut pentax_note = b"PENTAX \0MM\0\x01".to_vec();
+        pentax_note.extend(PENTAX_HUFFMAN.to_be_bytes());
+        pentax_note.extend(7u16.to_be_bytes());
+        pentax_note.extend((table.len() as u32).to_be_bytes());
+        pentax_note.extend(28u32.to_be_bytes());
+        pentax_note.extend([0; 4]);
+        pentax_note.extend(&table);
+        let [(v1, starts), (v2, _), (v3, _)] = crate::samsung::tests::fuzz_strips();
+        // Each takes its maker's path only so: Olympus when shorter than packed 12-bit
+        // samples, Hasselblad when its scan reads as pairs.
+        let olympus = crate::olympus::tests::fuzz_strip();
+        assert!(olympus.len() < 64 * 16 * 3 / 2);
+        let hasselblad = crate::hasselblad::tests::fuzz_strip();
+        assert!(hasselblad::pairs_scan(&hasselblad).is_some());
+        let lossless: Vec<u16> = (0..128).map(|i| 1500 + i % 16 * 4).collect();
+        // Panasonic's tags in IFD0 of an "IIU" file: its size, depth, format and codec.
+        let mut rw2 = b"IIU\0\x08\0\0\0".to_vec();
+        let pana_at = 8 + 2 + 12 * 6 + 4;
+        rw2.extend(directory(&[
+            (PANA_WIDTH, 3, 1, 28),
+            (PANA_HEIGHT, 3, 1, 4),
+            (PANA_BITS, 3, 1, 12),
+            (PANA_COMPRESSION, 3, 1, PANA_COMPRESSED),
+            (STRIP_OFFSETS, 4, 1, pana_at),
+            (PANA_FORMAT, 3, 1, 4),
+        ]));
+        rw2.extend([0; 2 * 4 * 16]);
+        vec![
+            ("sony_lossless.arw", arw6_file(14, None).0),
+            (
+                "nikon.nef",
+                camera_file("NIKON", NIKON, (6, 4, 12), &nikon, |at| {
+                    exif_note(at, &nikon_note)
+                }),
+            ),
+            (
+                "pentax.pef",
+                camera_file("PENTAX", PENTAX, (64, 16, 12), &pentax, |at| {
+                    exif_note(at, &pentax_note)
+                }),
+            ),
+            (
+                "olympus.orf",
+                camera_file("OLYMPUS", UNCOMPRESSED, (64, 16, 12), &olympus, no_tail),
+            ),
+            (
+                "samsung_v1.srw",
+                camera_file("SAMSUNG", SAMSUNG_PACKED, (16, 4, 12), &v1, |at| {
+                    let table = starts.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    (vec![(SAMSUNG_ROWS, 4, 1, at)], table)
+                }),
+            ),
+            (
+                "samsung_v2.srw",
+                camera_file("SAMSUNG", SAMSUNG_CODED, (20, 20, 12), &v2, no_tail),
+            ),
+            (
+                "samsung_v3.srw",
+                camera_file("SAMSUNG", PACKBITS, (64, 4, 12), &v3, no_tail),
+            ),
+            (
+                "kodak.dcr",
+                camera_file(
+                    "Kodak",
+                    KODAK,
+                    (32, 8, 12),
+                    &crate::kodak::tests::fuzz_strip(),
+                    no_tail,
+                ),
+            ),
+            (
+                "hasselblad.3fr",
+                camera_file(
+                    "Hasselblad",
+                    LOSSLESS_JPEG,
+                    (8, 4, 16),
+                    &hasselblad,
+                    no_tail,
+                ),
+            ),
+            (
+                "leaf.mos",
+                camera_file(
+                    "Leaf",
+                    LOSSLESS_JPEG,
+                    (16, 8, 12),
+                    &crate::jpeg::tests::encode(&lossless, 16, 1, 12, 1),
+                    no_tail,
+                ),
+            ),
+            (
+                "sony_blocks.arw",
+                camera_file("SONY", SONY, (32, 8, 12), &[0x55; 256], no_tail),
+            ),
+            ("panasonic.rw2", rw2),
+            ("canon.cr2", cr2_file()),
+        ]
     }
 
     use super::*;
@@ -2193,6 +2375,23 @@ pub(crate) mod tests {
         let cut = file.len() - stream.len() / 2;
         file.truncate(cut);
         expect_true!(decode_within(&file, 1 << 20).is_err());
+    }
+
+    #[gtest]
+    fn a_panasonic_guess_that_reads_nothing_is_refused() {
+        // Found by the fuzzer: format 3, uncompressed, too short for any reading; the empty
+        // guess scored best and its image indexed past the end.
+        let mut file = b"IIU\0\x08\0\0\0".to_vec();
+        file.extend(directory(&[
+            (PANA_WIDTH, 3, 1, 28),
+            (PANA_HEIGHT, 3, 1, 4),
+            (PANA_BITS, 3, 1, 12),
+            (STRIP_OFFSETS, 4, 1, 8 + 2 + 12 * 5 + 4),
+            (PANA_FORMAT, 3, 1, 3),
+        ]));
+        file.extend([0x55; 16]);
+        let error = decode_within(&file, 1 << 20).err().map(|e| e.to_string());
+        expect_that!(error, some(contains_substring("ends early")));
     }
 
     #[gtest]

@@ -53,7 +53,13 @@ pub(crate) fn fields(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// A 64x16 stream for the fuzzer's seeds.
+    pub(crate) fn fuzz_strip() -> Vec<u8> {
+        let samples: Vec<i32> = (0..64 * 16).map(|i| 500 + i % 64 * 3).collect();
+        encode(&samples, 64, 16, PREAMBLES[0])
+    }
+
     use super::*;
     use crate::msb_lines::{Carry, olympus_predict as predict};
     use googletest::prelude::*;

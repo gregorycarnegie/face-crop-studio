@@ -28,7 +28,13 @@ pub(crate) fn decode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// A 64x16 stream and the Huffman tag it is coded under, for the fuzzer's seeds.
+    pub(crate) fn fuzz_strip() -> (Vec<u8>, Vec<u8>) {
+        let samples: Vec<i32> = (0..64 * 16).map(|i| 700 + i % 64 * 3).collect();
+        (encode(&samples, 64, 16), hex(K10D))
+    }
+
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;

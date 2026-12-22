@@ -122,7 +122,13 @@ pub(crate) fn decode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// A 6x4 lossless 12-bit stream and its compression header, for the fuzzer's seeds.
+    pub(crate) fn fuzz_strip() -> (Vec<u8>, Vec<u8>) {
+        let diffs: Vec<i32> = (0..24).map(|i| i % 5 - 2).collect();
+        (encode(LOSSLESS_12, &diffs), meta(true, [500; 4], &[]))
+    }
+
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;

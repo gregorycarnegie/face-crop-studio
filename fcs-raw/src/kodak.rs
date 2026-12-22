@@ -35,7 +35,13 @@ pub(crate) fn dc120(data: &[u8]) -> Option<Vec<u16>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// A 32x8 little-endian stream for the fuzzer's seeds.
+    pub(crate) fn fuzz_strip() -> Vec<u8> {
+        let samples: Vec<u16> = (0..256).map(|i| 4000 + i % 32 * 9).collect();
+        encode(&samples, 32, &[false], true)
+    }
+
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;

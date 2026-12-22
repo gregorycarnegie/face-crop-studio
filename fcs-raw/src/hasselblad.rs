@@ -94,7 +94,15 @@ pub(crate) fn decode(scan: &Scan, w: usize, h: usize) -> Result<Vec<u16>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// An 8x4 stream for the fuzzer's seeds.
+    pub(crate) fn fuzz_strip() -> Vec<u8> {
+        let rows: Vec<Vec<u16>> = (0..4)
+            .map(|y| (0..8).map(|x| 2000 + x * 5 + y * 3).collect())
+            .collect();
+        encode(&rows, None)
+    }
+
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;
