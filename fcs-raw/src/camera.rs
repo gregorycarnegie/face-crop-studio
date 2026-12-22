@@ -44,19 +44,19 @@ const NIKON: u32 = 34713;
 const SONY: u32 = 32767;
 
 /// The raw image before colour: what each format's reader finds.
-struct Image {
-    width: usize,
-    height: usize,
-    data: Vec<u16>,
+pub(crate) struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u16>,
     /// The filter from the file's metadata, when it says.
-    cfa: Option<[u8; 4]>,
+    pub cfa: Option<[u8; 4]>,
     /// The filter the metadata suggests but that is not trusted over the preview fit.
-    hint: Option<[u8; 4]>,
-    area: Rect,
-    crop: Rect,
+    pub hint: Option<[u8; 4]>,
+    pub area: Rect,
+    pub crop: Rect,
     /// Black per filter position (row by row from the area's corner), when the file says.
-    black: Option<[f32; 4]>,
-    white: Option<f32>,
+    pub black: Option<[f32; 4]>,
+    pub white: Option<f32>,
 }
 
 /// Decode a non-DNG camera RAW file, refusing images over `max_pixels`.
@@ -399,7 +399,13 @@ impl Packing {
 /// truly (Sony's 12-bit files hold 14-bit levels): whichever packing and row stride make
 /// the smoothest image, scored on a sample of rows. Samples no packing makes smooth are
 /// compressed, and refused rather than shown as noise.
-fn unpack_guess(bytes: &[u8], w: usize, h: usize, bits: u32, make: &str) -> Result<Vec<u16>> {
+pub(crate) fn unpack_guess(
+    bytes: &[u8],
+    w: usize,
+    h: usize,
+    bits: u32,
+    make: &str,
+) -> Result<Vec<u16>> {
     let short =
         || format!("uncompressed {make} RAW of {w}x{h} at {bits} bits is shorter than its rows");
     let mut candidates = Vec::new();
@@ -756,7 +762,7 @@ fn lossless_frame(data: &[u8]) -> Option<(usize, usize, usize)> {
 /// it). Which of them are masked is read from the samples, not the maker note's borders,
 /// which some cameras set past the first exposed columns: the run of columns from the edge
 /// that stay at the darkest level, less one at each end where the sensor bleeds.
-fn masked_black(data: &[u16], width: usize, (ax, ay, aw, ah): Rect) -> Option<[f32; 4]> {
+pub(crate) fn masked_black(data: &[u16], width: usize, (ax, ay, aw, ah): Rect) -> Option<[f32; 4]> {
     let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
     let mean = |pixels: &mut dyn Iterator<Item = usize>| {
         let (sum, n) = pixels.fold((0u64, 0u64), |(s, n), i| (s + u64::from(data[i]), n + 1));
@@ -856,7 +862,7 @@ fn filter_of(image: &Image) -> [u8; 4] {
 }
 
 /// The finished [`Raw`]: levels, filter and colour.
-fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw {
+pub(crate) fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw {
     let cfa = filter_of(&image);
     let stated = image.cfa.is_some() || image.hint == Some(cfa);
     let (ax, ay, aw, ah) = image.area;

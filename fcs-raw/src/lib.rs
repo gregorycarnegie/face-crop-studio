@@ -20,6 +20,7 @@ mod demosaic;
 mod develop;
 mod dng;
 mod fit;
+mod fuji;
 mod geometry;
 mod huffman;
 mod jpeg;
@@ -46,6 +47,8 @@ pub fn decode(bytes: &[u8]) -> Result<Raw> {
 pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     if dng::is_dng(bytes) {
         dng::decode_within(bytes, max_pixels)
+    } else if fuji::is_raf(bytes) {
+        fuji::decode_within(bytes, max_pixels)
     } else {
         camera::decode_within(bytes, max_pixels)
     }
