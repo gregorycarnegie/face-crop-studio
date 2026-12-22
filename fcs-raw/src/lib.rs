@@ -14,6 +14,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod arri;
 mod camera;
 mod color;
 mod crw;
@@ -64,6 +65,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         fuji::decode_within(bytes, max_pixels)
     } else if phaseone::is_iiq(bytes) {
         phaseone::decode_within(bytes, max_pixels)
+    } else if arri::is_ari(bytes) {
+        arri::decode_within(bytes, max_pixels)
     } else if minolta::is_mrw(bytes) {
         minolta::decode_within(bytes, max_pixels)
     } else if crw::is_crw(bytes) {
