@@ -105,7 +105,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         } else {
             1
         };
-        return bare(raw, &table, tiles, max_pixels)
+        // The F700 stores twice the samples its section's length claims, to the file's end.
+        let rest = be32(bytes, 100).and_then(|o| bytes.get(o..)).unwrap_or(raw);
+        return bare(raw, rest, &table, tiles, max_pixels)
             .map(|image| camera::finish(image, &previews, orientation));
     }
     let tiff = Tiff::new(raw).ok_or_else(bad)?;
@@ -232,7 +234,13 @@ enum Lines {
 /// A bare raw section: 16-bit samples, sized by the table. On a turned (SuperCCD) sensor,
 /// which byte 1 of the layout tag marks by bit 3 clear (so in all 16 of the corpus, and
 /// set in its two others), they come back as upright RGB.
-fn bare(raw: &[u8], table: &[(u16, &[u8])], tiles: usize, max_pixels: usize) -> Result<Image> {
+fn bare(
+    raw: &[u8],
+    rest: &[u8],
+    table: &[(u16, &[u8])],
+    tiles: usize,
+    max_pixels: usize,
+) -> Result<Image> {
     let (h, w) = pair(table, RAW_SIZE).ok_or("Fujifilm RAF gives no raw size")?;
     let (w, h) = (w as usize, h as usize);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
@@ -276,6 +284,9 @@ fn bare(raw: &[u8], table: &[(u16, &[u8])], tiles: usize, max_pixels: usize) -> 
     }
     let (lh, lw) = pair(table, SENSOR_SIZE).ok_or("Fujifilm SuperCCD RAF gives no sensor size")?;
     // SuperCCD SR (F700): each site's second, less sensitive photodiode fills alternate rows.
+    // The file holds both (twice the rows the table gives, little-endian); as LibRaw does,
+    // keep the main photodiodes and drop the second.
+    // shortcut: the second photodiode's extra highlight range is unused; merge it if wanted.
     let level = |parity: usize| -> u64 {
         (parity..h)
             .step_by(2 * 7)
@@ -283,14 +294,34 @@ fn bare(raw: &[u8], table: &[(u16, &[u8])], tiles: usize, max_pixels: usize) -> 
             .map(|&v| u64::from(v))
             .sum()
     };
-    if 4 * level(1) < level(0) {
-        return Err(
-            "Fujifilm SuperCCD SR RAF (two photodiodes a site) is not supported yet".into(),
-        );
-    }
+    let data = if 4 * level(1) < level(0) {
+        main_photodiodes(rest, w, h).ok_or("Fujifilm SuperCCD SR RAF data ends early")?
+    } else {
+        data
+    };
     let black = black.map_or(0.0, |b| b.iter().sum::<f32>() / 4.0);
     upright(&data, w, h, lw as usize / 2, lh as usize, black)
         .ok_or_else(|| "Fujifilm SuperCCD RAF's sizes do not fit its samples".into())
+}
+
+/// SuperCCD SR's `w x h` main photodiodes: the even rows of `2h` little-endian rows, the odd
+/// ones holding each site's second photodiode.
+fn main_photodiodes(rest: &[u8], w: usize, h: usize) -> Option<Vec<u16>> {
+    let both = rest.get(..w.checked_mul(h)?.checked_mul(4)?)?;
+    let words: Vec<u16> = both
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect();
+    Some(
+        words
+            .chunks_exact(w)
+            .step_by(2)
+            .flatten()
+            .copied()
+            .collect(),
+    )
 }
 
 /// The site under a cell of the turned grid: the sensor's row and column, or with two
@@ -570,5 +601,21 @@ mod tests {
             compressed_layout(&table, xtrans.is_some()).is_ok(),
             eq(fits)
         );
+    }
+
+    #[gtest]
+    fn superccd_sr_keeps_each_sites_main_photodiode() {
+        // 3 x 2 sites: main rows 1..=3 and 4..=6, second-photodiode rows of 90s between.
+        let rows: [[u16; 3]; 4] = [[1, 2, 3], [91, 92, 93], [4, 5, 6], [94, 95, 96]];
+        let bytes: Vec<u8> = rows
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        expect_that!(
+            main_photodiodes(&bytes, 3, 2),
+            some(eq(&vec![1, 2, 3, 4, 5, 6]))
+        );
+        expect_that!(main_photodiodes(&bytes[..bytes.len() - 1], 3, 2), none());
     }
 }
