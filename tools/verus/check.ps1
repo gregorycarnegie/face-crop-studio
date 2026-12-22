@@ -30,6 +30,7 @@ $files = @{
     radc_lines = @('fcs-raw/src/radc_lines.rs', 'raw', 'radc_lines')
     vc5_lines = @('fcs-raw/src/vc5_lines.rs', 'raw', 'vc5_lines', @('x3f_lines'))
     vc5_wavelet = @('fcs-raw/src/vc5_wavelet.rs', 'raw', 'vc5_wavelet')
+    cr3_wavelet = @('fcs-raw/src/cr3_wavelet.rs', 'raw', 'cr3_wavelet')
     words = @('fcs-raw/src/words.rs', 'raw', 'words')
     samsung_lines = @('fcs-raw/src/samsung_lines.rs', 'raw', 'samsung_lines', @('words'))
     jpeg_lines = @('fcs-raw/src/jpeg_lines.rs', 'raw', 'jpeg_lines', @('huffman', 'tiles'))
@@ -149,6 +150,11 @@ try {
         @('vc5_wavelet', 'if ow > 2 * w || 2 * w > ow + 1 || oh > 2 * h {', 'if ow > 2 * w || 2 * w > ow + 3 || oh > 2 * h {', 'VC-5 level narrower than the one below it'),
         @('vc5_wavelet', '(r, r - 1, r - 2)', '(r, r - 1, r + 1)', 'VC-5 filter that reads past its last row'),
         @('vc5_wavelet', 'if w < 3 || h < 3 ||', 'if w < 2 || h < 3 ||', 'VC-5 level too narrow for its filter'),
+        @('cr3_wavelet', '    if lw < m - m / 2 || hw < skip {', '    if hw < skip {', 'CR3 line that reads past short low-pass values'),
+        @('cr3_wavelet', '        high[start + n - 1]', '        high[start + n]', 'CR3 line that clamps one past its high-pass values'),
+        @('cr3_wavelet', '            top + bottom - 1', '            top + bottom', 'CR3 column pass that mirrors past the last row'),
+        @('cr3_wavelet', '        let v = even(low, lo, high, ho, hw, start, n, i);', '        let v = even(low, lo, high, ho, hw + 1, start, n, i);', 'CR3 line that takes a neighbour value it was not given'),
+        @('cr3_wavelet', '    if !fits(ll.len(), top, lw) || !fits(hl.len(), top, hw) || !fits(lh.len(), bottom, lw)', '    if !fits(hl.len(), top, hw) || !fits(lh.len(), bottom, lw)', 'CR3 level that trusts its LL band to be long enough'),
         @('vc5_wavelet', 'if 2 * c + 1 < ow {', 'if 2 * c + 1 <= ow {', 'VC-5 odd column past its row'),
         @('vc5_wavelet', 'if y < oh {', 'if y <= oh {', 'VC-5 odd row past the level'),
         @('vc5_lines', 'let (size, count, value) = self.short[(next >> 20u32) as usize];', 'let (size, count, value) = self.short[(next >> 19u32) as usize];', 'VC-5 lookup on a 13-bit prefix'),

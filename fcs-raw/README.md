@@ -68,7 +68,7 @@ picture survives, decoding fails.
   tile placement and lossless-JPEG reconstruction (`tiles.rs`), the bit unpacker
   (`packed.rs`), bzip2's inverse Burrows-Wheeler transform (`bwt.rs`), and CR3's Rice bit
   reader and line decoders (`cr3_lines.rs`, which also keeps the Rice parameter at 15 or
-  below), the bit reader Nikon, Panasonic, Olympus, Sony and Pentax share (`msb_bits.rs`),
+  below) and its 5/3 synthesis (`cr3_wavelet.rs`), the bit reader Nikon, Panasonic, Olympus, Sony and Pentax share (`msb_bits.rs`),
   Nikon's sample loop and lossy curve (`nikon_lines.rs`), and the Pentax, Olympus, Sony
   column and Panasonic format-8 line loops (`msb_lines.rs`), Sigma X3F's bit reader, prefix
   codes and line loops (`x3f_lines.rs`), Kodak RADC's reader and band loop

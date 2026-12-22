@@ -7,6 +7,7 @@
 
 use crate::camera::{self, Image};
 use crate::cr3_lines::Lines;
+use crate::cr3_wavelet;
 use crate::tiff::Tiff;
 use crate::{Cfa, Raw, Result};
 
@@ -398,103 +399,6 @@ fn widths(w: usize, left: bool, right: bool) -> [(usize, usize, usize); LEVELS] 
     }
 }
 
-/// One line of 5/3 synthesis (section 8.1): `out.len()` samples from `low` and `high`,
-/// whose first element is the left neighbour's when `left`; mirrored at an edge with no
-/// neighbour, and continued from the neighbour's coefficients where they are stored.
-fn synth(low: &[i32], high: &[i32], left: bool, out: &mut [i32]) {
-    let hi = if left { &high[1..] } else { high };
-    let h = |i: isize| -> i32 {
-        if i < 0 {
-            high.first().copied().unwrap_or(0)
-        } else {
-            hi.get(i as usize).or(hi.last()).copied().unwrap_or(0)
-        }
-    };
-    let even = |i: usize| {
-        low[i].wrapping_sub(
-            h(i as isize - 1)
-                .wrapping_add(h(i as isize))
-                .wrapping_add(2)
-                >> 2,
-        )
-    };
-    let m = out.len();
-    for i in 0..m.div_ceil(2) {
-        out[2 * i] = even(i);
-    }
-    for i in 0..m / 2 {
-        let next = if 2 * i + 2 < m {
-            out[2 * i + 2]
-        } else if i + 1 < low.len() && i + 1 < hi.len() {
-            even(i + 1)
-        } else {
-            out[2 * i]
-        };
-        out[2 * i + 1] = h(i as isize).wrapping_add(out[2 * i].wrapping_add(next) >> 1);
-    }
-}
-
-/// One level of 2-D synthesis, rows then columns (section 8.2): LL, HL, LH and HH, whose
-/// low-pass rows are `lw` wide and high-pass rows `hw`, give `ow` x `m` samples.
-fn synth_2d(
-    [ll, hl, lh, hh]: [&[i32]; 4],
-    (lw, hw): (usize, usize),
-    left: bool,
-    ow: usize,
-    m: usize,
-) -> Vec<i32> {
-    let (top, bottom) = (m.div_ceil(2), m / 2);
-    let mut rows = vec![0i32; ow * m];
-    for r in 0..top {
-        synth(
-            &ll[r * lw..][..lw],
-            &hl[r * hw..][..hw],
-            left,
-            &mut rows[r * ow..][..ow],
-        );
-    }
-    for r in 0..bottom {
-        synth(
-            &lh[r * lw..][..lw],
-            &hh[r * hw..][..hw],
-            left,
-            &mut rows[(top + r) * ow..][..ow],
-        );
-    }
-    let mut out = vec![0i32; ow * m];
-    let row = |i: usize| &rows[i * ow..][..ow];
-    // Low rows at even outputs, then the high rows between them, mirrored at the ends.
-    for i in 0..top {
-        let below = if i < bottom {
-            row(top + i)
-        } else {
-            row(top + bottom - 1)
-        };
-        let above = if i > 0 { row(top + i - 1) } else { below };
-        for (x, o) in out[2 * i * ow..][..ow].iter_mut().enumerate() {
-            let hs = if bottom == 0 {
-                0
-            } else {
-                above[x].wrapping_add(below[x])
-            };
-            *o = row(i)[x].wrapping_sub(hs.wrapping_add(2) >> 2);
-        }
-    }
-    for i in 0..bottom {
-        let (done, rest) = out.split_at_mut((2 * i + 1) * ow);
-        let even = &done[2 * i * ow..];
-        let next: Vec<i32> = if 2 * i + 2 < m {
-            rest[ow..][..ow].to_vec()
-        } else {
-            even.to_vec()
-        };
-        for (x, o) in rest[..ow].iter_mut().enumerate() {
-            *o = row(top + i)[x].wrapping_add(even[x].wrapping_add(next[x]) >> 1);
-        }
-    }
-    out
-}
-
 /// A tile plane's samples, `w` x `h`, from its subbands.
 fn tile_plane(
     bands: &[Band],
@@ -558,7 +462,11 @@ fn tile_plane(
         let lh = band(b[1].data, lw, bottom, false, scale(&b[1], l, 0));
         let hh = band(b[2].data, hw, bottom, false, scale(&b[2], l, extra));
         whole &= hl.1 == top && lh.1 == bottom && hh.1 == bottom;
-        ll = synth_2d([&ll, &hl.0, &lh.0, &hh.0], (lw, hw), left, ow, m[l - 1]);
+        // widths() makes every level fit the next (seam_widths_fit_the_synthesis).
+        ll = match cr3_wavelet::level(&ll, &hl.0, &lh.0, &hh.0, lw, hw, left, ow, m[l - 1]) {
+            Some(v) => v,
+            None => return (vec![0; w * h], 0),
+        };
     }
     (ll, if whole { h } else { 0 })
 }
@@ -687,6 +595,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 mod tests {
     use super::*;
     use crate::cr3_lines::{Bits, ESCAPE, ESCAPE_BITS, adapt, med, signed};
+    use crate::cr3_wavelet::{level, line};
     use googletest::prelude::*;
     use proptest::prelude::*;
     use rstest::rstest;
@@ -865,9 +774,9 @@ mod tests {
 
     #[gtest]
     fn synthesis_inverts_the_worked_example() {
-        let mut out = [0; 5];
-        synth(&[10, 12, 11], &[1, -2], false, &mut out);
-        expect_that!(out, eq([9, 11, 12, 10, 12]));
+        let mut out = vec![0; 5];
+        line(&[10, 12, 11], &[1, -2], false, &mut out);
+        expect_that!(out, eq(&[9, 11, 12, 10, 12]));
         expect_that!(analyse(&out), eq(&(vec![10, 12, 11], vec![1, -2])));
     }
 
@@ -879,15 +788,15 @@ mod tests {
         // high-pass one.
         let [(hw, lw, ow), ..] = widths(10, false, true);
         let mut left = vec![0; ow];
-        synth(&l[..lw], &h[..hw], false, &mut left);
+        line(&l[..lw], &h[..hw], false, &mut left);
         expect_that!(left, eq(&x[..10].to_vec()));
         let mut right = vec![0; 10];
-        synth(&l[5..], &h[4..], true, &mut right);
+        line(&l[5..], &h[4..], true, &mut right);
         expect_that!(right, eq(&x[10..].to_vec()));
     }
 
     proptest! {
-        /// What `synth` and `synth_2d` index by: every level's low-pass line covers half its
+        /// What the synthesis indexes by (cr3_wavelet refuses what does not fit): every level's low-pass line covers half its
         /// output, a left seam has its extra column, and each level's output is as wide as
         /// the next finer level's low-pass line.
         #[test]
@@ -905,7 +814,7 @@ mod tests {
         fn synthesis_inverts_analysis_of_any_line(x in prop::collection::vec(-8192i32..8192, 2..70)) {
             let (l, h) = analyse(&x);
             let mut out = vec![0; x.len()];
-            synth(&l, &h, false, &mut out);
+            line(&l, &h, false, &mut out);
             prop_assert_eq!(out, x);
         }
 
@@ -930,14 +839,18 @@ mod tests {
             }
             let top = m.div_ceil(2);
             let flat = |v: &[Vec<i32>]| v.concat();
-            let out = synth_2d(
-                [&flat(&low[..top]), &flat(&high[..top]), &flat(&low[top..]), &flat(&high[top..])],
-                (w.div_ceil(2), w / 2),
+            let out = level(
+                &flat(&low[..top]),
+                &flat(&high[..top]),
+                &flat(&low[top..]),
+                &flat(&high[top..]),
+                w.div_ceil(2),
+                w / 2,
                 false,
                 w,
                 m,
             );
-            prop_assert_eq!(out, px);
+            prop_assert_eq!(out, Some(px));
         }
     }
 

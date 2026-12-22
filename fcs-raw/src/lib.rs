@@ -26,6 +26,7 @@ mod cmyg;
 mod color;
 mod cr3;
 mod cr3_lines;
+mod cr3_wavelet;
 mod crw;
 mod crw_lines;
 mod demosaic;
