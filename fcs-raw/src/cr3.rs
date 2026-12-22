@@ -6,6 +6,7 @@
 //! decoder's source was read.
 
 use crate::camera::{self, Image};
+use crate::cr3_lines::Lines;
 use crate::tiff::Tiff;
 use crate::{Cfa, Raw, Result};
 
@@ -14,11 +15,6 @@ const CANON_UUID: [u8; 16] = [
 ];
 const ORIENTATION: u16 = 274;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
-/// The Rice code's escape: this many zeros, then a raw value.
-const ESCAPE: u32 = 41;
-const ESCAPE_BITS: u32 = 21;
-const QP_ESCAPE: u32 = 23;
-const QP_ESCAPE_BITS: u32 = 8;
 const LEVELS: usize = 3;
 
 pub(crate) fn is_cr3(bytes: &[u8]) -> bool {
@@ -270,288 +266,16 @@ fn tiles<'a>(sample: &'a [u8], h: &Header) -> Result<Vec<Tile<'a>>> {
     Ok(out)
 }
 
-/// A subband's bits, most significant first, reading as 0 past the end.
-struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
-    buf: u64,
-    have: u32,
-}
-
-impl<'a> Bits<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            at: 0,
-            buf: 0,
-            have: 0,
-        }
+/// The next line of a band through the proved decoder (cr3_lines.rs): its coefficients.
+fn next_line<'b>(lines: &'b mut Lines, base: bool) -> Result<&'b [i32]> {
+    let decoded = if base { lines.base() } else { lines.high() };
+    if decoded.is_none() {
+        return Err("CR3 run passes the end of its line".into());
     }
-
-    fn refill(&mut self) {
-        while self.have <= 56 {
-            let byte = self.data.get(self.at).copied().unwrap_or(0);
-            self.at += 1;
-            self.buf |= u64::from(byte) << (56 - self.have);
-            self.have += 8;
-        }
+    if lines.bits.overran() {
+        return Err("CR3 subband is truncated".into());
     }
-
-    fn bits(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        self.refill();
-        let v = (self.buf >> (64 - n)) as u32;
-        self.buf <<= n;
-        self.have -= n;
-        v
-    }
-
-    /// Zeros up to the next 1, which is consumed; gives up a few bytes past the end.
-    fn zeros(&mut self) -> u32 {
-        let mut q = 0;
-        loop {
-            self.refill();
-            let lz = self.buf.leading_zeros();
-            if lz < self.have {
-                self.buf = self.buf << lz << 1;
-                self.have -= lz + 1;
-                return q + lz;
-            }
-            q += self.have;
-            self.buf = 0;
-            self.have = 0;
-            if self.at > self.data.len() + 8 {
-                return q;
-            }
-        }
-    }
-
-    /// Whether more bits were consumed than the data holds.
-    fn overran(&self) -> bool {
-        self.at * 8 - self.have as usize > self.data.len() * 8
-    }
-
-    /// The Rice code with escape (section 5.2).
-    fn code(&mut self, k: u32, escape: u32, raw: u32) -> u32 {
-        match self.zeros() {
-            q if q >= escape => self.bits(raw),
-            q => (q << k) | self.bits(k),
-        }
-    }
-}
-
-fn signed(code: u32) -> i32 {
-    ((code >> 1) as i32) ^ -((code & 1) as i32)
-}
-
-/// The Rice parameter's adaptation to `c`, unclamped (section 5.4).
-fn adapt(k: u32, c: u32) -> u32 {
-    let down = u32::from(k > 0 && c < 1 << (k - 1));
-    let q = c >> k;
-    k - down + u32::from(q > 2) + u32::from(q > 5)
-}
-
-/// JPEG-LS's median-edge predictor.
-fn med(a: i32, b: i32, cc: i32) -> i32 {
-    if cc >= a.max(b) {
-        a.min(b)
-    } else if cc <= a.min(b) {
-        a.max(b)
-    } else {
-        a.wrapping_add(b).wrapping_sub(cc)
-    }
-}
-
-/// `(v + |2 (d - b)|) / 2`, the code blended with the line above's gradient.
-fn blend(v: u32, d: i32, b: i32) -> u32 {
-    ((u64::from(v) + u64::from(d.wrapping_sub(b).wrapping_mul(2).unsigned_abs())) >> 1) as u32
-}
-
-/// The run mode's step per state, as a power of two (section 5.5).
-const RUN_BITS: [u32; 32] = [
-    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13,
-    14, 15,
-];
-
-/// One subband's line decoder: the coder's state and the previous line, padded by one on
-/// each side.
-struct Lines<'a> {
-    bits: Bits<'a>,
-    k: u32,
-    s: usize,
-    width: usize,
-    first: bool,
-    prev: Vec<i32>,
-    cur: Vec<i32>,
-    /// High-pass bands: the k in force after each column of the previous line.
-    kp: Vec<u32>,
-}
-
-impl<'a> Lines<'a> {
-    fn new(data: &'a [u8], width: usize) -> Self {
-        Self {
-            bits: Bits::new(data),
-            k: 0,
-            s: 0,
-            width,
-            first: true,
-            prev: vec![0; width + 2],
-            cur: vec![0; width + 2],
-            kp: vec![0; width + 1],
-        }
-    }
-
-    fn code(&mut self) -> u32 {
-        self.bits.code(self.k, ESCAPE, ESCAPE_BITS)
-    }
-
-    /// A run of up to `remaining` repeats (section 5.5).
-    fn run(&mut self, remaining: usize) -> Result<usize> {
-        if self.bits.bits(1) == 0 {
-            return Ok(0);
-        }
-        let mut n = 1;
-        while self.bits.bits(1) == 1 {
-            n += 1 << RUN_BITS[self.s];
-            if n > remaining {
-                return Ok(remaining);
-            }
-            self.s = (self.s + 1).min(31);
-            if n == remaining {
-                return Ok(n);
-            }
-        }
-        if n < remaining {
-            n += self.bits.bits(RUN_BITS[self.s]) as usize;
-            self.s = self.s.saturating_sub(1);
-            if n > remaining {
-                return Err("CR3 run passes the end of its line".into());
-            }
-        }
-        Ok(n)
-    }
-
-    /// The next line of a base band (LL, or a lossless plane's only band): section 5.6.
-    fn base(&mut self) -> Result<&[i32]> {
-        std::mem::swap(&mut self.prev, &mut self.cur);
-        let w = self.width;
-        let mut x = 0;
-        if self.first {
-            self.cur[0] = 0;
-            while x < w {
-                if self.cur[x] == 0 {
-                    let n = self.run(w - x)?;
-                    self.cur[x + 1..x + 1 + n].fill(0);
-                    x += n;
-                    if x == w {
-                        break;
-                    }
-                }
-                let v = self.code();
-                self.cur[x + 1] = self.cur[x].wrapping_add(signed(v));
-                self.k = adapt(self.k, v).min(15);
-                x += 1;
-            }
-        } else {
-            self.cur[0] = self.prev[1];
-            while x < w {
-                let (a, b, cc, d) = (
-                    self.cur[x],
-                    self.prev[x + 1],
-                    self.prev[x],
-                    self.prev[x + 2],
-                );
-                if x + 1 == w || a != b || a != d {
-                    self.symbol(x, med(a, b, cc), x + 1 < w);
-                    x += 1;
-                } else {
-                    let n = self.run(w - x)?;
-                    self.cur[x + 1..x + 1 + n].fill(a);
-                    x += n;
-                    if x < w {
-                        self.symbol(x, self.prev[x + 1], x + 1 < w);
-                        x += 1;
-                    }
-                }
-            }
-        }
-        self.cur[w + 1] = self.cur[w].wrapping_add(1);
-        self.first = false;
-        self.finish()
-    }
-
-    fn symbol(&mut self, x: usize, pred: i32, more: bool) {
-        let v = self.code();
-        self.cur[x + 1] = pred.wrapping_add(signed(v));
-        let v = if more {
-            blend(v, self.prev[x + 2], self.prev[x + 1])
-        } else {
-            v
-        };
-        self.k = adapt(self.k, v).min(15);
-    }
-
-    /// The next line of a high-pass band: section 5.7.
-    fn high(&mut self) -> Result<&[i32]> {
-        std::mem::swap(&mut self.prev, &mut self.cur);
-        if self.first {
-            self.prev.fill(0);
-        }
-        let w = self.width;
-        self.cur[0] = 0;
-        let mut x = 0;
-        while x + 1 < w {
-            if self.prev[x + 2] != 0 || self.prev[x + 1] != 0 || self.cur[x] != 0 {
-                self.high_symbol(x, 0);
-                x += 1;
-            } else {
-                let n = self.run(w - x)?;
-                self.cur[x + 1..x + 1 + n].fill(0);
-                self.kp[x..x + n].fill(0);
-                x += n;
-                if x + 1 == w {
-                    self.last(x, 1);
-                    x += 1;
-                } else if x + 1 < w {
-                    self.high_symbol(x, 1);
-                    x += 1;
-                }
-            }
-        }
-        if x + 1 == w {
-            self.last(x, 0);
-        }
-        self.first = false;
-        self.finish()
-    }
-
-    fn high_symbol(&mut self, x: usize, shift: u32) {
-        let v = self.code();
-        self.cur[x + 1] = signed(v + shift);
-        let k = adapt(self.k, v);
-        self.k = if self.kp[x + 1] as i64 - k as i64 <= 1 {
-            k.min(15)
-        } else {
-            k + 1
-        };
-        self.kp[x] = self.k;
-    }
-
-    fn last(&mut self, x: usize, shift: u32) {
-        let v = self.code();
-        self.cur[x + 1] = signed(v + shift);
-        self.k = adapt(self.k, v).min(15);
-        self.kp[x] = self.k;
-    }
-
-    fn finish(&self) -> Result<&[i32]> {
-        if self.bits.overran() {
-            return Err("CR3 subband is truncated".into());
-        }
-        Ok(&self.cur[1..=self.width])
-    }
+    Ok(&lines.cur[1..=lines.width])
 }
 
 /// A whole band, `width` x `height`, each coefficient multiplied by `scale(row, column)`,
@@ -563,10 +287,13 @@ fn band(
     base: bool,
     scale: impl Fn(usize, usize) -> i32,
 ) -> (Vec<i32>, usize) {
-    let mut lines = Lines::new(data, width);
     let mut out = Vec::with_capacity(width * height);
+    let Some(mut lines) = Lines::new(data, width) else {
+        out.resize(width * height, 0);
+        return (out, 0);
+    };
     for y in 0..height {
-        let Ok(line) = (if base { lines.base() } else { lines.high() }) else {
+        let Ok(line) = next_line(&mut lines, base) else {
             out.resize(width * height, 0);
             return (out, y);
         };
@@ -593,37 +320,12 @@ fn step(q: u32) -> i32 {
 /// A v2 tile's QP map: one value per 8 x 2 samples of a tile plane (section 7.3).
 fn qp_map(data: &[u8], w: usize, h: usize) -> Result<(Vec<i32>, usize, usize)> {
     let (qw, qh) = (w.div_ceil(8), h.div_ceil(2));
-    let mut bits = Bits::new(data);
-    let mut k = 0;
-    let mut code = |k: u32| bits.code(k, QP_ESCAPE, QP_ESCAPE_BITS);
-    let mut map = vec![0i32; qw * qh];
-    let mut prev = vec![0i32; qw + 1];
-    let mut cur = vec![0i32; qw + 1];
-    for y in 0..qh {
-        cur[0] = if y == 0 { 0 } else { prev[1] };
-        for x in 0..qw {
-            let pred = if y == 0 {
-                cur[x]
-            } else {
-                med(cur[x], prev[x + 1], prev[x])
-            };
-            let v = code(k);
-            cur[x + 1] = pred.wrapping_add(signed(v));
-            let c = if y > 0 && x + 1 < qw {
-                blend(v, prev[x + 2], prev[x + 1])
-            } else {
-                v
-            };
-            k = adapt(k, c).min(7);
-        }
-        for x in 0..qw {
-            map[y * qw + x] = cur[x + 1].wrapping_add(4);
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    if bits.overran() {
+    let (mut map, overran) =
+        crate::cr3_lines::qp_values(data, qw, qh).ok_or("CR3 QP map is too large")?;
+    if overran {
         return Err("CR3 QP table is truncated".into());
     }
+    map.iter_mut().for_each(|v| *v = v.wrapping_add(4));
     Ok((map, qw, qh))
 }
 
@@ -984,6 +686,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cr3_lines::{Bits, ESCAPE, ESCAPE_BITS, adapt, med, signed};
     use googletest::prelude::*;
     use proptest::prelude::*;
     use rstest::rstest;
@@ -1059,17 +762,17 @@ mod tests {
         #[case] after: usize,
     ) {
         let data = bits(stream);
-        let mut lines = Lines::new(&data, 9);
+        let mut lines = Lines::new(&data, 9).unwrap();
         lines.s = s;
-        assert_that!(lines.run(remaining), ok(eq(&n)));
+        assert_that!(lines.run(remaining), some(eq(n)));
         assert_that!(lines.s, eq(after));
     }
 
     #[gtest]
     fn first_base_line_decodes_the_worked_example() {
         let data = [0xE4];
-        let mut lines = Lines::new(&data, 4);
-        expect_that!(lines.base().unwrap(), eq(&[0, 0, 0, -1][..]));
+        let mut lines = Lines::new(&data, 4).unwrap();
+        expect_that!(next_line(&mut lines, true).unwrap(), eq(&[0, 0, 0, -1][..]));
     }
 
     #[gtest]
@@ -1089,9 +792,9 @@ mod tests {
         k = adapt(k, blended).min(15);
         s += &rice(unsigned(-1), k);
         let data = bits(&s);
-        let mut lines = Lines::new(&data, 4);
-        expect_that!(lines.base().unwrap(), eq(&[5, 5, 5, 7][..]));
-        expect_that!(lines.base().unwrap(), eq(&[5, 5, 5, 6][..]));
+        let mut lines = Lines::new(&data, 4).unwrap();
+        expect_that!(next_line(&mut lines, true).unwrap(), eq(&[5, 5, 5, 7][..]));
+        expect_that!(next_line(&mut lines, true).unwrap(), eq(&[5, 5, 5, 6][..]));
     }
 
     #[gtest]
@@ -1099,8 +802,8 @@ mod tests {
         // First line [0, 0, 3]: a run of 2 ends at the last pixel, which is shifted.
         let s = String::from("1 1 0") + &rice(unsigned(3) - 1, 0);
         let data = bits(&s);
-        let mut lines = Lines::new(&data, 3);
-        expect_that!(lines.high().unwrap(), eq(&[0, 0, 3][..]));
+        let mut lines = Lines::new(&data, 3).unwrap();
+        expect_that!(next_line(&mut lines, false).unwrap(), eq(&[0, 0, 3][..]));
     }
 
     /// Section 4.2's table for three levels, by `w mod 8`: (H, L) extras, finest first.

@@ -25,6 +25,7 @@ mod camera;
 mod cmyg;
 mod color;
 mod cr3;
+mod cr3_lines;
 mod crw;
 mod demosaic;
 mod develop;

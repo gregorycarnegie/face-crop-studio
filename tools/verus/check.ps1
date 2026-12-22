@@ -22,6 +22,7 @@ $files = @{
     huffman = @('fcs-raw/src/huffman.rs', 'raw', 'huffman')
     packed = @('fcs-raw/src/packed.rs', 'raw', 'packed')
     bwt = @('fcs-raw/src/bwt.rs', 'raw', 'bwt')
+    cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
 }
@@ -92,6 +93,11 @@ try {
         @('bwt', 'sum += count[b];', 'sum += count[b] / 2;', 'counting sort whose byte values overlap'),
         @('bwt', '        p = next[p] as usize;', '        p = next[origin] as usize;', 'walk that restarts at every step'),
         @('bwt', 'if origin >= last.len() ||', 'if origin > last.len() ||', 'transform that starts on a row past the column'),
+        @('cr3_lines', 'if self.at < self.data.len() + SLACK {', 'if true {', 'bit reader whose position grows without bound'),
+        @('cr3_lines', '            if k < 15 { k } else { 15 }', '            k', 'high-pass Rice parameter left unclamped'),
+        @('cr3_lines', 'while i < from + n', 'while i <= from + n', 'run fill that writes one past the run'),
+        @('cr3_lines', 'let c0 = if y == 0 || qw == 0 { 0 } else { prev[1] };', 'let c0 = if y == 0 { 0 } else { prev[1] };', 'QP map that reads past a row no values wide'),
+        @('cr3_lines', 'if width > usize::MAX / 4 {', 'if false {', 'line decoder whose padded rows can overflow'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),
