@@ -1,4 +1,4 @@
-//! Kodak's compressed DCR (compression 65000).
+//! Kodak's compressed DCR (compression 65000), and the DC120's rotated rows.
 
 use crate::Result;
 
@@ -81,11 +81,48 @@ pub(crate) fn decode_65000(data: &[u8], w: usize, h: usize, little: bool) -> Res
     Ok(out)
 }
 
+/// The DC120's sensor: 848 by 976 pixels, a byte each, under a directory that says
+/// 1280 by 960 (its pixels are half again as wide as tall).
+pub(crate) const DC120: (usize, usize) = (848, 976);
+
+/// The DC120's rows are each stored turned left by a multiple of the row's number, the
+/// multiplier going by the row's place in fours (measured against LibRaw's reading).
+pub(crate) fn dc120(data: &[u8]) -> Option<Vec<u16>> {
+    const TURN: [usize; 4] = [50, 20, 25, 120];
+    let (w, h) = DC120;
+    let rows = data.get(..w * h)?.chunks_exact(w);
+    let mut out = Vec::with_capacity(w * h);
+    for (y, row) in rows.enumerate() {
+        let turn = TURN[y % 4] * y % w;
+        out.extend((0..w).map(|x| u16::from(row[(x + w - turn) % w])));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;
+
+    #[gtest]
+    fn dc120_rows_are_turned_back() {
+        let (w, h) = DC120;
+        // Each row's samples count up from its own start, stored turned left.
+        let mut data = vec![0u8; w * h];
+        for y in [0, 1, 2, 3, 34, 975] {
+            let turn = [50, 20, 25, 120][y % 4] * y % w;
+            for x in 0..w {
+                data[y * w + (x + w - turn) % w] = (x % 251) as u8;
+            }
+        }
+        let out = dc120(&data).unwrap();
+        for y in [0, 1, 2, 3, 34, 975] {
+            let want: Vec<u16> = (0..w).map(|x| (x % 251) as u16).collect();
+            expect_that!(out[y * w..(y + 1) * w], eq(&want[..]));
+        }
+        expect_that!(dc120(&data[1..]), none());
+    }
 
     /// Code rows as compression 65000, storing block `k` whole when `stored[k % len]`.
     fn encode(samples: &[u16], w: usize, stored: &[bool], little: bool) -> Vec<u8> {

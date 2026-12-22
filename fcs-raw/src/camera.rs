@@ -279,6 +279,26 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             _ => Err(format!("{make} file has no raw image fcs-raw can find").into()),
         };
     };
+    if make.starts_with("Eastman Kodak")
+        && tiff.uint_or(raw, BITS_PER_SAMPLE, 0)? == 8
+        && strips(tiff, raw)?.len() == kodak::DC120.0 * kodak::DC120.1
+    {
+        let (w, h) = kodak::DC120;
+        let data = kodak::dc120(&strips(tiff, raw)?).ok_or("Kodak DC120 is short")?;
+        // shortcut: its pixels are 1.53 times as wide as tall and are shown square, until
+        // Raw carries a pixel aspect.
+        return Ok(Image {
+            width: w,
+            height: h,
+            data,
+            cfa: None,
+            hint: None,
+            area: (0, 0, w as u32, h as u32),
+            crop: (0, 0, w as u32, h as u32),
+            black: None,
+            white: Some(255.0),
+        });
+    }
     let (w, mut h) = size(raw);
     if w == 0 || h == 0 || w.saturating_mul(h + 8) > max_pixels {
         return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
@@ -1005,7 +1025,7 @@ fn canon_tif(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
         .ok_or(none)? as usize;
     let stream = tiff.bytes.get(at..).ok_or(none)?;
     let (_, jw, _, _) = lossless_frame(stream).ok_or(none)?;
-    canon_lossless(tiff, ifd0, stream, &[0.0, 0.0, jw as f64], max_pixels)
+    canon_lossless(tiff, ifd0, stream, &[0.0, jw as f64, jw as f64], max_pixels)
 }
 
 /// Kodak's DCS 460 and EOS DCS write companded 8-bit samples: the largest uncompressed
@@ -1124,7 +1144,7 @@ fn canon_lossless(
     let (jh, jw, comps, luma) =
         lossless_frame(stream).ok_or("CR2 raw image has no lossless JPEG frame")?;
     let widths: Vec<usize> = match slices[..] {
-        [n, w, last] if (0.0..64.0).contains(&n) && (w > 0.0 || n == 0.0) => {
+        [n, w, last] if (0.0..64.0).contains(&n) && w > 0.0 => {
             let mut v = vec![w as usize; n as usize];
             v.push(last as usize);
             v
