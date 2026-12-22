@@ -31,6 +31,7 @@ mod opcodes;
 mod packed;
 mod panasonic;
 mod pentax;
+mod phaseone;
 mod sony;
 mod tiff;
 mod tiff_reads;
@@ -55,6 +56,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         dng::decode_within(bytes, max_pixels)
     } else if fuji::is_raf(bytes) {
         fuji::decode_within(bytes, max_pixels)
+    } else if phaseone::is_iiq(bytes) {
+        phaseone::decode_within(bytes, max_pixels)
     } else if minolta::is_mrw(bytes) {
         minolta::decode_within(bytes, max_pixels)
     } else {

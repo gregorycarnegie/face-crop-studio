@@ -6,8 +6,8 @@
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
-    Black, Cfa, Raw, Rect, Result, fit, geometry, jpeg, nikon, olympus, packed, panasonic, pentax,
-    sony,
+    Black, Cfa, Raw, Rect, Result, Rgb8, fit, geometry, jpeg, nikon, olympus, packed, panasonic,
+    pentax, sony,
 };
 
 const IMAGE_WIDTH: u16 = 256;
@@ -96,7 +96,40 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     let orientation = tiff.uint_or(ifd0, ORIENTATION, 1)?;
     let previews = previews(&tiff, &ifds);
-    Ok(finish(image, &previews, orientation))
+    Ok(finish_with(
+        image,
+        &previews,
+        &thumbnails(&tiff, &ifds),
+        orientation,
+    ))
+}
+
+/// The directories' uncompressed 8-bit RGB thumbnails, for files without a JPEG preview.
+pub(crate) fn thumbnails(tiff: &Tiff, ifds: &[Ifd]) -> Vec<Rgb8> {
+    ifds.iter()
+        .filter_map(|ifd| {
+            let field = |tag, default| tiff.uint_or(ifd, tag, default).ok();
+            let rgb = field(COMPRESSION, 0)? == UNCOMPRESSED
+                && field(PHOTOMETRIC, 0)? == 2
+                && field(SAMPLES_PER_PIXEL, 1)? == 3
+                && tiff.get(ifd, BITS_PER_SAMPLE).ok()?? == [8.0; 3];
+            let (w, h) = (
+                field(IMAGE_WIDTH, 0)? as usize,
+                field(IMAGE_LENGTH, 0)? as usize,
+            );
+            // At most a megapixel: a thumbnail, not some RGB main image.
+            if !rgb || w == 0 || h == 0 || w * h > 1 << 20 {
+                return None;
+            }
+            let bytes = strips(tiff, ifd).ok()?;
+            let pixels = bytes.get(..w * h * 3)?.to_vec();
+            Some(Rgb8 {
+                width: w,
+                height: h,
+                pixels,
+            })
+        })
+        .collect()
 }
 
 /// IFD0 and the directories chained after it.
@@ -989,6 +1022,16 @@ fn filter_of(image: &Image) -> [u8; 4] {
 
 /// The finished [`Raw`]: levels, filter and colour.
 pub(crate) fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw {
+    finish_with(image, previews, &[], orientation)
+}
+
+/// As [`finish`], fitting to `thumbnails` (decoded RGB) where no JPEG preview fits.
+pub(crate) fn finish_with(
+    image: Image,
+    previews: &[&[u8]],
+    thumbnails: &[Rgb8],
+    orientation: u32,
+) -> Raw {
     let (cfa, stated) = match image.cfa {
         Some(cfa) => (cfa, true),
         None => {
@@ -1034,11 +1077,18 @@ pub(crate) fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw 
             1
         },
     };
-    let mut fitted = fit::fit(&raw, previews, &DEFAULT_TONE_CURVE);
+    let fit = |raw: &Raw| {
+        fit::fit(raw, previews, &DEFAULT_TONE_CURVE).or_else(|| {
+            thumbnails
+                .iter()
+                .find_map(|t| fit::fit_rgb(raw, t, &DEFAULT_TONE_CURVE))
+        })
+    };
+    let mut fitted = fit(&raw);
     if !stated {
         // Which non-green is red was a guess: keep whichever reading fits better.
         raw.cfa = Some(cfa.swapped());
-        match fit::fit(&raw, previews, &DEFAULT_TONE_CURVE) {
+        match fit(&raw) {
             Some(other) if fitted.is_none_or(|(_, residual)| other.1 < residual) => {
                 fitted = Some(other)
             }

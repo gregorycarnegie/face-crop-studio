@@ -41,6 +41,14 @@ pub(crate) fn fit(raw: &Raw, previews: &[&[u8]], tone: &[[f32; 2]]) -> Option<(F
         .find_map(|(_, jpeg)| fit_to(raw, &decode_preview(jpeg)?, &untone))
 }
 
+/// As [`fit`], to an already decoded preview (an uncompressed RGB thumbnail).
+pub(crate) fn fit_rgb(raw: &Raw, preview: &Rgb8, tone: &[[f32; 2]]) -> Option<(Fitted, f32)> {
+    if raw.cpp == 1 && raw.cfa.is_none() {
+        return None;
+    }
+    fit_to(raw, preview, &inverse_tone(tone))
+}
+
 /// White balance by the grey world, for a file without a usable preview: the camera's
 /// channels are taken as sRGB, balanced so the image's mean is grey.
 pub(crate) fn grey_world(raw: &Raw) -> Option<Fitted> {
