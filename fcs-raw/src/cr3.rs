@@ -887,6 +887,20 @@ mod tests {
     }
 
     proptest! {
+        /// What `synth` and `synth_2d` index by: every level's low-pass line covers half its
+        /// output, a left seam has its extra column, and each level's output is as wide as
+        /// the next finer level's low-pass line.
+        #[test]
+        fn seam_widths_fit_the_synthesis(w in 0usize..=u32::MAX as usize, left: bool, right: bool) {
+            let g = widths(w, left, right);
+            for l in 0..LEVELS {
+                let (hw, lw, ow) = g[l];
+                prop_assert!(lw >= ow.div_ceil(2), "{:?}", g);
+                prop_assert!(!left || hw >= 1, "{:?}", g);
+                prop_assert!(l == 0 || g[l - 1].1 <= ow, "{:?}", g);
+            }
+        }
+
         #[test]
         fn synthesis_inverts_analysis_of_any_line(x in prop::collection::vec(-8192i32..8192, 2..70)) {
             let (l, h) = analyse(&x);
