@@ -24,6 +24,7 @@ mod fuji;
 mod geometry;
 mod hasselblad;
 mod huffman;
+mod inflate;
 mod jpeg;
 mod minolta;
 mod nikon;

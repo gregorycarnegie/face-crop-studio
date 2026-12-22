@@ -262,7 +262,18 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             let layout = Layout::of(tiff, raw, w, h, max_pixels)?;
             match quad_tiles(tiff, &layout, w, h)? {
                 Some(data) => data,
-                None => dng::read_tiles(tiff, &layout, w, h, 1, LOSSLESS_JPEG, bits, CFA, false)?,
+                None => dng::read_tiles(
+                    tiff,
+                    &layout,
+                    w,
+                    h,
+                    1,
+                    LOSSLESS_JPEG,
+                    bits,
+                    CFA,
+                    false,
+                    None,
+                )?,
             }
         }
         NIKON => match nikon_note(tiff, &ifds[0]) {

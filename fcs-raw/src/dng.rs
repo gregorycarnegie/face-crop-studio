@@ -6,7 +6,7 @@ use crate::demosaic::Cfa;
 use crate::geometry::{self, Rect};
 use crate::opcodes::{self, Warp};
 use crate::tiff::{Ifd, Tiff};
-use crate::{Result, jpeg, packed, tiles};
+use crate::{Result, inflate, jpeg, packed, tiles};
 
 const NEW_SUBFILE_TYPE: u16 = 254;
 const IMAGE_WIDTH: u16 = 256;
@@ -64,6 +64,11 @@ const LINEAR_RAW: u32 = 34892;
 const UNCOMPRESSED: u32 = 1;
 const LOSSLESS_JPEG: u32 = 7;
 const LOSSY_JPEG: u32 = 34892;
+const DEFLATE: u32 = 8;
+const PREDICTOR: u16 = 317;
+/// Floating-point byte-plane differencing (TIFF Technote 3), of neighbouring pixels or,
+/// in DNG 1.4, of every second or fourth.
+const FLOAT_PREDICTORS: [u32; 3] = [3, 34894, 34895];
 
 /// Refuse absurd dimensions before allocating: the largest pixel-shift cameras are ~400 MP.
 pub const MAX_PIXELS: usize = 600_000_000;
@@ -164,14 +169,24 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             .into());
         }
     }
-    if tiff.uint_or(&raw, SAMPLE_FORMAT, 1)? != 1 {
-        return Err("floating-point DNG is not supported".into());
-    }
+    let bits = tiff.uint_or(&raw, BITS_PER_SAMPLE, 1)?;
+    // shortcut: floats are taken in stored units (the corpus's are, white 15488); a DNG
+    // normalised to 0..1 would round to two levels: scale by its WhiteLevel if one turns up.
+    let float = match (tiff.uint_or(&raw, SAMPLE_FORMAT, 1)?, bits) {
+        (1, _) => None,
+        (3, 16 | 24 | 32) => match tiff.uint_or(&raw, PREDICTOR, 1)? {
+            p @ 1 => Some(p),
+            p if FLOAT_PREDICTORS.contains(&p) => Some(p),
+            p => return Err(format!("floating-point DNG predictor {p} is not supported").into()),
+        },
+        (f, b) => {
+            return Err(format!("DNG of sample format {f} at {b} bits is not supported").into());
+        }
+    };
     if cpp > 1 && tiff.uint_or(&raw, PLANAR_CONFIGURATION, 1)? != 1 {
         return Err("planar DNG is not supported".into());
     }
-    let bits = tiff.uint_or(&raw, BITS_PER_SAMPLE, 1)?;
-    if !(1..=16).contains(&bits) {
+    if float.is_none() && !(1..=16).contains(&bits) {
         return Err(format!("DNG with {bits}-bit samples is not supported").into());
     }
     let width = tiff.uint(&raw, IMAGE_WIDTH)?;
@@ -198,6 +213,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         bits,
         photometric,
         dng_1_0,
+        float,
     )?;
 
     opcodes::apply(
@@ -213,7 +229,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     )?;
 
     let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
-    let mut white_default = ((1u32 << bits) - 1) as f32;
+    let mut white_default = ((1u64 << bits.min(16)) - 1) as f32;
     if let Some(&last) = table.last() {
         let lut: Vec<u16> = table
             .iter()
@@ -781,6 +797,7 @@ pub(crate) fn read_tiles(
     bits: u32,
     photometric: u32,
     dng_1_0: bool,
+    float: Option<u32>,
 ) -> Result<Vec<u16>> {
     let total = width
         .checked_mul(height)
@@ -796,6 +813,16 @@ pub(crate) fn read_tiles(
             .ok_or("DNG tile lies outside the file")?;
         let (x0, y0, rows, cols) = layout.place(t, width, height, cpp);
         let (samples, src_stride) = match compression {
+            UNCOMPRESSED | DEFLATE if let Some(predictor) = float => {
+                let floats = FloatTile {
+                    deflated: compression == DEFLATE,
+                    predictor,
+                    bytes: bits as usize / 8,
+                    cpp,
+                    little: tiff.little,
+                };
+                (floats.decode(tile, row_len, rows)?, row_len)
+            }
             UNCOMPRESSED => {
                 // A count short of the rows, with the rows still in the file after it, is a
                 // miscounted strip (Hasselblad L2D-20c): read the rows.
@@ -837,6 +864,89 @@ pub(crate) fn read_tiles(
         }
     }
     Ok(data)
+}
+
+/// How a tile of floating-point samples is stored.
+struct FloatTile {
+    deflated: bool,
+    /// 1, or one of [`FLOAT_PREDICTORS`].
+    predictor: u32,
+    /// 2, 3 or 4: half, DNG's 24-bit and single floats.
+    bytes: usize,
+    /// Samples per pixel, the step of the differencing.
+    cpp: usize,
+    little: bool,
+}
+
+impl FloatTile {
+    /// `rows` rows of `row_len` samples, rounded to whole stored units.
+    fn decode(&self, tile: &[u8], row_len: usize, rows: usize) -> Result<Vec<u16>> {
+        let row_bytes = row_len * self.bytes;
+        let need = row_bytes * rows;
+        let inflated;
+        let data = if self.deflated {
+            inflated = inflate::zlib(tile, need)?;
+            &inflated[..]
+        } else {
+            tile
+        };
+        if data.len() < need {
+            return Err("floating-point DNG tile is shorter than its rows".into());
+        }
+        let mut out = Vec::with_capacity(row_len * rows);
+        let mut row = vec![0u8; row_bytes];
+        for stored in data[..need].chunks_exact(row_bytes) {
+            row.copy_from_slice(stored);
+            if let Some(k) = FLOAT_PREDICTORS.iter().position(|&p| p == self.predictor) {
+                // Bytes were differenced along the row, then split into planes of each
+                // sample's bytes, most significant plane first.
+                let stride = self.cpp << k;
+                for i in stride..row_bytes {
+                    row[i] = row[i].wrapping_add(row[i - stride]);
+                }
+                out.extend((0..row_len).map(|j| {
+                    let v =
+                        (0..self.bytes).fold(0u32, |v, b| v << 8 | u32::from(row[b * row_len + j]));
+                    self.to_u16(v)
+                }));
+            } else {
+                out.extend(row.chunks_exact(self.bytes).map(|s| {
+                    let v = if self.little {
+                        s.iter().rev().fold(0u32, |v, &b| v << 8 | u32::from(b))
+                    } else {
+                        s.iter().fold(0u32, |v, &b| v << 8 | u32::from(b))
+                    };
+                    self.to_u16(v)
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A stored float's bits as a sample: rounded, held to 0..=65535, NaN as 0.
+    fn to_u16(&self, v: u32) -> u16 {
+        let f = match self.bytes {
+            4 => f32::from_bits(v),
+            // 1 sign bit, then 5 exponent and 10 mantissa bits, or 7 and 16.
+            n => {
+                let (e_bits, m_bits) = if n == 2 { (5, 10) } else { (7, 16) };
+                let bias = (1 << (e_bits - 1)) - 1;
+                let e = (v >> m_bits) & ((1 << e_bits) - 1);
+                let m = (v & ((1 << m_bits) - 1)) as f32 / (1 << m_bits) as f32;
+                let magnitude = match e {
+                    0 => m * 2f32.powi(1 - bias),
+                    e if e == (1 << e_bits) - 1 => f32::NAN,
+                    e => (1.0 + m) * 2f32.powi(e as i32 - bias),
+                };
+                if v >> (e_bits + m_bits) & 1 == 1 {
+                    -magnitude
+                } else {
+                    magnitude
+                }
+            }
+        };
+        f.round().clamp(0.0, 65535.0) as u16
+    }
 }
 
 /// `rows` uncompressed rows of `row_len` samples: bytes as they are, 16-bit words in the
@@ -1225,7 +1335,8 @@ mod tests {
     #[case::not_a_dng(vec![], "DNGVersion")]
     #[case::zero_tile(vec![(TILE_WIDTH, 0)], "zero tile size")]
     #[case::deflate(vec![(COMPRESSION, 8)], "compression 8")]
-    #[case::float(vec![(SAMPLE_FORMAT, 3)], "floating-point")]
+    #[case::signed(vec![(SAMPLE_FORMAT, 2)], "sample format 2")]
+    #[case::float_predictor(vec![(SAMPLE_FORMAT, 3), (BITS_PER_SAMPLE, 16), (PREDICTOR, 2)], "predictor 2")]
     #[case::cmyk(vec![(PHOTOMETRIC, 5)], "photometric 5")]
     #[case::planar(vec![(PLANAR_CONFIGURATION, 2)], "planar")]
     #[case::no_width(vec![(IMAGE_WIDTH, 0)], "unsupported size")]
@@ -2046,6 +2157,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[rstest]
+    #[case::half_ones(2, 0x3c00, 1)]
+    #[case::half_black(2, 0x67ff, 2047)]
+    #[case::half_negative(2, 0xc000, 0)]
+    #[case::half_nan(2, 0x7e00, 0)]
+    #[case::half_subnormal(2, 0x0001, 0)]
+    #[case::dng24_black(3, 73 << 16 | 65472, 2047)]
+    #[case::dng24_negative(3, 1 << 23 | 63 << 16, 0)]
+    #[case::single_rounds(4, 2047.4f32.to_bits(), 2047)]
+    #[case::single_saturates(4, 1e9f32.to_bits(), 65535)]
+    fn stored_floats_become_samples(#[case] bytes: usize, #[case] v: u32, #[case] want: u16) {
+        let tile = FloatTile {
+            deflated: false,
+            predictor: 1,
+            bytes,
+            cpp: 1,
+            little: true,
+        };
+        assert_that!(tile.to_u16(v), eq(want));
+    }
+
+    #[rstest]
+    #[case::half_one_sample(2, 1, 3)]
+    #[case::dng24_pairs(3, 2, 34894)]
+    #[case::single_rgb_fours(4, 3, 34895)]
+    #[case::half_no_predictor(2, 2, 1)]
+    fn deflated_float_rows_decode(
+        #[case] bytes: usize,
+        #[case] cpp: usize,
+        #[case] predictor: u32,
+    ) {
+        let (row_len, rows) = (7 * cpp, 3);
+        let samples: Vec<u16> = (0..row_len * rows)
+            .map(|i| (i * 37 % 2000) as u16)
+            .collect();
+        // Small integers are exact in every format: write each as its float's bits.
+        let bits_of = |v: u16| -> u32 {
+            let f = f32::from(v).to_bits();
+            let (e, m) = ((f >> 23 & 0xff) as i32 - 127, f & 0x7f_ffff);
+            match (v, bytes) {
+                (0, _) => 0,
+                (_, 4) => f,
+                (_, 2) => ((e + 15) as u32) << 10 | m >> 13,
+                _ => ((e + 63) as u32) << 16 | m >> 7,
+            }
+        };
+        let mut stored = Vec::new();
+        for row in samples.chunks(row_len) {
+            let words: Vec<u32> = row.iter().map(|&v| bits_of(v)).collect();
+            let mut bytes_out: Vec<u8> = if predictor == 1 {
+                words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes()[..bytes].to_vec())
+                    .collect()
+            } else {
+                (0..bytes)
+                    .flat_map(|b| {
+                        words
+                            .iter()
+                            .map(move |w| (w >> (8 * (bytes - 1 - b))) as u8)
+                    })
+                    .collect()
+            };
+            if let Some(k) = FLOAT_PREDICTORS.iter().position(|&p| p == predictor) {
+                let stride = cpp << k;
+                for i in (stride..bytes_out.len()).rev() {
+                    bytes_out[i] = bytes_out[i].wrapping_sub(bytes_out[i - stride]);
+                }
+            }
+            stored.extend(bytes_out);
+        }
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&stored, 6);
+        let tile = FloatTile {
+            deflated: true,
+            predictor,
+            bytes,
+            cpp,
+            little: true,
+        };
+        assert_that!(tile.decode(&packed, row_len, rows).unwrap(), eq(&samples));
+        assert_that!(
+            tile.decode(&packed, row_len, rows + 1)
+                .unwrap_err()
+                .to_string(),
+            contains_substring("shorter")
+        );
     }
 }
 

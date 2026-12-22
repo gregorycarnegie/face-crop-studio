@@ -31,6 +31,8 @@ zune-jpeg = "0.5.15"
 
 [dev-dependencies]
 googletest = "0.14.4"
+# Test only: compresses the streams the inflate tests read back.
+miniz_oxide = "0.9.1"
 proptest = "1.12.0"
 rstest = { version = "0.29.1", default-features = false }
 # Test and benchmark oracle only, never linked into the library: rawler is LGPL-2.1.
