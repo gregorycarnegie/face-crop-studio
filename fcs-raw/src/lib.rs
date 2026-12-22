@@ -38,6 +38,7 @@ mod headerless;
 mod huffman;
 mod inflate;
 mod jpeg;
+mod jpeg_lines;
 mod kodak;
 mod llvc;
 mod lri;

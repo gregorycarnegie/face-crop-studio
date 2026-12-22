@@ -3,9 +3,10 @@
 //! handed to zune-jpeg after its size is checked.
 
 use crate::huffman::{Bits, Huffman};
+use crate::jpeg_lines::{self, Fault};
 use std::ops::RangeInclusive;
 
-use crate::{Result, tiles};
+use crate::Result;
 
 /// Decode one lossless (SOF3) Huffman JPEG into its samples in stream order: rows of
 /// interleaved components. Any precision from 2 to 16 bits; sampling must be 1x1 and the
@@ -97,7 +98,13 @@ fn decode(
                 if !(2..=16).contains(&precision) || !(1..=4).contains(&n) {
                     return Err("lossless JPEG frame header is invalid".into());
                 }
-                let sampling = comps.chunks(3).take(n).map(|c| c[1]).collect::<Vec<_>>();
+                let sampling = comps
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .take(n)
+                    .map(|c| c[1])
+                    .collect::<Vec<_>>();
                 let (h, w) = (u16::from_be_bytes([h1, h0]), u16::from_be_bytes([w1, w0]));
                 let (h, w) = (usize::from(h), usize::from(w));
                 // Canon's sRAW subsamples chroma: an MCU of H x V luma samples then Cb and Cr,
@@ -190,25 +197,23 @@ fn decode(
                                     .into(),
                             );
                         }
-                        decode_sampled(
-                            &mut Bits::new(coded),
-                            &comp_tables,
-                            chunk,
-                            stride,
-                            (luma, order),
-                            initial,
-                        )?;
+                        let sony = order == Luma::Sony;
+                        let bits = &mut Bits::new(coded);
+                        jpeg_lines::sampled(bits, &comp_tables, chunk, stride, luma, sony, initial)
+                            .map_err(fault)?;
                         continue;
                     }
-                    decode_rows(
-                        &mut Bits::new(coded),
+                    let bits = &mut Bits::new(coded);
+                    jpeg_lines::rows(
+                        bits,
                         &comp_tables,
                         chunk,
                         stride,
                         predictor,
                         initial,
                         dng_1_0,
-                    )?;
+                    )
+                    .map_err(fault)?;
                 }
                 if point_transform > 0 {
                     out.iter_mut().for_each(|v| *v <<= point_transform);
@@ -221,87 +226,12 @@ fn decode(
     }
 }
 
-/// Decode the rows of `out` from one restart interval (or the whole scan): its first row is
-/// predicted as a scan's first row is.
-fn decode_rows(
-    bits: &mut Bits,
-    tables: &[&Huffman],
-    out: &mut [u16],
-    stride: usize,
-    predictor: u8,
-    initial: u16,
-    dng_1_0: bool,
-) -> Result<()> {
-    let n = tables.len();
-    // A row's differences are decoded first, then its samples rebuilt by the verified
-    // `reconstruct_row`; the categories below keep every difference in (-32768, 32768].
-    let mut diffs = vec![0i32; stride];
-    for row in 0..out.len() / stride.max(1) {
-        for (k, slot) in diffs.iter_mut().enumerate() {
-            *slot = decode_difference(tables[k % n], bits, dng_1_0)?;
-        }
-        tiles::reconstruct_row(out, row, stride, n, predictor, initial, &diffs);
+/// What a difference fault means in a lossless JPEG.
+fn fault(f: Fault) -> crate::Error {
+    match f {
+        Fault::Code => "lossless JPEG holds an invalid Huffman code".into(),
+        Fault::Category(s) => format!("lossless JPEG difference category {s} is invalid").into(),
     }
-    Ok(())
-}
-
-/// Decode a subsampled scan predicted from the left (predictor 1): each MCU is `luma` luma
-/// samples (2 x 1 or 2 x 2, in raster order) then one of each chroma, the luma predicted as
-/// `order` says; chroma from the previous MCU's, a row's first from the one above, and the
-/// very first sample of each from `initial`.
-fn decode_sampled(
-    bits: &mut Bits,
-    tables: &[&Huffman],
-    out: &mut [u16],
-    stride: usize,
-    (luma, order): (usize, Luma),
-    initial: u16,
-) -> Result<()> {
-    let n = tables.len();
-    for i in 0..out.len() {
-        let (row, k) = (i / stride, i % stride % n);
-        let first = i % stride < n; // the row's first MCU
-        let diff = decode_difference(tables[k], bits, false)?;
-        let (dx, dy) = (k % 2, k / 2);
-        let predicted = match order {
-            _ if k >= luma && !first => out[i - n],
-            Luma::Canon if k > 0 && k < luma => out[i - 1],
-            Luma::Canon if k == 0 && !first => out[i - n + luma - 1],
-            Luma::Sony if k < luma && dx == 1 => out[i - 1],
-            Luma::Sony if k < luma && !first => out[i - n + 1],
-            Luma::Sony if k < luma && dy == 1 => out[i - 2],
-            _ if row > 0 => out[i - stride],
-            _ => initial,
-        };
-        out[i] = (i32::from(predicted) + diff) as u16;
-    }
-    Ok(())
-}
-
-/// One Huffman-coded difference, as T.81 Annex H codes it, or with DNG 1.0's 16 bits after
-/// the 32768 difference.
-fn decode_difference(table: &Huffman, bits: &mut Bits, dng_1_0: bool) -> Result<i32> {
-    let symbol = table
-        .decode_symbol(bits)
-        .ok_or("lossless JPEG holds an invalid Huffman code")?;
-    Ok(match symbol {
-        0 => 0,
-        16 => {
-            if dng_1_0 {
-                bits.take(16);
-            }
-            32768
-        }
-        s @ 1..=15 => {
-            let v = bits.take(u32::from(s)) as i32;
-            if v < 1 << (s - 1) {
-                v - (1 << s) + 1
-            } else {
-                v
-            }
-        }
-        s => return Err(format!("lossless JPEG difference category {s} is invalid").into()),
-    })
 }
 
 /// Decode one baseline JPEG tile of at most `tile_w` x `tile_h` pixels into 8-bit RGB
@@ -786,6 +716,7 @@ pub(crate) mod tests {
     #[case::five_components(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 9; s[p] = 5; }, "frame header")]
     #[case::subsampled(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 11; s[p] = 0x12; }, "subsampled")]
     #[case::components_missing(|s: &mut Vec<u8>| *s = shorten(s, 0xC3, 3), "subsampled")]
+    #[case::component_cut(|s: &mut Vec<u8>| *s = shorten(s, 0xC3, 2), "subsampled")]
     #[case::lossy_frame(|s: &mut Vec<u8>| { let p = at(s, 0xC3) + 1; s[p] = 0xC1; }, "not lossless")]
     #[case::restart_inside_a_row(|s: &mut Vec<u8>| *s = insert(s, 2, &[0xFF, 0xDD, 0, 4, 0, 3]), "split a row")]
     #[case::restart_interval_cut(|s: &mut Vec<u8>| *s = insert(s, 2, &[0xFF, 0xDD, 0, 3, 0]), "truncated")]

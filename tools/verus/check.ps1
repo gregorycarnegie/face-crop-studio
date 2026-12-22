@@ -31,6 +31,7 @@ $files = @{
     vc5_lines = @('fcs-raw/src/vc5_lines.rs', 'raw', 'vc5_lines', @('x3f_lines'))
     words = @('fcs-raw/src/words.rs', 'raw', 'words')
     samsung_lines = @('fcs-raw/src/samsung_lines.rs', 'raw', 'samsung_lines', @('words'))
+    jpeg_lines = @('fcs-raw/src/jpeg_lines.rs', 'raw', 'jpeg_lines', @('huffman', 'tiles'))
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -147,6 +148,10 @@ try {
         @('samsung_lines', 'if c >> l != 0 {', 'if false {', 'Samsung 32772 code that fills past its table'),
         @('samsung_lines', 'while tab + 16 <= w', 'while tab + 15 <= w', 'Samsung 32773 block past the row'),
         @('samsung_lines', 'if i < out.len() { out[i] as i64 } else { 0 }', 'if i <= out.len() { out[i] as i64 } else { 0 }', 'Samsung 32773 predictor past the image'),
+        @('jpeg_lines', 'return Ok(32768);', 'return Ok(32769);', 'lossless JPEG difference past 32768'),
+        @('jpeg_lines', 'if n == 0 || stride < n {', 'if n == 0 {', 'lossless JPEG rows narrower than a pixel'),
+        @('jpeg_lines', 'out[i - stride]', 'out[i + stride]', 'subsampled JPEG prediction from below'),
+        @('jpeg_lines', 'let k = col % n;', 'let k = col % (n + 1);', 'subsampled JPEG component past its tables'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

@@ -1,0 +1,230 @@
+//! Lossless JPEG's line loops, checked by tools/verus: every Huffman-coded difference lies in
+//! (-32768, 32768], as `tiles::reconstruct_row` requires, and the subsampled scans' predictors
+//! read only samples inside the image.
+// Verus takes neither range patterns nor `?`; it reads plain comparisons and matches.
+#![allow(clippy::manual_range_contains, clippy::question_mark)]
+
+use super::huffman::{Bits, Huffman};
+use super::tiles;
+#[allow(unused_imports)]
+use vstd::arithmetic::div_mod::*;
+#[allow(unused_imports)]
+use vstd::arithmetic::power2::*;
+#[allow(unused_imports)]
+use vstd::bits::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// Why a difference could not be decoded.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// A code the table lacks.
+    Code,
+    /// A category past 16.
+    Category(u8),
+}
+
+/// One Huffman-coded difference, as T.81 Annex H codes it, or with DNG 1.0's 16 bits after
+/// the 32768 difference.
+pub fn difference(table: &Huffman, bits: &mut Bits, dng_1_0: bool) -> (r: Result<i32, Fault>)
+    requires
+        table.wf(),
+        old(bits).inv(),
+    ensures
+        final(bits).inv(),
+        r matches Ok(d) ==> -32768 < d <= 32768,
+{
+    let symbol = match table.decode_symbol(bits) {
+        Some(s) => s,
+        None => return Err(Fault::Code),
+    };
+    if symbol == 0 {
+        return Ok(0);
+    }
+    if symbol == 16 {
+        if dng_1_0 {
+            bits.take(16);
+        }
+        return Ok(32768);
+    }
+    if symbol > 15 {
+        return Err(Fault::Category(symbol));
+    }
+    let s = symbol as u32;
+    let v = bits.take(s);
+    proof {
+        lemma_pow2_pos(s as nat);
+        if s < 15 {
+            lemma_pow2_strictly_increases(s as nat, 15);
+        }
+        lemma2_to64();
+        assert(1 <= (1u32 << s) <= 32768 && (1u32 << ((s - 1) as u32)) <= 16384) by (bit_vector)
+            requires 1 <= s <= 15;
+    }
+    let v = v as i32;
+    if (v as u32) < (1u32 << (s - 1)) {
+        Ok(v - (1u32 << s) as i32 + 1)
+    } else {
+        Ok(v)
+    }
+}
+
+/// Decode the rows of `out` from one restart interval (or the whole scan), component `k` of
+/// a pixel from `tables[k % n]`: its first row is predicted as a scan's first row is.
+pub fn rows(
+    bits: &mut Bits,
+    tables: &[&Huffman],
+    out: &mut [u16],
+    stride: usize,
+    predictor: u8,
+    initial: u16,
+    dng_1_0: bool,
+) -> (r: Result<(), Fault>)
+    requires
+        old(bits).inv(),
+        forall|i: int| 0 <= i < tables.len() ==> (#[trigger] tables[i]).wf(),
+    ensures
+        final(bits).inv(),
+        final(out).len() == old(out).len(),
+{
+    let n = tables.len();
+    // An image without columns has no rows to decode.
+    if n == 0 || stride < n {
+        return Ok(());
+    }
+    let mut diffs: Vec<i32> = Vec::with_capacity(stride);
+    while diffs.len() < stride
+        invariant
+            diffs.len() <= stride,
+            forall|k: int| 0 <= k < diffs.len() ==> -32768 < #[trigger] diffs[k] <= 32768,
+        decreases stride - diffs.len(),
+    {
+        diffs.push(0);
+    }
+    let count = out.len() / stride;
+    let mut row: usize = 0;
+    while row < count
+        invariant
+            bits.inv(),
+            forall|i: int| 0 <= i < tables.len() ==> (#[trigger] tables[i]).wf(),
+            1 <= n <= stride,
+            n == tables.len(),
+            diffs.len() == stride,
+            forall|k: int| 0 <= k < stride ==> -32768 < #[trigger] diffs[k] <= 32768,
+            out.len() == old(out).len(),
+            count == out.len() / stride,
+        decreases count - row,
+    {
+        let mut k: usize = 0;
+        while k < stride
+            invariant
+                bits.inv(),
+                forall|i: int| 0 <= i < tables.len() ==> (#[trigger] tables[i]).wf(),
+                1 <= n <= stride,
+                n == tables.len(),
+                diffs.len() == stride,
+                forall|j: int| 0 <= j < stride ==> -32768 < #[trigger] diffs[j] <= 32768,
+                out.len() == old(out).len(),
+            decreases stride - k,
+        {
+            let d = match difference(tables[k % n], bits, dng_1_0) {
+                Ok(d) => d,
+                Err(e) => return Err(e),
+            };
+            diffs.set(k, d);
+            k += 1;
+        }
+        proof {
+            lemma_fundamental_div_mod(out.len() as int, stride as int);
+            assert((row + 1) * stride <= out.len()) by (nonlinear_arith)
+                requires row < count, count == out.len() / stride, stride > 0,
+                    out.len() == stride * (out.len() / stride) + out.len() % stride,
+                    out.len() % stride >= 0;
+        }
+        tiles::reconstruct_row(out, row, stride, n, predictor, initial, diffs.as_slice());
+        row += 1;
+    }
+    Ok(())
+}
+
+/// Decode a subsampled scan predicted from the left (predictor 1): each MCU is `luma` luma
+/// samples (2 x 1 or 2 x 2, in raster order) then one of each chroma, the luma predicted as
+/// Canon has it (from the luma sample before) or, `sony`, as T.81 does but a row's first from
+/// the MCU above; chroma from the previous MCU's, a row's first from the one above, and the
+/// very first sample of each from `initial`.
+pub fn sampled(
+    bits: &mut Bits,
+    tables: &[&Huffman],
+    out: &mut [u16],
+    stride: usize,
+    luma: usize,
+    sony: bool,
+    initial: u16,
+) -> (r: Result<(), Fault>)
+    requires
+        old(bits).inv(),
+        forall|i: int| 0 <= i < tables.len() ==> (#[trigger] tables[i]).wf(),
+        1 <= luma <= tables.len(),
+    ensures
+        final(bits).inv(),
+        final(out).len() == old(out).len(),
+{
+    let n = tables.len();
+    // An image without columns has no samples to decode.
+    if stride == 0 {
+        return Ok(());
+    }
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant
+            bits.inv(),
+            forall|j: int| 0 <= j < tables.len() ==> (#[trigger] tables[j]).wf(),
+            1 <= luma <= n,
+            n == tables.len(),
+            stride > 0,
+            out.len() == old(out).len(),
+        decreases out.len() - i,
+    {
+        let row = i / stride;
+        let col = i % stride;
+        let k = col % n;
+        proof {
+            lemma_fundamental_div_mod(i as int, stride as int);
+            lemma_mod_bound(i as int, stride as int);
+            lemma_mod_bound(col as int, n as int);
+            lemma_fundamental_div_mod(col as int, n as int);
+            assert(col <= i && k <= col && (row > 0 ==> i >= stride)) by (nonlinear_arith)
+                requires i == stride * row + col, 0 <= col < stride, col == n * (col / n) + k,
+                    0 <= k < n, row == i / stride, stride > 0, n > 0;
+        }
+        let first = col < n;
+        let diff = match difference(tables[k], bits, false) {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        let (dx, dy) = (k % 2, k / 2);
+        let predicted = if k >= luma && !first {
+            out[i - n]
+        } else if !sony && k > 0 && k < luma {
+            out[i - 1]
+        } else if !sony && k == 0 && !first {
+            out[i - n + luma - 1]
+        } else if sony && k < luma && dx == 1 {
+            out[i - 1]
+        } else if sony && k < luma && !first {
+            out[i - n + 1]
+        } else if sony && k < luma && dy == 1 {
+            out[i - 2]
+        } else if row > 0 {
+            out[i - stride]
+        } else {
+            initial
+        };
+        out[i] = (predicted as i32 + diff) as u16;
+        i += 1;
+    }
+    Ok(())
+}
+
+} // verus!
