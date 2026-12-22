@@ -2,6 +2,9 @@
 //! image is described by Panasonic's tags in IFD0, and coded by one of several generations
 //! of Panasonic's compressor (tag 0x2d).
 
+use crate::nikon::Bits as Bits8;
+use crate::{Error, Result};
+
 /// The bit reader of Panasonic's 2007-2017 compressor: the data is cut into 16 KiB blocks,
 /// each stored with its two parts swapped at `split`, and read as one little-endian
 /// bitstream addressed backwards from the block's end, in 16-byte groups read forwards.
@@ -183,6 +186,127 @@ pub(crate) fn decode_v6(data: &[u8], width: usize, height: usize, bits: u32) -> 
     out.iter()
         .map(|&v| v.saturating_sub(15).min(0xffff) as u16)
         .collect()
+}
+
+/// The Huffman code of Panasonic's 2021 compressor (tag 0x40): a little-endian count, then a
+/// `(length, code)` pair per symbol, as a lookup by the next 16 bits giving `(length, symbol)`.
+fn v8_codes(table: &[u8]) -> Result<Vec<(u32, u32)>> {
+    let bad = || Error::from("Panasonic raw format 8 has a malformed Huffman table");
+    let word = |i: usize| {
+        table
+            .get(i..i + 2)
+            .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    let n = word(0).ok_or_else(bad)? as usize;
+    // A symbol is a difference's bit count, so no more than 17 (0 to 16 bits).
+    if n == 0 || n > 17 {
+        return Err(bad());
+    }
+    let mut codes = Vec::with_capacity(n);
+    for symbol in 0..n {
+        let (len, code) = (
+            word(2 + 4 * symbol).ok_or_else(bad)?,
+            word(4 + 4 * symbol).ok_or_else(bad)?,
+        );
+        if !(1..=16).contains(&len) || code >> len != 0 {
+            return Err(bad());
+        }
+        codes.push((len, code, symbol as u32));
+    }
+    // The 14-bit cameras' table is not prefix free: (8, 0xff) begins both 12-bit codes,
+    // which read bit by bit can never be reached. Writing the longest codes first lets the
+    // shorter ones win, as they do there.
+    codes.sort_by_key(|&(len, _, _)| std::cmp::Reverse(len));
+    let mut lut = vec![(0, 0); 1 << 16];
+    for (len, code, symbol) in codes {
+        let first = (code << (16 - len)) as usize;
+        lut[first..first + (1 << (16 - len))].fill((len, symbol));
+    }
+    Ok(lut)
+}
+
+/// A tag's array: a little-endian count, then that many words of `N` bytes.
+fn v8_array<const N: usize>(tag: &[u8]) -> Option<Vec<usize>> {
+    let n = usize::from(u16::from_le_bytes([*tag.first()?, *tag.get(1)?]));
+    let words = tag.get(2..2 + n * N)?.as_chunks::<N>().0;
+    Some(
+        words
+            .iter()
+            .map(|w| w.iter().rev().fold(0, |v, &b| v << 8 | usize::from(b)))
+            .collect(),
+    )
+}
+
+/// Decode Panasonic's 2021 compressor (RawFormat 8), worked out from LibRaw's output: the
+/// image is cut into full-height strips side by side (tags 0x44, 0x46-0x48: offsets, lengths
+/// in bits, widths, heights). Each strip is coded two rows at a time, column by column, the
+/// top sample first; a sample is the one two columns left in its row plus a JPEG-style
+/// difference whose bit count is Huffman coded (tag 0x40), and the first two of each row
+/// start from the samples two rows up. Bits are read least significant first within bytes.
+pub(crate) fn decode_v8<'a>(
+    file: &'a [u8],
+    tag: impl Fn(u16) -> Result<&'a [u8]>,
+    width: usize,
+    height: usize,
+) -> Result<Vec<u16>> {
+    let lut = v8_codes(tag(0x40)?)?;
+    let bad = || Error::from("Panasonic raw format 8 has malformed strips");
+    let [offsets, lengths] = [0x44, 0x46].map(|t| tag(t).map(v8_array::<4>));
+    let [widths, heights] = [0x47, 0x48].map(|t| tag(t).map(v8_array::<2>));
+    let (offsets, lengths, widths, heights) = (
+        offsets?.ok_or_else(bad)?,
+        lengths?.ok_or_else(bad)?,
+        widths?.ok_or_else(bad)?,
+        heights?.ok_or_else(bad)?,
+    );
+    let n = offsets.len();
+    if [lengths.len(), widths.len(), heights.len()] != [n; 3]
+        || widths.iter().sum::<usize>() != width
+        || heights.iter().any(|&h| h != height)
+        || widths.iter().any(|&w| w < 2 || !w.is_multiple_of(2))
+        || !height.is_multiple_of(2)
+    {
+        return Err(bad());
+    }
+    let mut out = vec![0u16; width * height];
+    let mut left = 0;
+    for k in 0..n {
+        let data = file
+            .get(offsets[k]..)
+            .and_then(|d| d.get(..lengths[k].div_ceil(8)))
+            .ok_or("Panasonic raw data lies outside the file")?;
+        let reversed: Vec<u8> = data.iter().map(|b| b.reverse_bits()).collect();
+        let mut bits = Bits8::new(&reversed);
+        for y0 in (0..height).step_by(2) {
+            let mut pred = [[0i32; 2]; 2];
+            if y0 > 0 {
+                for (dy, p) in pred.iter_mut().enumerate() {
+                    let row = (y0 - 2 + dy) * width + left;
+                    *p = [i32::from(out[row]), i32::from(out[row + 1])];
+                }
+            }
+            for x in 0..widths[k] {
+                for (dy, p) in pred.iter_mut().enumerate() {
+                    let (len, s) = lut[usize::from(bits.peek16())];
+                    if len == 0 {
+                        return Err("Panasonic raw format 8 data is corrupt".into());
+                    }
+                    bits.consume(len);
+                    let mut v = bits.take(s) as i32;
+                    if s > 0 && v >> (s - 1) == 0 {
+                        v -= (1 << s) - 1;
+                    }
+                    p[x & 1] += v;
+                    out[(y0 + dy) * width + left + x] = p[x & 1].clamp(0, 0xffff) as u16;
+                }
+            }
+        }
+        if bits.overran() {
+            return Err("Panasonic raw data ends early".into());
+        }
+        left += widths[k];
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -384,6 +508,241 @@ mod tests {
         assert_that!(
             decode_packed(&stored, w, h, bits, split, aligned),
             eq(&samples)
+        );
+    }
+
+    /// The table of Panasonic's 14-bit cameras, as `(length, code)` per symbol.
+    const V8_TABLE: [(u16, u16); 17] = [
+        (6, 62),
+        (7, 126),
+        (6, 61),
+        (5, 28),
+        (4, 12),
+        (3, 4),
+        (3, 2),
+        (2, 0),
+        (3, 3),
+        (3, 5),
+        (4, 13),
+        (5, 29),
+        (6, 60),
+        (8, 254),
+        (8, 255),
+        (12, 4094),
+        (12, 4095),
+    ];
+
+    fn v8_table(table: &[(u16, u16)]) -> Vec<u8> {
+        let mut out = (table.len() as u16).to_le_bytes().to_vec();
+        for &(len, code) in table {
+            out.extend(len.to_le_bytes());
+            out.extend(code.to_le_bytes());
+        }
+        out
+    }
+
+    /// A format 8 file: its tags and data, coded from `samples` (`width` wide) in strips of
+    /// `widths`, the inverse of [`decode_v8`].
+    fn v8_file(samples: &[u16], width: usize, widths: &[usize]) -> (Vec<u8>, Vec<(u16, Vec<u8>)>) {
+        let height = samples.len() / width;
+        let mut file = vec![0u8; 8];
+        let (mut offsets, mut lengths) = (Vec::new(), Vec::new());
+        let mut left = 0;
+        for &w in widths {
+            let mut bits: Vec<bool> = Vec::new();
+            let mut put = |n: u32, v: u32| bits.extend((0..n).rev().map(|i| v >> i & 1 == 1));
+            for y0 in (0..height).step_by(2) {
+                let mut pred = [[0i32; 2]; 2];
+                if y0 > 0 {
+                    for (dy, p) in pred.iter_mut().enumerate() {
+                        let row = (y0 - 2 + dy) * width + left;
+                        *p = [i32::from(samples[row]), i32::from(samples[row + 1])];
+                    }
+                }
+                for x in 0..w {
+                    for (dy, p) in pred.iter_mut().enumerate() {
+                        let v = i32::from(samples[(y0 + dy) * width + left + x]);
+                        let d = v - p[x & 1];
+                        p[x & 1] = v;
+                        let s = 32 - d.unsigned_abs().leading_zeros();
+                        let (len, code) = V8_TABLE[s as usize];
+                        put(u32::from(len), u32::from(code));
+                        put(
+                            s,
+                            if d < 0 {
+                                (d + (1 << s) - 1) as u32
+                            } else {
+                                d as u32
+                            },
+                        );
+                    }
+                }
+            }
+            offsets.push(file.len() as u32);
+            lengths.push(bits.len() as u32);
+            // Least significant bit first within each byte.
+            file.extend(bits.chunks(8).map(|b| {
+                b.iter()
+                    .enumerate()
+                    .fold(0u8, |a, (i, &on)| a | u8::from(on) << i)
+            }));
+            left += w;
+        }
+        let array = |words: Vec<Vec<u8>>| {
+            let mut out = (words.len() as u16).to_le_bytes().to_vec();
+            out.extend(words.concat());
+            out
+        };
+        let tags = vec![
+            (0x40, v8_table(&V8_TABLE)),
+            (
+                0x44,
+                array(offsets.iter().map(|o| o.to_le_bytes().to_vec()).collect()),
+            ),
+            (
+                0x46,
+                array(lengths.iter().map(|o| o.to_le_bytes().to_vec()).collect()),
+            ),
+            (
+                0x47,
+                array(
+                    widths
+                        .iter()
+                        .map(|&w| (w as u16).to_le_bytes().to_vec())
+                        .collect(),
+                ),
+            ),
+            (
+                0x48,
+                array(
+                    widths
+                        .iter()
+                        .map(|_| (height as u16).to_le_bytes().to_vec())
+                        .collect(),
+                ),
+            ),
+        ];
+        (file, tags)
+    }
+
+    fn v8_decode(
+        file: &[u8],
+        tags: &[(u16, Vec<u8>)],
+        width: usize,
+        height: usize,
+    ) -> crate::Result<Vec<u16>> {
+        decode_v8(
+            file,
+            |t| {
+                tags.iter()
+                    .find(|(k, _)| *k == t)
+                    .map(|(_, v)| v.as_slice())
+                    .ok_or_else(|| "missing".into())
+            },
+            width,
+            height,
+        )
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn format_8_strips_decode_what_was_coded(
+            halves in proptest::collection::vec(1usize..7, 1..4),
+            pairs in 1usize..4,
+            seed in proptest::prelude::any::<u64>(),
+        ) {
+            let widths: Vec<usize> = halves.iter().map(|h| h * 2).collect();
+            let (width, height) = (widths.iter().sum::<usize>(), pairs * 2);
+            // Smooth runs and 14-bit jumps, so every symbol up to 14 bits is used.
+            let samples: Vec<u16> = (0..width * height as u64 as usize)
+                .map(|i| {
+                    let r = seed.wrapping_add(i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+                    (if r % 3 == 0 { r % 16384 } else { 8000 + r % 37 }) as u16
+                })
+                .collect();
+            let (file, tags) = v8_file(&samples, width, &widths);
+            proptest::prop_assert_eq!(v8_decode(&file, &tags, width, height).unwrap(), samples);
+        }
+    }
+
+    #[gtest]
+    fn a_format_8_code_that_another_begins_shadows_it() {
+        let lut = v8_codes(&v8_table(&V8_TABLE)).unwrap();
+        // (8, 0xff) begins both 12-bit codes, so a read of twelve ones finds it, not them.
+        expect_that!(lut[0xfff0], eq((8, 14)));
+        expect_that!(lut[0xff00], eq((8, 14)));
+        expect_that!(lut[0x0000], eq((2, 7)));
+        expect_that!(lut.iter().any(|&(len, _)| len == 12), eq(false));
+    }
+
+    #[rstest::rstest]
+    #[case::too_many_symbols(v8_table(&[(4, 1); 18]))]
+    #[case::no_symbols(v8_table(&[]))]
+    #[case::zero_length(v8_table(&[(0, 0), (1, 1)]))]
+    #[case::code_too_long_for_its_length(v8_table(&[(2, 4), (1, 0)]))]
+    #[case::cut(v8_table(&V8_TABLE)[..20].to_vec())]
+    fn malformed_format_8_tables_are_refused(#[case] table: Vec<u8>) {
+        assert_that!(
+            v8_codes(&table).unwrap_err().to_string(),
+            contains_substring("malformed Huffman table")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::widths_short_of_the_image(14, 4, "malformed strips")]
+    #[case::odd_height(10, 3, "malformed strips")]
+    fn format_8_strips_must_tile_the_image(
+        #[case] width: usize,
+        #[case] height: usize,
+        #[case] error: &str,
+    ) {
+        let samples = vec![9u16; 10 * 4];
+        let (file, tags) = v8_file(&samples, 10, &[6, 4]);
+        assert_that!(
+            v8_decode(&file, &tags, width, height)
+                .unwrap_err()
+                .to_string(),
+            contains_substring(error)
+        );
+    }
+
+    #[gtest]
+    fn format_8_data_cut_short_is_refused() {
+        let samples: Vec<u16> = (0..10 * 4).map(|i| (i * 977 % 16384) as u16).collect();
+        let (file, mut tags) = v8_file(&samples, 10, &[6, 4]);
+        // The last strip claims more bits than the file holds...
+        let lengths = &mut tags.iter_mut().find(|(k, _)| *k == 0x46).unwrap().1;
+        lengths[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+        expect_that!(
+            v8_decode(&file, &tags, 10, 4).unwrap_err().to_string(),
+            contains_substring("outside the file")
+        );
+        // ...or the data stops before its strip's samples do.
+        let (mut file, tags) = v8_file(&samples, 10, &[6, 4]);
+        let cut = file.len() - 4;
+        file.truncate(cut);
+        let lengths =
+            (cut - 8 - usize::from(u16::from_le_bytes([tags[2].1[2], tags[2].1[3]])).div_ceil(8))
+                * 8;
+        let mut tags = tags;
+        tags[2].1[6..10].copy_from_slice(&(lengths as u32).to_le_bytes());
+        expect_that!(
+            v8_decode(&file, &tags, 10, 4).unwrap_err().to_string(),
+            contains_substring("ends early")
+        );
+    }
+
+    #[gtest]
+    fn a_format_8_code_outside_the_table_is_refused() {
+        let (_, mut tags) = v8_file(&[9; 4], 2, &[2]);
+        // Codes 0 and 10 only: a run of ones matches neither.
+        tags[0].1 = v8_table(&[(1, 0), (2, 2)]);
+        let file = [0xffu8; 16];
+        tags[1].1 = [1u16.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec()].concat();
+        tags[2].1 = [1u16.to_le_bytes().to_vec(), 128u32.to_le_bytes().to_vec()].concat();
+        expect_that!(
+            v8_decode(&file, &tags, 2, 2).unwrap_err().to_string(),
+            contains_substring("corrupt")
         );
     }
 }

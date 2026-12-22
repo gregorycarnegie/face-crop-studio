@@ -1603,6 +1603,15 @@ fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Re
             }
             panasonic::decode_packed(data, w, h, bits, 0, false)
         }
+        (8, _) => panasonic::decode_v8(
+            tiff.bytes,
+            |t| {
+                tiff.bytes_of(ifd0, t)?
+                    .ok_or_else(|| format!("Panasonic raw format 8 lacks tag {t:#x}").into())
+            },
+            w,
+            h,
+        )?,
         (f, _) => return Err(format!("Panasonic raw format {f} is not supported yet").into()),
     };
     let [top, left, bottom, right] = PANA_BORDERS.map(|t| tiff.uint_or(ifd0, t, 0).unwrap_or(0));
