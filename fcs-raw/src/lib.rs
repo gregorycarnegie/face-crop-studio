@@ -24,7 +24,9 @@ mod fuji;
 mod geometry;
 mod huffman;
 mod jpeg;
+mod minolta;
 mod nikon;
+mod olympus;
 mod packed;
 mod panasonic;
 mod sony;
@@ -33,6 +35,7 @@ mod tiff_reads;
 mod tiles;
 
 pub use color::HueSatMap;
+pub use demosaic::Cfa;
 pub use develop::Rgb8;
 pub use dng::{Black, MAX_PIXELS, Raw};
 pub use geometry::Rect;
@@ -49,6 +52,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         dng::decode_within(bytes, max_pixels)
     } else if fuji::is_raf(bytes) {
         fuji::decode_within(bytes, max_pixels)
+    } else if minolta::is_mrw(bytes) {
+        minolta::decode_within(bytes, max_pixels)
     } else {
         camera::decode_within(bytes, max_pixels)
     }

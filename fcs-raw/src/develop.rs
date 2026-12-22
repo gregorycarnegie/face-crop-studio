@@ -44,9 +44,12 @@ impl Raw {
             Some(cfa) => {
                 let plane: Vec<f32> = (0..ah)
                     .flat_map(|y| (0..aw).map(move |x| (y, x)))
-                    .map(|(y, x)| level(y, x, 0, mul[cfa[(y & 1) * 2 + (x & 1)] as usize]))
+                    .map(|(y, x)| level(y, x, 0, mul[usize::from(cfa.at(y, x))]))
                     .collect();
-                demosaic::malvar(&plane, aw, ah, cfa)
+                match cfa.as_bayer() {
+                    Some(bayer) => demosaic::malvar(&plane, aw, ah, bayer),
+                    None => demosaic::by_difference(&plane, aw, ah, &cfa),
+                }
             }
             None if cpp == 3 => (0..ah)
                 .flat_map(|y| (0..aw * 3).map(move |i| (y, i)))
@@ -149,7 +152,7 @@ mod tests {
             height,
             cpp,
             data,
-            cfa,
+            cfa: cfa.map(crate::Cfa::bayer),
             active_area: (0, 0, width as u32, height as u32),
             crop: (0, 0, width as u32, height as u32),
             black: Black {

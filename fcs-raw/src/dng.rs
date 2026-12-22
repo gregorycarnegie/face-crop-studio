@@ -2,6 +2,7 @@
 //! tags needed to develop them. Every read and size is checked: the file is untrusted.
 
 use crate::color::{self, HueSatMap, IDENTITY};
+use crate::demosaic::Cfa;
 use crate::geometry::{self, Rect};
 use crate::tiff::{Ifd, Tiff};
 use crate::{Result, jpeg, packed, tiles};
@@ -78,9 +79,9 @@ pub struct Raw {
     pub cpp: usize,
     /// The samples, row by row and interleaved, with any linearization table applied.
     pub data: Vec<u16>,
-    /// The 2x2 colour filter (0 red, 1 green, 2 blue) row by row from the active area's
-    /// top-left corner; `None` for linear RGB or monochrome.
-    pub cfa: Option<[u8; 4]>,
+    /// The colour filter, from the active area's top-left corner; `None` for linear RGB
+    /// or monochrome.
+    pub cfa: Option<Cfa>,
     /// The sensor's active area, in stored pixels.
     pub active_area: Rect,
     /// The default crop, inside the active area and relative to its corner.
@@ -220,7 +221,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     let crop = default_crop(&tiff, &raw, area)?;
     let cfa = if photometric == CFA {
-        Some(cfa_pattern(&tiff, &raw)?)
+        Some(Cfa::bayer(cfa_pattern(&tiff, &raw)?))
     } else {
         None
     };
@@ -1036,7 +1037,7 @@ mod tests {
         let raw = decode(&bytes).unwrap();
         assert_that!((raw.width, raw.height, raw.cpp), eq((6, 4, 1)));
         assert_that!(raw.data, eq(&samples));
-        assert_that!(raw.cfa, some(eq([0, 1, 1, 2])));
+        assert_that!(raw.cfa, some(eq(Cfa::bayer([0, 1, 1, 2]))));
         assert_that!(raw.white, each(eq(((1u32 << bits) - 1) as f32)));
     }
 
@@ -1790,7 +1791,7 @@ mod tests {
             vec![Field(CFA_PATTERN, 1, pattern.map(u32::from).to_vec())],
         );
         match decode(&bytes) {
-            Ok(raw) => assert_that!((bayer, raw.cfa), eq((true, Some(pattern)))),
+            Ok(raw) => assert_that!((bayer, raw.cfa), eq((true, Some(Cfa::bayer(pattern))))),
             Err(e) => {
                 assert!(!bayer, "{pattern:?}: {e}");
                 assert_that!(e.to_string(), contains_substring("not a Bayer"));

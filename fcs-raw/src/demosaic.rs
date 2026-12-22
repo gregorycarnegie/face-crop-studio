@@ -2,6 +2,140 @@
 //! demosaicing of Bayer-patterned color images" (ICASSP 2004): bilinear interpolation
 //! corrected by the gradient of the colour that was sampled. Fixed 5x5 linear filters, so
 //! it vectorises well; edges reflect the image, keeping the filter pattern in step.
+//!
+//! Other patterns (X-Trans) are demosaiced by colour difference: green from its nearest
+//! samples, then red and blue as green plus the nearby difference from green.
+
+/// A colour filter's repeating pattern (0 red, 1 green, 2 blue), row by row from the
+/// active area's top-left corner: 2x2 for Bayer sensors, 6x6 for X-Trans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cfa {
+    width: usize,
+    height: usize,
+    colours: [u8; 36],
+}
+
+impl Cfa {
+    /// A 2x2 pattern; colours past blue are taken as blue.
+    pub fn bayer(colours: [u8; 4]) -> Self {
+        let mut c = [0; 36];
+        for (o, v) in c.iter_mut().zip(colours) {
+            *o = v.min(2);
+        }
+        Cfa {
+            width: 2,
+            height: 2,
+            colours: c,
+        }
+    }
+
+    /// A pattern of up to 6x6, or `None` if the colours do not fill it or one is not red,
+    /// green or blue.
+    pub fn new(width: usize, height: usize, colours: &[u8]) -> Option<Self> {
+        if !(1..=6).contains(&width)
+            || !(1..=6).contains(&height)
+            || colours.len() != width * height
+            || colours.iter().any(|&c| c > 2)
+        {
+            return None;
+        }
+        let mut c = [0; 36];
+        c[..colours.len()].copy_from_slice(colours);
+        Some(Cfa {
+            width,
+            height,
+            colours: c,
+        })
+    }
+
+    /// The colour at row `y`, column `x` of the active area.
+    pub fn at(&self, y: usize, x: usize) -> u8 {
+        self.colours[y % self.height * self.width + x % self.width]
+    }
+
+    /// The pattern's width and height.
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// The four colours of a 2x2 pattern.
+    pub fn as_bayer(&self) -> Option<[u8; 4]> {
+        (self.size() == (2, 2)).then(|| [0, 1, 2, 3].map(|i| self.colours[i]))
+    }
+
+    /// The pattern with red and blue exchanged.
+    pub(crate) fn swapped(&self) -> Self {
+        let mut out = *self;
+        for c in &mut out.colours[..self.width * self.height] {
+            *c = 2 - *c;
+        }
+        out
+    }
+}
+
+/// Demosaic `plane` under any pattern by colour difference, into interleaved RGB clamped
+/// to [0, 1]: green from the green samples around each pixel (orthogonal ones counting
+/// twice as much as diagonal ones, the next ring out if there are none), then red and blue
+/// as green plus the difference from green at that colour's samples within two pixels,
+/// nearer ones counting more.
+pub fn by_difference(plane: &[f32], width: usize, height: usize, cfa: &Cfa) -> Vec<f32> {
+    let colour = |y: usize, x: usize| cfa.at(y, x);
+    let mean =
+        |y: usize, x: usize, radius: isize, want: u8, value: &dyn Fn(usize, usize) -> f32| {
+            let (mut sum, mut weight) = (0.0f32, 0.0f32);
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    let (yy, xx) = (y as isize + dy, x as isize + dx);
+                    if (dy, dx) == (0, 0) || yy < 0 || xx < 0 {
+                        continue;
+                    }
+                    let (yy, xx) = (yy as usize, xx as usize);
+                    if yy >= height || xx >= width || colour(yy, xx) != want {
+                        continue;
+                    }
+                    let w = 1.0 / (dy * dy + dx * dx) as f32;
+                    sum += w * value(yy, xx);
+                    weight += w;
+                }
+            }
+            (weight > 0.0).then(|| sum / weight)
+        };
+    let sample = |y: usize, x: usize| plane[y * width + x];
+    let mut green = vec![0.0f32; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            green[y * width + x] = if colour(y, x) == 1 {
+                sample(y, x)
+            } else {
+                mean(y, x, 1, 1, &sample)
+                    .or_else(|| mean(y, x, 2, 1, &sample))
+                    .unwrap_or(sample(y, x))
+            };
+        }
+    }
+    let difference = |y: usize, x: usize| sample(y, x) - green[y * width + x];
+    let mut out = vec![0.0f32; width * height * 3];
+    for y in 0..height {
+        for x in 0..width {
+            let g = green[y * width + x];
+            let own = colour(y, x);
+            let mut rgb = [0.0f32, g, 0.0];
+            for c in [0u8, 2] {
+                rgb[usize::from(c)] = if own == c {
+                    sample(y, x)
+                } else {
+                    g + mean(y, x, 2, c, &difference)
+                        .or_else(|| mean(y, x, 3, c, &difference))
+                        .unwrap_or(0.0)
+                };
+            }
+            for (o, v) in out[(y * width + x) * 3..][..3].iter_mut().zip(rgb) {
+                *o = v.clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
 
 /// Demosaic `plane` (`width` x `height`, values in [0, 1]) under the 2x2 filter `cfa`
 /// (0 red, 1 green, 2 blue, row by row) into interleaved RGB clamped to [0, 1].
@@ -87,6 +221,62 @@ mod tests {
     use rstest::rstest;
 
     const PATTERNS: [[u8; 4]; 4] = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]];
+
+    /// Fujifilm's X-Trans pattern.
+    const XTRANS: [u8; 36] = [
+        1, 1, 0, 1, 1, 2, 1, 1, 2, 1, 1, 0, 2, 0, 1, 0, 2, 1, 1, 1, 2, 1, 1, 0, 1, 1, 0, 1, 1, 2,
+        0, 2, 1, 2, 0, 1,
+    ];
+
+    #[gtest]
+    fn patterns_wrap_and_refuse_what_is_not_a_filter() {
+        let x = Cfa::new(6, 6, &XTRANS).unwrap();
+        expect_that!(x.at(7, 8), eq(x.at(1, 2)));
+        expect_that!(x.as_bayer(), none());
+        expect_that!(Cfa::bayer([0, 1, 1, 2]).as_bayer(), some(eq([0, 1, 1, 2])));
+        expect_that!(
+            Cfa::bayer([0, 1, 1, 2]).swapped(),
+            eq(Cfa::bayer([2, 1, 1, 0]))
+        );
+        expect_that!(Cfa::new(6, 6, &XTRANS[..35]), none());
+        expect_that!(Cfa::new(2, 2, &[0, 1, 3, 2]), none());
+        expect_that!(Cfa::new(7, 1, &[1; 7]), none());
+    }
+
+    proptest! {
+        #[test]
+        fn a_flat_colour_survives_any_pattern(
+            rgb in [0.05f32..0.95, 0.05f32..0.95, 0.05f32..0.95],
+            bayer in any::<bool>(),
+        ) {
+            let cfa = if bayer { Cfa::bayer([1, 0, 2, 1]) } else { Cfa::new(6, 6, &XTRANS).unwrap() };
+            let (w, h) = (13, 11);
+            let plane: Vec<f32> = (0..w * h).map(|i| rgb[usize::from(cfa.at(i / w, i % w))]).collect();
+            let out = by_difference(&plane, w, h, &cfa);
+            for px in out.chunks(3) {
+                for c in 0..3 {
+                    prop_assert!((px[c] - rgb[c]).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[gtest]
+    fn a_gradient_stays_a_gradient_under_x_trans() {
+        // Grey ramping left to right: every channel follows it to within a step.
+        let cfa = Cfa::new(6, 6, &XTRANS).unwrap();
+        let (w, h) = (24, 12);
+        let plane: Vec<f32> = (0..w * h).map(|i| (i % w) as f32 / w as f32).collect();
+        let out = by_difference(&plane, w, h, &cfa);
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                for c in 0..3 {
+                    let v = out[(y * w + x) * 3 + c];
+                    expect_that!((v - x as f32 / w as f32).abs(), lt(1.0 / w as f32));
+                }
+            }
+        }
+    }
 
     /// A flat colour mosaicked under `cfa`.
     fn mosaic(rgb: [f32; 3], width: usize, height: usize, cfa: [u8; 4]) -> Vec<f32> {

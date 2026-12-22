@@ -5,13 +5,16 @@
 
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
-use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, nikon, packed, panasonic, sony};
+use crate::{
+    Black, Cfa, Raw, Rect, Result, fit, geometry, jpeg, nikon, olympus, packed, panasonic, sony,
+};
 
 const IMAGE_WIDTH: u16 = 256;
 const IMAGE_LENGTH: u16 = 257;
 const BITS_PER_SAMPLE: u16 = 258;
 const COMPRESSION: u16 = 259;
 const PHOTOMETRIC: u16 = 262;
+const SAMPLES_PER_PIXEL: u16 = 277;
 const MAKE: u16 = 271;
 const STRIP_OFFSETS: u16 = 273;
 const ORIENTATION: u16 = 274;
@@ -49,7 +52,7 @@ pub(crate) struct Image {
     pub height: usize,
     pub data: Vec<u16>,
     /// The filter from the file's metadata, when it says.
-    pub cfa: Option<[u8; 4]>,
+    pub cfa: Option<Cfa>,
     /// The filter the metadata suggests but that is not trusted over the preview fit.
     pub hint: Option<[u8; 4]>,
     pub area: Rect,
@@ -136,7 +139,9 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .filter(|ifd| {
             let bits = tiff.uint_or(ifd, BITS_PER_SAMPLE, 0).unwrap_or(0);
             let photometric = tiff.uint_or(ifd, PHOTOMETRIC, 0).unwrap_or(0);
-            photometric == CFA || (bits > 8 && photometric != 2 && photometric != 6)
+            // Old Olympus raws say RGB but hold one sample a pixel.
+            let rgb = photometric == 2 && tiff.uint_or(ifd, SAMPLES_PER_PIXEL, 3).unwrap_or(3) != 1;
+            photometric == CFA || (bits > 8 && !rgb && photometric != 6)
         })
         .max_by_key(|ifd| {
             let (w, h) = size(ifd);
@@ -158,7 +163,29 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     let bits = tiff.uint_or(raw, BITS_PER_SAMPLE, 16)?;
     let compression = tiff.uint_or(raw, COMPRESSION, UNCOMPRESSED)?;
     let data = match compression {
-        UNCOMPRESSED => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
+        // Older Olympus raws ("IIRS") hold the even rows, then the odd, from the first strip
+        // on: their strip byte counts cover only part of it.
+        UNCOMPRESSED if make.starts_with("OLYMPUS") && tiff.bytes.get(2..4) == Some(b"RS") => {
+            let at = tiff.uint(raw, STRIP_OFFSETS)? as usize;
+            olympus::fields(tiff.bytes.get(at..).unwrap_or_default(), w, h)?
+        }
+        // Olympus marks its compressed strips uncompressed: they are shorter than 12 bits a sample.
+        UNCOMPRESSED
+            if (make.starts_with("OLYMPUS") || make.starts_with("OM Digital"))
+                && strips(tiff, raw)?.len() < w * h * 3 / 2 =>
+        {
+            olympus::decode(&strips(tiff, raw)?, w, h)?
+        }
+        UNCOMPRESSED => {
+            let data = strips(tiff, raw)?;
+            // Too short for the 16 bits the tag says, but long enough for 12 (Olympus E-300).
+            let bits = if bits == 16 && (w * h * 3 / 2..w * h * 2).contains(&data.len()) {
+                12
+            } else {
+                bits
+            };
+            unpack_guess(&data, w, h, bits, make)?
+        }
         LOSSLESS_JPEG => {
             let layout = Layout::of(tiff, raw, w, h, max_pixels)?;
             match quad_tiles(tiff, &layout, w, h)? {
@@ -231,7 +258,9 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         width: w,
         height: h,
         data,
-        cfa: cfa_of(tiff, raw).or_else(|| exif_cfa(tiff, ifd0)),
+        cfa: cfa_of(tiff, raw)
+            .or_else(|| exif_cfa(tiff, ifd0))
+            .map(Cfa::bayer),
         hint: None,
         area,
         crop,
@@ -323,7 +352,7 @@ fn strips<'a>(tiff: &Tiff<'a>, ifd: &Ifd) -> Result<std::borrow::Cow<'a, [u8]>> 
 
 /// How uncompressed samples are laid out in a row.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Packing {
+pub(crate) enum Packing {
     /// 16-bit words, little-endian.
     Le16,
     /// 16-bit words, big-endian.
@@ -334,6 +363,9 @@ enum Packing {
     Lsb,
     /// Bits packed most significant first in little-endian 32-bit words (Olympus).
     Msb32,
+    /// As `Lsb`, with a byte of padding after every 15 (ten 12-bit samples in 16 bytes:
+    /// Olympus E-300 and E-330).
+    LsbPadded,
 }
 
 impl Packing {
@@ -343,6 +375,9 @@ impl Packing {
             Packing::Le16 | Packing::Be16 => w.checked_mul(2),
             Packing::Msb | Packing::Lsb => geometry::row_bytes(w, bits as usize),
             Packing::Msb32 => geometry::row_bytes(w, bits as usize).map(|n| n.next_multiple_of(4)),
+            Packing::LsbPadded => {
+                geometry::row_bytes(w, bits as usize).map(|n| n.div_ceil(15) * 16)
+            }
         }
     }
 
@@ -391,6 +426,16 @@ impl Packing {
                     .collect();
                 packed::unpack(&swapped, n, 1, w, bits)?
             }
+            Packing::LsbPadded => {
+                let n = self.row_bytes(w, bits)?;
+                let bare: Vec<u8> = row
+                    .get(..n)?
+                    .chunks(16)
+                    .flat_map(|c| &c[..15])
+                    .copied()
+                    .collect();
+                Packing::Lsb.unpack_row(&bare, w, bits)?
+            }
         })
     }
 }
@@ -406,8 +451,19 @@ pub(crate) fn unpack_guess(
     bits: u32,
     make: &str,
 ) -> Result<Vec<u16>> {
-    let short =
-        || format!("uncompressed {make} RAW of {w}x{h} at {bits} bits is shorter than its rows");
+    unpack_choose(bytes, w, h, bits, make, true)
+}
+
+/// As [`unpack_guess`], refusing samples that look like noise only if `refuse_noise`: the
+/// noise test assumes a 2x2 filter, so a 6x6 one (X-Trans) skips it.
+pub(crate) fn unpack_choose(
+    bytes: &[u8],
+    w: usize,
+    h: usize,
+    bits: u32,
+    make: &str,
+    refuse_noise: bool,
+) -> Result<Vec<u16>> {
     let mut candidates = Vec::new();
     for packing in [
         Packing::Le16,
@@ -415,8 +471,11 @@ pub(crate) fn unpack_guess(
         Packing::Msb,
         Packing::Lsb,
         Packing::Msb32,
+        Packing::LsbPadded,
     ] {
-        if bits >= 16 && !matches!(packing, Packing::Le16 | Packing::Be16) {
+        if bits >= 16 && !matches!(packing, Packing::Le16 | Packing::Be16)
+            || packing == Packing::LsbPadded && bits != 12
+        {
             continue;
         }
         let Some(row) = packing.row_bytes(w, bits) else {
@@ -435,6 +494,22 @@ pub(crate) fn unpack_guess(
         }
     }
     candidates.dedup();
+    unpack_among(bytes, w, h, bits, make, &candidates, refuse_noise)
+}
+
+/// The samples in whichever of `candidates` (packing and row stride) reads most like an
+/// image, refusing samples that look like noise if `refuse_noise`.
+pub(crate) fn unpack_among(
+    bytes: &[u8],
+    w: usize,
+    h: usize,
+    bits: u32,
+    make: &str,
+    candidates: &[(Packing, usize)],
+    refuse_noise: bool,
+) -> Result<Vec<u16>> {
+    let short =
+        || format!("uncompressed {make} RAW of {w}x{h} at {bits} bits is shorter than its rows");
     // Three bands of rows, a quarter, half and three quarters down (one may be damaged),
     // each scored as `roughness` scores images.
     let band = h.min(16);
@@ -444,7 +519,7 @@ pub(crate) fn unpack_guess(
                 let first = (h - band) * quarter / 4;
                 let mut v = Vec::with_capacity(w * band);
                 for y in first..first + band {
-                    v.extend(packing.unpack_row(&bytes[y * stride..], w, bits)?);
+                    v.extend(packing.unpack_row(bytes.get(y * stride..)?, w, bits)?);
                 }
                 Some(v)
             })
@@ -455,11 +530,12 @@ pub(crate) fn unpack_guess(
         .filter_map(|&(packing, stride)| Some(((packing, stride), bands(packing, stride)?)))
         .min_by_key(|(_, bands)| bands.iter().map(|v| rough_score(v, w, band)).sum::<u64>())
         .ok_or_else(short)?;
-    if sampled
-        .iter()
-        .filter(|v| looks_like_noise(v, w, band))
-        .count()
-        >= 2
+    if refuse_noise
+        && sampled
+            .iter()
+            .filter(|v| looks_like_noise(v, w, band))
+            .count()
+            >= 2
     {
         return Err(format!(
             "{make} RAW samples are compressed in a way fcs-raw does not read yet"
@@ -467,13 +543,28 @@ pub(crate) fn unpack_guess(
         .into());
     }
     let (packing, stride) = best;
+    unpack_as(bytes, w, h, bits, packing, stride, make)
+}
+
+/// Every row of `h` samples of `bits`, `stride` bytes apart, in a known packing.
+pub(crate) fn unpack_as(
+    bytes: &[u8],
+    w: usize,
+    h: usize,
+    bits: u32,
+    packing: Packing,
+    stride: usize,
+    make: &str,
+) -> Result<Vec<u16>> {
+    let short =
+        || format!("uncompressed {make} RAW of {w}x{h} at {bits} bits is shorter than its rows");
     let mut out = Vec::with_capacity(w * h);
     for y in 0..h {
-        out.extend(
-            packing
-                .unpack_row(&bytes[y * stride..], w, bits)
-                .ok_or_else(short)?,
-        );
+        let row = y
+            .checked_mul(stride)
+            .and_then(|at| bytes.get(at..))
+            .ok_or_else(short)?;
+        out.extend(packing.unpack_row(row, w, bits).ok_or_else(short)?);
     }
     Ok(out)
 }
@@ -836,9 +927,6 @@ fn previews<'a>(tiff: &Tiff<'a>, ifds: &[Ifd]) -> Vec<&'a [u8]> {
 /// diagonal whose neighbours differ least. Which of the other two is red no longer matters
 /// once the colour is fitted to the preview; without one it is a guess.
 fn filter_of(image: &Image) -> [u8; 4] {
-    if let Some(cfa) = image.cfa {
-        return cfa;
-    }
     let (ax, ay, aw, ah) = image.area;
     let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
     let (mut main, mut anti) = (0u64, 0u64);
@@ -863,8 +951,13 @@ fn filter_of(image: &Image) -> [u8; 4] {
 
 /// The finished [`Raw`]: levels, filter and colour.
 pub(crate) fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw {
-    let cfa = filter_of(&image);
-    let stated = image.cfa.is_some() || image.hint == Some(cfa);
+    let (cfa, stated) = match image.cfa {
+        Some(cfa) => (cfa, true),
+        None => {
+            let guess = filter_of(&image);
+            (Cfa::bayer(guess), image.hint == Some(guess))
+        }
+    };
     let (ax, ay, aw, ah) = image.area;
     let white = image.white.unwrap_or_else(|| {
         let mut top = 0u16;
@@ -905,7 +998,7 @@ pub(crate) fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw 
     let mut fitted = fit::fit(&raw, previews, &DEFAULT_TONE_CURVE);
     if !stated {
         // Which non-green is red was a guess: keep whichever reading fits better.
-        raw.cfa = Some(cfa.map(|c| 2 - c));
+        raw.cfa = Some(cfa.swapped());
         match fit::fit(&raw, previews, &DEFAULT_TONE_CURVE) {
             Some(other) if fitted.is_none_or(|(_, residual)| other.1 < residual) => {
                 fitted = Some(other)
@@ -949,7 +1042,18 @@ mod tests {
                 bytes.push(acc as u8);
             }
             let got = Packing::Lsb.unpack_row(&bytes, samples.len(), bits);
-            proptest::prop_assert_eq!(got, Some(samples));
+            proptest::prop_assert_eq!(got, Some(samples.clone()));
+            if bits == 12 {
+                // The same bytes with a pad after every 15.
+                let mut padded: Vec<u8> = bytes.chunks(15).flat_map(|c| {
+                    let mut c = c.to_vec();
+                    c.resize(16, 0xEE);
+                    c
+                }).collect();
+                padded.resize(Packing::LsbPadded.row_bytes(samples.len(), 12).unwrap(), 0xEE);
+                let got = Packing::LsbPadded.unpack_row(&padded, samples.len(), 12);
+                proptest::prop_assert_eq!(got, Some(samples));
+            }
         }
     }
 

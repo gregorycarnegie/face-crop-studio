@@ -142,7 +142,7 @@ fn raw_cells(
                         Some(cfa) => {
                             for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
                                 let (yy, xx) = (y + dy, x + dx);
-                                add(usize::from(cfa[(yy & 1) * 2 + (xx & 1)]), sample(yy, xx, 0));
+                                add(usize::from(cfa.at(yy, xx)), sample(yy, xx, 0));
                             }
                         }
                         None => (0..3).for_each(|s| add(s, sample(y, x, s))),
@@ -425,7 +425,7 @@ mod tests {
             height,
             cpp: 1,
             data,
-            cfa: Some(cfa),
+            cfa: Some(crate::Cfa::bayer(cfa)),
             active_area: (0, 0, width as u32, height as u32),
             crop: (0, 0, width as u32, height as u32),
             black: Black {

@@ -4,7 +4,7 @@
 
 use crate::camera::{self, Image};
 use crate::tiff::Tiff;
-use crate::{Raw, Result};
+use crate::{Cfa, Raw, Result};
 
 const MAGIC: &[u8] = b"FUJIFILMCCD-RAW ";
 
@@ -93,9 +93,6 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     if !matches!(raw.get(..2), Some(b"II" | b"MM")) {
         return Err("Fujifilm SuperCCD RAF is not supported yet".into());
     }
-    if table.iter().any(|(t, _)| *t == XTRANS) {
-        return Err("Fujifilm X-Trans RAF is not supported yet".into());
-    }
     let tiff = Tiff::new(raw).ok_or_else(bad)?;
     let ifd0 = tiff.ifd(tiff.first_ifd)?;
     let dir = tiff.ifd(tiff.uint(&ifd0, RAF_DIRECTORY)? as usize)?;
@@ -117,7 +114,16 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     if samples.len() < w * h * bits as usize / 8 {
         return Err("Fujifilm compressed RAF is not supported yet".into());
     }
-    let data = camera::unpack_guess(samples, w, h, bits, "Fujifilm")?;
+    let xtrans = table.iter().any(|(t, _)| *t == XTRANS);
+    // Packed samples: most significant first in little-endian 32-bit words, but least
+    // significant first in some 12-bit files (X-Pro1), so the two are compared.
+    let data = if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
+        let candidates = [camera::Packing::Msb32, camera::Packing::Lsb]
+            .map(|p| (p, crate::geometry::row_bytes(w, bits as usize).unwrap_or(0)));
+        camera::unpack_among(samples, w, h, bits, "Fujifilm", &candidates, false)?
+    } else {
+        camera::unpack_choose(samples, w, h, bits, "Fujifilm", !xtrans)?
+    };
     let full = (0, 0, w as u32, h as u32);
     let crop = match (pair(&table, CROP_ORIGIN), pair(&table, CROP_SIZE)) {
         (Some((y, x)), Some((ch, cw))) => {
@@ -129,11 +135,16 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         let v = tiff.get(&dir, RAF_BLACK).ok()??;
         Some([*v.first()?, *v.get(1)?, *v.get(2)?, *v.get(3)?].map(|b| b as f32))
     });
+    // X-Trans: the 6x6 pattern from the sensor's corner, stored last cell first.
+    let cfa = table.iter().find(|(t, _)| *t == XTRANS).and_then(|(_, p)| {
+        let reversed: Vec<u8> = p.iter().rev().copied().collect();
+        Cfa::new(6, 6, &reversed)
+    });
     let image = Image {
         width: w,
         height: h,
         data,
-        cfa: None,
+        cfa,
         hint: None,
         area: full,
         crop,
