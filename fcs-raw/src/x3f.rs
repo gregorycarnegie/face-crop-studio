@@ -379,21 +379,35 @@ fn decode_true(
 /// The older layers (`x3f_load_huffman`, 10 bits): a mapping from codes to differences,
 /// the code table, the rows each starting where the footer says, three colours a pixel
 /// accumulating as 16-bit integers from 0. Should any go negative, all are lifted by the
-/// most negative, as the tools' automatic legacy offset does.
+/// most negative, as the tools' automatic legacy offset does. With a row `stride` the
+/// codes are uncoded (`simple_decode`): after the mapping, each pixel is a 32-bit word of
+/// three 10-bit codes, the first colour lowest.
 fn decode_huffman(
     section: &[u8],
     (cols, rows): (usize, usize),
     stride: u32,
     max_pixels: usize,
 ) -> Result<Layers> {
-    if stride != 0 {
-        // shortcut: no corpus file stores its layers uncoded; port `simple_decode` if one does.
-        return Err("uncoded X3F Huffman layers are not supported".into());
-    }
     size_ok(cols, rows, max_pixels)?;
     let b = section.get(SECTION_HEADER..).unwrap_or_default();
     let bad = || "X3F Huffman image is damaged";
     const ENTRIES: usize = 1 << 10;
+    if stride != 0 {
+        let stride = stride as usize;
+        let map = |i: u32| le16(b, 2 * i as usize).map(|v| v as i16).ok_or_else(bad);
+        let mut sums = vec![0i16; cols * rows * 3];
+        for (row, out) in sums.chunks_exact_mut(cols * 3).enumerate() {
+            let mut c = [0i16; 3];
+            for (col, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let word = le32(b, ENTRIES * 2 + row * stride + 4 * col).ok_or_else(bad)?;
+                for (colour, (s, v)) in c.iter_mut().zip(px).enumerate() {
+                    *s = s.wrapping_add(map(word >> (10 * colour) & 0x3ff)?);
+                    *v = *s;
+                }
+            }
+        }
+        return Ok(lifted(sums, cols, rows));
+    }
     let start = ENTRIES * 2 + ENTRIES * 4;
     let footer = b
         .len()
@@ -411,7 +425,6 @@ fn decode_huffman(
     let codes = Codes::new(entries)?;
     let data = &b[start..footer];
     let mut sums = vec![0i16; cols * rows * 3];
-    let mut lowest = 0i16;
     for (row, out) in sums.chunks_exact_mut(cols * 3).enumerate() {
         let offset = le32(b, footer + 4 * row).ok_or_else(bad)? as usize;
         let mut bits = Bits::new(data.get(offset..).ok_or_else(bad)?);
@@ -419,21 +432,25 @@ fn decode_huffman(
         for px in out.as_chunks_mut::<3>().0 {
             for (s, v) in c.iter_mut().zip(px) {
                 *s = s.wrapping_add(codes.get(&mut bits)? as i16);
-                lowest = lowest.min(*s);
                 *v = *s;
             }
         }
     }
-    let lift = lowest.wrapping_neg();
-    Ok(Layers {
-        width: cols,
-        height: rows,
+    Ok(lifted(sums, cols, rows))
+}
+
+/// Sums lifted by the most negative, so none is below 0.
+fn lifted(sums: Vec<i16>, width: usize, height: usize) -> Layers {
+    let lift = sums.iter().copied().fold(0, i16::min).wrapping_neg();
+    Layers {
+        width,
+        height,
         data: sums
             .into_iter()
             .map(|v| v.wrapping_add(lift).max(0) as u16)
             .collect(),
         top: None,
-    })
+    }
 }
 
 /// A CAMF matrix's element type, as the tools decode it.
@@ -901,7 +918,17 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         HUFFMAN_X530 | HUFFMAN_10BIT => decode_huffman(raw, dims, field(2)?, max_pixels)?,
         _ => decode_true(raw, kind, dims, max_pixels)?,
     };
-    let max = max_raw(&camf).ok_or("X3F has no saturation level")?;
+    let mut max = max_raw(&camf).ok_or("X3F has no saturation level")?;
+    // The Polaroid x530 states 900 of layers whose highlights clip near 4100: where the
+    // brightest thousandth of the samples is past twice the stated level, take where they
+    // clip. (The SD10's pass its level by a fifth, and its calibration expects that.)
+    let past = 2.0 * max.iter().copied().fold(0.0, f64::max);
+    let n = layers.data.len();
+    if layers.data.iter().filter(|&&v| f64::from(v) > past).count() > n / 1000 {
+        let mut sorted = layers.data.clone();
+        let (_, &mut clip, _) = sorted.select_nth_unstable(n - n / 1000 - 1);
+        max = [f64::from(clip); 3];
+    }
     let wb = white_balance(&camf, bytes);
     let gains = gain(&camf, &wb);
     let low = Plane {
@@ -1421,8 +1448,35 @@ mod tests {
         );
     }
 
+    #[gtest]
+    fn uncoded_huffman_layers_map_each_ten_bit_code() {
+        let mut section = vec![0; SECTION_HEADER];
+        let mut map = [0i16; 1 << 10];
+        (map[1], map[2], map[5]) = (7, -3, 100);
+        section.extend(map.iter().flat_map(|v| v.to_le_bytes()));
+        let px = |c: [u32; 3]| (c[0] | c[1] << 10 | c[2] << 20).to_le_bytes();
+        // Rows of 12 bytes: two pixels and 4 of padding.
+        for row in [[[1, 2, 5], [1, 1, 0]], [[5, 5, 5], [2, 2, 2]]] {
+            section.extend(row.into_iter().flat_map(px));
+            section.extend([0xee; 4]);
+        }
+        let layers = decode_huffman(&section, (2, 2), 12, usize::MAX).unwrap();
+        // Sums 7 -3 100, 14 4 100 / 100 100 100, 97 97 97, lifted by 3.
+        expect_that!(
+            layers.data,
+            eq(&vec![10, 0, 103, 17, 7, 103, 103, 103, 103, 100, 100, 100])
+        );
+        section.truncate(section.len() - 5);
+        expect_that!(
+            decode_huffman(&section, (2, 2), 12, usize::MAX)
+                .err()
+                .unwrap()
+                .to_string(),
+            contains_substring("damaged")
+        );
+    }
+
     #[rstest]
-    #[case::uncoded(1, "not supported")]
     #[case::cut_short(0, "ends early")]
     fn huffman_refusals(#[case] stride: u32, #[case] message: &str) {
         let section = huffman_section(&[vec![-3, 5, 100]], 1);
