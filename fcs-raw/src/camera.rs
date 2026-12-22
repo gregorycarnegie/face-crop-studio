@@ -82,6 +82,10 @@ const UNCOMPRESSED: u32 = 1;
 const OLD_JPEG: u32 = 6;
 const LOSSLESS_JPEG: u32 = 7;
 const NIKON: u32 = 34713;
+/// The D1 family's maker-note tag in the place of 0x96, and where 0x96's layout starts
+/// in it (measured on the D1X).
+const NIKON_OLD_HEADER: u16 = 0x8c;
+const NIKON_OLD_HEADER_AT: usize = 2110;
 const SONY: u32 = 32767;
 
 /// The raw image before colour: what each format's reader finds.
@@ -421,6 +425,15 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             // High Efficiency raws are a JPEG XS codestream (its SOC and CAP markers).
             _ if strips(tiff, raw)?.starts_with(&[0xFF, 0x10, 0xFF, 0x50]) => {
                 return Err("Nikon High Efficiency (JPEG XS) RAW is not supported yet".into());
+            }
+            // The earliest (the D1X) write their note as a plain directory, whose 0x8c holds
+            // what 0x96 would from byte 2110; a strip too short to be packed is so coded.
+            _ if strips(tiff, raw)?.len() < w * h * bits as usize / 8
+                && let Some(meta) = maker_note_ifd(tiff, &ifds[0])
+                    .and_then(|ifd| tiff.bytes_of(&ifd, NIKON_OLD_HEADER).ok().flatten())
+                    .and_then(|m| m.get(NIKON_OLD_HEADER_AT..)) =>
+            {
+                nikon::decode(&strips(tiff, raw)?, w, h, bits, meta, tiff.little)?
             }
             // Without the header Nikon's 34713 holds plain packed samples.
             _ => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
