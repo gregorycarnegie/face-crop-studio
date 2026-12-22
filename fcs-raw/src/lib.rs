@@ -91,6 +91,9 @@ pub fn decode(bytes: &[u8]) -> Result<Raw> {
 /// a camera maker's own format. A JPEG, a Casio CAM file, or a RAW file compressed with bzip2,
 /// opens too.
 pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
+    // Every decoder's `w.saturating_mul(h) > max_pixels` then refuses a product that saturates,
+    // and a few samples or bytes per pixel still fit in a usize.
+    let max_pixels = max_pixels.min(usize::MAX / 16);
     if dng::is_dng(bytes) {
         dng::decode_within(bytes, max_pixels)
     } else if fuji::is_raf(bytes) {

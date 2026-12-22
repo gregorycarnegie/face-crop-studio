@@ -2214,6 +2214,23 @@ mod tests {
         expect_true!(decode_within(&file, 1 << 24).is_err());
     }
 
+    #[gtest]
+    fn an_srf_too_large_to_address_is_refused_under_any_cap() {
+        let mut file = srf::test_file(3400, 4, &vec![1000; 3400 * 4], 7);
+        let make_at = 8 + 2 + 12 * 4 + 4;
+        let mut head = b"II*\0\x08\0\0\0".to_vec();
+        // Twice this many pixels overflows a 64-bit usize.
+        head.extend(directory(&[
+            (IMAGE_WIDTH, 4, 1, 0xFFFF_FFFE),
+            (IMAGE_LENGTH, 4, 1, 0xFFFF_FFFF),
+            (MAKE, 2, 5, make_at),
+            (MODEL, 2, 9, make_at + 5),
+        ]));
+        head.extend(b"SONY\0DSC-F828\0");
+        file[..head.len()].copy_from_slice(&head);
+        expect_true!(crate::decode_within(&file, usize::MAX).is_err());
+    }
+
     #[rstest]
     #[case::white_from_its_tag(Some(15360), 30720.0)]
     #[case::white_at_the_top_of_fourteen_bits(None, 32766.0)]
