@@ -476,6 +476,23 @@ pub(crate) fn decode(data: &[u8], width: usize, height: usize, rate: f64) -> Res
     Ok(out)
 }
 
+/// A valid `width` x `height` stream at multiplier 1: all-zero bits decode as symbols
+/// whatever the planes hold, and every pass of them reads the same number of bits.
+#[cfg(test)]
+pub(crate) fn flat_stream(width: usize, height: usize) -> Vec<u8> {
+    let mut plane: Plane = [[2048; COLS]; 3];
+    let zeros = vec![0u8; width * 8];
+    let mut rd = Bits::new(&zeros);
+    pass::<true>(&mut rd, &mut plane, width / 2, 1, 3);
+    let per_pass = rd.pos * 8 - rd.nb as usize;
+    let band = "000001".repeat(3) + &"0".repeat(4 * per_pass);
+    let mut bits = band.repeat(height / 4);
+    bits.push_str(&"0".repeat(64 + (8 - bits.len() % 8) % 8));
+    (0..bits.len() / 8)
+        .map(|i| u8::from_str_radix(&bits[i * 8..i * 8 + 8], 2).unwrap())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

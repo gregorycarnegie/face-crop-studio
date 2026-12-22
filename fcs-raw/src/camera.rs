@@ -2124,6 +2124,75 @@ mod tests {
         (file, strip)
     }
 
+    #[gtest]
+    fn a_dc50_decodes_its_whole_sensor_through_the_radc_coder() {
+        // The tags say 756x504; the coder fills the 768x512 sensor.
+        let stream = radc::flat_stream(768, 512);
+        let entries = 11;
+        let make_at = 8 + 2 + 12 * entries + 4;
+        let (rate_at, data_at) = (make_at + 6, make_at + 14);
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        file.extend(directory(&[
+            (IMAGE_WIDTH, 4, 1, 756),
+            (IMAGE_LENGTH, 4, 1, 504),
+            (BITS_PER_SAMPLE, 3, 1, 8),
+            (COMPRESSION, 3, 1, RADC),
+            (PHOTOMETRIC, 3, 1, CFA),
+            (MAKE, 2, 6, make_at),
+            (STRIP_OFFSETS, 4, 1, data_at),
+            (STRIP_BYTE_COUNTS, 4, 1, stream.len() as u32),
+            (CFA_REPEAT_PATTERN_DIM, 3, 2, 2 | 2 << 16),
+            (CFA_PATTERN, 1, 4, u32::from_le_bytes([1, 0, 2, 1])),
+            (COMPRESSED_BITS_PER_PIXEL, 5, 1, rate_at),
+        ]));
+        file.extend(b"Kodak\0");
+        file.extend([152u32, 100].iter().flat_map(|v| v.to_le_bytes()));
+        file.extend(&stream);
+        let raw = decode_within(&file, 1 << 20).unwrap();
+        expect_that!((raw.width, raw.height), eq((768, 512)));
+        expect_that!(raw.white, eq([radc::WHITE; 3]));
+        expect_that!(
+            raw.data,
+            eq(&radc::decode(&stream, 768, 512, 1.52).unwrap())
+        );
+        // Cut short, the stream is refused rather than read as zeros.
+        let cut = file.len() - stream.len() / 2;
+        file.truncate(cut);
+        expect_true!(decode_within(&file, 1 << 20).is_err());
+    }
+
+    #[gtest]
+    fn an_f828_srf_decrypts_and_develops_its_four_colours() {
+        let (w, h) = (3400, 4);
+        // Emerald, red / blue, green, over a black of 500 in the masked columns.
+        let level = [800u16, 2500, 1200, 3000];
+        let samples: Vec<u16> = (0..w * h)
+            .map(|i| match i % w {
+                x if (3293..3343).contains(&x) => 500,
+                x => level[i / w % 2 * 2 + x % 2],
+            })
+            .collect();
+        let mut file = srf::test_file(w, h, &samples, 0x2468_ace0);
+        let make_at = 8 + 2 + 12 * 4 + 4;
+        let mut head = b"II*\0\x08\0\0\0".to_vec();
+        head.extend(directory(&[
+            (IMAGE_WIDTH, 4, 1, w as u32),
+            (IMAGE_LENGTH, 4, 1, h as u32),
+            (MAKE, 2, 5, make_at),
+            (MODEL, 2, 9, make_at + 5),
+        ]));
+        head.extend(b"SONY\0DSC-F828\0");
+        file[..head.len()].copy_from_slice(&head);
+        let raw = decode_within(&file, 1 << 24).unwrap();
+        expect_that!((raw.width, raw.height, raw.cpp), eq((w, h, 3)));
+        expect_that!(raw.crop, eq((6, 0, 3287, 4)));
+        // Red 2000, green (2500 + 300) / 2, blue 700, over the pedestal of 256.
+        expect_that!(raw.data[(w + 10) * 3..][..3], eq([2256, 1656, 956]));
+        // Another camera's SRF-shaped file is not taken for one.
+        file[make_at as usize + 5..][..8].copy_from_slice(b"DSC-F717");
+        expect_true!(decode_within(&file, 1 << 24).is_err());
+    }
+
     #[rstest]
     #[case::white_from_its_tag(Some(15360), 30720.0)]
     #[case::white_at_the_top_of_fourteen_bits(None, 32766.0)]

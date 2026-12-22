@@ -147,6 +147,24 @@ pub(crate) fn image(bytes: &[u8], w: usize, h: usize, max_pixels: usize) -> Resu
 }
 
 #[cfg(test)]
+/// The samples, keys and header of an SRF of `w` x `h` `samples` with the keys where the camera puts them.
+pub(crate) fn test_file(w: usize, h: usize, samples: &[u16], key: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; DATA + w * h * 2];
+    let (pointer, master) = (5u8, 0x0bad_cafe_u32);
+    bytes[KEY_POINTER] = pointer;
+    let at = KEY_POINTER + 4 * usize::from(pointer);
+    bytes[at..at + 4].copy_from_slice(&master.to_be_bytes());
+    let mut header = [0u8; HEADER_LEN];
+    header[DATA_KEY_AT..DATA_KEY_AT + 4].copy_from_slice(&key.to_le_bytes());
+    decrypt(&mut header, master);
+    bytes[HEADER..HEADER + HEADER_LEN].copy_from_slice(&header);
+    let mut data: Vec<u8> = samples.iter().flat_map(|v| v.to_be_bytes()).collect();
+    decrypt(&mut data, key);
+    bytes[DATA..].copy_from_slice(&data);
+    bytes
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
@@ -175,23 +193,6 @@ mod tests {
         expect_that!(d, eq(&plain));
     }
 
-    /// An SRF of `w` x `h` `samples` with the keys where the camera puts them.
-    fn srf(w: usize, h: usize, samples: &[u16], key: u32) -> Vec<u8> {
-        let mut bytes = vec![0u8; DATA + w * h * 2];
-        let (pointer, master) = (5u8, 0x0bad_cafe_u32);
-        bytes[KEY_POINTER] = pointer;
-        let at = KEY_POINTER + 4 * usize::from(pointer);
-        bytes[at..at + 4].copy_from_slice(&master.to_be_bytes());
-        let mut header = [0u8; HEADER_LEN];
-        header[DATA_KEY_AT..DATA_KEY_AT + 4].copy_from_slice(&key.to_le_bytes());
-        decrypt(&mut header, master);
-        bytes[HEADER..HEADER + HEADER_LEN].copy_from_slice(&header);
-        let mut data: Vec<u8> = samples.iter().flat_map(|v| v.to_be_bytes()).collect();
-        decrypt(&mut data, key);
-        bytes[DATA..].copy_from_slice(&data);
-        bytes
-    }
-
     #[gtest]
     fn samples_decrypt_under_the_header_s_key_and_develop() {
         let (w, h) = (3400, 4);
@@ -203,7 +204,7 @@ mod tests {
                 x => level[i / w % 2 * 2 + x % 2],
             })
             .collect();
-        let image = image(&srf(w, h, &samples, 0x1357_9bdf), w, h, 1 << 24).unwrap();
+        let image = image(&test_file(w, h, &samples, 0x1357_9bdf), w, h, 1 << 24).unwrap();
         expect_that!(image.crop, eq((6, 0, 3287, 4)));
         expect_that!(image.white, some(eq(256.0 + WHITE - 500.0)));
         // Red 2000, green (2500 + 300) / 2, blue 700, over the pedestal.
@@ -214,11 +215,11 @@ mod tests {
     #[gtest]
     fn a_wrong_key_or_a_short_file_is_refused() {
         let (w, h) = (3400, 2);
-        let mut bytes = srf(w, h, &vec![1000; w * h], 7);
+        let mut bytes = test_file(w, h, &vec![1000; w * h], 7);
         // Another sample key in the header: the samples decrypt to noise.
         bytes[HEADER + DATA_KEY_AT] ^= 1;
         expect_true!(image(&bytes, w, h, 1 << 24).is_err());
-        let bytes = srf(w, h, &vec![1000; w * h], 7);
+        let bytes = test_file(w, h, &vec![1000; w * h], 7);
         expect_true!(image(&bytes[..bytes.len() - 1], w, h, 1 << 24).is_err());
         expect_true!(image(&bytes, 3000, h, 1 << 24).is_err());
     }

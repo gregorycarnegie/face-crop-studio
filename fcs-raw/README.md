@@ -1,23 +1,25 @@
 # fcs-raw
 
 Camera RAW decoding in safe Rust, with the code that touches untrusted bytes
-machine-checked. Face Crop Studio uses it for every DNG; other RAW formats come next.
+machine-checked. It reads DNG and the camera makers' own formats. Face Crop Studio uses it
+for every DNG; the app still reads the other formats through rawler until it switches over.
 
 ```rust
-let bytes = std::fs::read("photo.dng")?;
+let bytes = std::fs::read("photo.dng")?;    // or .CR3, .NEF, .ARW, .RAF, ...
 let raw = fcs_raw::decode(&bytes)?;  // samples, levels, colour filter, colour matrices
 let image = raw.develop()?;          // 8-bit sRGB; rotate by raw.orientation to display
 ```
 
 ## What it decodes
 
-DNG, colour-filter (Bayer) and linear (demosaiced) images:
+DNG, colour-filter (Bayer and X-Trans) and linear (demosaiced) images:
 
 - uncompressed samples of 1 to 16 bits, lossless-JPEG tiles of 2 to 16 bits (8-bit
   included, which rawler 0.8 refuses; restart intervals of whole rows, as Samsung phones
   write them; DNG 1.0's own coding of the 32768 difference), lossy-JPEG tiles, and DNG
   1.7's JPEG XL tiles (through jxl-oxide), and GoPro's VC-5 wavelet tiles (GPR), in
-  tiles or strips;
+  tiles or strips; deflate tiles, and floating-point samples (TIFF predictors 3, 34894 and
+  34895);
 - linearization tables, black-level patterns with row and column deltas, white levels,
   the active area and the default crop;
 - colour as chapter 6 of the DNG specification maps it: the two calibrations blended by
@@ -26,9 +28,23 @@ DNG, colour-filter (Bayer) and linear (demosaiced) images:
   white point, and the baseline exposure (highlights rolled off, not clipped, when it
   lifts; set `raw.exposure` before developing to cap or ignore it).
 
-Not yet: X-Trans and four-colour filters, floating-point and deflate DNGs, and opcodes (lens corrections and gain maps): each fails with an error that names
-it, never a wrong image. Opcodes marked optional are skipped, as the DNG specification
-allows.
+- opcodes: gain maps, map tables and polynomials, radial vignetting, bad-pixel fixes
+  (list 1) and rectilinear warps (list 3).
+
+Any other opcode marked required fails with an error that names it, never a wrong image;
+opcodes marked optional are skipped, as the DNG specification allows. JPEG XL tiles of
+floating-point samples are refused too.
+
+Camera makers' formats, each read from its own container and coding: Canon CR2, CR3 and
+CRW; Nikon NEF and NRW; Sony ARW (ARW6 "Compressed RAW 2" included), SR2, ARQ and the
+F828's encrypted SRF; Fujifilm RAF, compressed or not, Bayer, X-Trans and SuperCCD (the
+F700's second photodiodes extend its highlights, which LibRaw drops); Panasonic RW2 and
+Leica RWL; Olympus and OM System ORF and ORI; Pentax PEF; Samsung SRW; Minolta MRW and MDC; Phase One
+and Leaf IIQ (L, S, Sv2 and format 8) and MOS; Hasselblad 3FR and FFF; Kodak DCR and KDC
+(the DC50's RADC included); Epson ERF; Mamiya MEF; Sinar STI; ARRI ARI; Sigma X3F; GoPro
+GPR; and headerless sensor dumps (CHDK, Raspberry Pi and others). Four-colour filters
+(CMYG, and Sony's red, green, blue and emerald) are developed to RGB before the colour fit.
+Nikon's High Efficiency NEFs (TicoRAW) are refused with an error that says so.
 
 ## How it is checked
 
@@ -46,6 +62,12 @@ allows.
 - **Parity**: `FCS_RAW_SAMPLES=<dir> cargo test --release --test rawler_parity` decodes
   every DNG in a folder with fcs-raw and rawler. Colour-filter DNGs must match rawler
   sample for sample.
+- **Corpus**: every file of the raw.pixls.us archive (1729 files, December 2026) was
+  decoded in its own process, beside LibRaw 0.22.3, rawler 0.8 and FlashRaw as black-box
+  oracles. fcs-raw opens 1705 with no crash or hang; LibRaw opens 1670 and rawler 1602.
+  Of the rest, 12 are Nikon High Efficiency, 6 are damaged (FlashRaw reports the same
+  truncations) and 6 are not camera RAW files. Vendor codecs worked out from an oracle's
+  output match it sample for sample on every undamaged corpus file.
 - **Fuzzing**: the repository's `fuzz/` crate fuzzes decode and develop together.
 - `#![forbid(unsafe_code)]`.
 
@@ -61,8 +83,9 @@ five, against rawler 0.8. Results on one Windows x86-64 machine, December 2026:
 | Lossy linear DNG, 13 MP | 114 ms | 149 ms | 78 ms |
 | 8-bit lossless linear DNG, 11 MP | 528 ms | fails | fails |
 
-fcs-raw is single-threaded for now. Next: spread develop across threads, then profile
-and vectorise the hot loops (Huffman decode, demosaic). Hand-written assembly goes in
+fcs-raw is single-threaded for now, apart from compressed RAF, whose strips decode in
+parallel. Next: spread decode and develop across threads, then profile and vectorise the
+hot loops (Huffman decode, demosaic). Hand-written assembly goes in
 only where a benchmark shows it beats intrinsics.
 
 ## Licence and provenance
@@ -87,10 +110,10 @@ and Sony's SRF decryption (`src/srf.rs`) are ported from FlashRaw
 contributors, MIT OR Apache-2.0, its MIT notice kept in both files). FlashRaw states no
 provenance for them, and the same schemes appear in dcraw's lineage, so these two are the
 exception to the clean-room rule; the SRF generator's recurrence was confirmed here
-independently by black-box analysis. Panasonic's
-RW2 format 8 was worked out from LibRaw's decoded output alone. LibRaw, rawloader and
-rawler (all LGPL) are consulted for facts about file formats,
-never copied, and no camera tables are taken from them. rawler is a dev-dependency used
+independently by black-box analysis. Panasonic's RW2 format 8 and Phase One's IIQ Sv2 and
+format 8 were worked out from LibRaw's decoded output alone. LibRaw, rawloader and rawler
+(all LGPL) are consulted for facts about file formats, never copied, and no camera tables
+are taken from them. rawler is a dev-dependency used
 only as a test oracle; the library never links it.
 
 ## Its own workspace
