@@ -7,7 +7,7 @@ pub type Matrix = [[f32; 3]; 3];
 pub const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 /// Linear sRGB (D65) to XYZ, from IEC 61966-2-1's primaries.
-const XYZ_FROM_SRGB: Matrix = [
+pub(crate) const XYZ_FROM_SRGB: Matrix = [
     [0.412_456_4, 0.357_576_1, 0.180_437_5],
     [0.212_672_9, 0.715_152_2, 0.072_175_0],
     [0.019_333_9, 0.119_192, 0.950_304_1],

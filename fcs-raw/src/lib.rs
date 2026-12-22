@@ -45,6 +45,7 @@ mod tiff;
 mod tiff_reads;
 mod tiles;
 mod vc5;
+mod x3f;
 
 pub use color::HueSatMap;
 pub use demosaic::Cfa;
@@ -73,6 +74,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         minolta::decode_within(bytes, max_pixels)
     } else if crw::is_crw(bytes) {
         crw::decode_within(bytes, max_pixels)
+    } else if x3f::is_x3f(bytes) {
+        x3f::decode_within(bytes, max_pixels)
     } else if tiff::Tiff::new(bytes).is_none() {
         headerless::decode_within(bytes, max_pixels)
     } else {

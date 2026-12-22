@@ -1847,7 +1847,7 @@ pub(crate) fn finish_with(
         black: Black {
             repeat: if cpp == 3 { (1, 1) } else { (2, 2) },
             levels: if cpp == 3 {
-                vec![black[0]; 3]
+                black[..3].to_vec()
             } else {
                 black.to_vec()
             },

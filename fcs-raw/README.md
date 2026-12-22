@@ -70,7 +70,10 @@ only where a benchmark shows it beats intrinsics.
 MIT OR Apache-2.0. fcs-raw is a clean-room implementation: written from the DNG, TIFF and
 JPEG specifications and the published demosaicing literature (Malvar, He and Cutler,
 2004). The VC-5 decoder is ported from GoPro's GPR SDK (<https://github.com/gopro/gpr>,
-copyright 2018 GoPro Inc, Apache-2.0 OR MIT), its codebook included. LibRaw, rawloader and
+copyright 2018 GoPro Inc, Apache-2.0 OR MIT), its codebook included. The X3F (Sigma
+Foveon) decoder is ported from the Kalpanika X3F tools (<https://github.com/Kalpanika/x3f>,
+copyright 2015 Roland Karlsson, Erik Karlsson and Mark Roden, BSD-style licence, its
+notice kept in `src/x3f.rs`). LibRaw, rawloader and
 rawler (all LGPL) are consulted for facts about file formats,
 never copied, and no camera tables are taken from them. rawler is a dev-dependency used
 only as a test oracle; the library never links it.
