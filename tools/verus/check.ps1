@@ -29,6 +29,7 @@ $files = @{
     x3f_lines = @('fcs-raw/src/x3f_lines.rs', 'raw', 'x3f_lines')
     radc_lines = @('fcs-raw/src/radc_lines.rs', 'raw', 'radc_lines')
     vc5_lines = @('fcs-raw/src/vc5_lines.rs', 'raw', 'vc5_lines', @('x3f_lines'))
+    vc5_wavelet = @('fcs-raw/src/vc5_wavelet.rs', 'raw', 'vc5_wavelet')
     words = @('fcs-raw/src/words.rs', 'raw', 'words')
     samsung_lines = @('fcs-raw/src/samsung_lines.rs', 'raw', 'samsung_lines', @('words'))
     jpeg_lines = @('fcs-raw/src/jpeg_lines.rs', 'raw', 'jpeg_lines', @('huffman', 'tiles'))
@@ -145,6 +146,11 @@ try {
         @('radc_lines', 'let b = if x + 1 < width { x + 1 } else { x - 1 };', 'let b = x + 1;', 'RADC interpolation that reads past its row'),
         @('radc_lines', 'if width < 4 || width > 768 || width % 2 != 0 || height > 512 || height % 4 != 0 {', 'if width < 4 || width % 2 != 0 || height > 512 || height % 4 != 0 {', 'RADC decoder that takes rows wider than its planes'),
         @('vc5_lines', 'if code >> len != 0 {', 'if false {', 'VC-5 codebook that takes a codeword wider than its bits'),
+        @('vc5_wavelet', 'if ow > 2 * w || 2 * w > ow + 1 || oh > 2 * h {', 'if ow > 2 * w || 2 * w > ow + 3 || oh > 2 * h {', 'VC-5 level narrower than the one below it'),
+        @('vc5_wavelet', '(r, r - 1, r - 2)', '(r, r - 1, r + 1)', 'VC-5 filter that reads past its last row'),
+        @('vc5_wavelet', 'if w < 3 || h < 3 ||', 'if w < 2 || h < 3 ||', 'VC-5 level too narrow for its filter'),
+        @('vc5_wavelet', 'if 2 * c + 1 < ow {', 'if 2 * c + 1 <= ow {', 'VC-5 odd column past its row'),
+        @('vc5_wavelet', 'if y < oh {', 'if y <= oh {', 'VC-5 odd row past the level'),
         @('vc5_lines', 'let (size, count, value) = self.short[(next >> 20u32) as usize];', 'let (size, count, value) = self.short[(next >> 19u32) as usize];', 'VC-5 lookup on a 13-bit prefix'),
         @('vc5_lines', 'if count > band.len() - filled {', 'if count > band.len() {', 'VC-5 run that passes the end of its band'),
         @('vc5_lines', '} else if size <= 32 {', '} else if size <= 33 {', 'VC-5 codebook that takes a 33-bit codeword'),

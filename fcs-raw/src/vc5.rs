@@ -324,9 +324,9 @@ impl Stream {
         for mut levels in self.wavelets {
             for level in (1..WAVELETS).rev() {
                 let (ow, oh) = (levels[level - 1].width, levels[level - 1].height);
-                levels[level - 1].bands[0] = invert(&levels[level], ow, oh, descale(level)?);
+                levels[level - 1].bands[0] = invert(&levels[level], ow, oh, descale(level)?)?;
             }
-            components.push(invert(&levels[0], cw, ch, descale(0)?));
+            components.push(invert(&levels[0], cw, ch, descale(0)?)?);
         }
         Ok(mosaic(&components, cw, ch, red_first))
     }
@@ -343,78 +343,25 @@ fn dequantize(v: i16, quant: i32) -> i16 {
     q.clamp(i16::MIN.into(), i16::MAX.into()) as i16
 }
 
-/// The even and odd outputs of the inverse three-tap filter at `r` of `n` lowpass values,
-/// before the final halving: special formulas at the two ends.
-fn taps(l: impl Fn(usize) -> i32, high: i32, r: usize, n: usize) -> (i32, i32) {
-    if r == 0 {
-        let (a, b, c) = (l(0), l(1), l(2));
-        (
-            ((11 * a - 4 * b + c + 4) >> 3) + high,
-            ((5 * a + 4 * b - c + 4) >> 3) - high,
-        )
-    } else if r == n - 1 {
-        let (a, b, c) = (l(r), l(r - 1), l(r - 2));
-        (
-            ((5 * a + 4 * b - c + 4) >> 3) + high,
-            ((11 * a - 4 * b + c + 4) >> 3) - high,
-        )
-    } else {
-        let (p, m, x) = (l(r - 1), l(r), l(r + 1));
-        (((p - x + 4) >> 3) + m + high, ((x - p + 4) >> 3) + m - high)
-    }
-}
-
-fn clamp_pixel(v: i32) -> i16 {
-    v.clamp(i16::MIN.into(), i16::MAX.into()) as i16
-}
-
 /// The SDK's `InvertSpatialQuant16s` (or its `Descale` twin): the highpass bands
 /// dequantised, then the vertical inverse, then the horizontal into `ow` x `oh`.
-fn invert(wavelet: &Wavelet, ow: usize, oh: usize, descale: bool) -> Vec<i16> {
-    let (w, h) = (wavelet.width, wavelet.height);
+fn invert(wavelet: &Wavelet, ow: usize, oh: usize, descale: bool) -> Result<Vec<i16>> {
     let [ll, lh, hl, hh] = &wavelet.bands;
-    let dq = |band: &[i16], q: i32| -> Vec<i32> {
-        band.iter().map(|&v| dequantize(v, q).into()).collect()
-    };
-    let (lh, hl, hh) = (
-        dq(lh, wavelet.quant[1]),
-        dq(hl, wavelet.quant[2]),
-        dq(hh, wavelet.quant[3]),
-    );
-    let mut out = vec![0i16; ow * oh];
-    let mut rows = [vec![0i32; w], vec![0i32; w], vec![0i32; w], vec![0i32; w]];
-    for r in 0..h {
-        for c in 0..w {
-            let (even, odd) = taps(|k| ll[k * w + c].into(), hl[r * w + c], r, h);
-            rows[0][c] = clamp_pixel(even >> 1).into();
-            rows[1][c] = clamp_pixel(odd >> 1).into();
-            let (even, odd) = taps(|k| lh[k * w + c], hh[r * w + c], r, h);
-            rows[2][c] = clamp_pixel(even >> 1).into();
-            rows[3][c] = clamp_pixel(odd >> 1).into();
-        }
-        for (half, y) in [(0, 2 * r), (1, 2 * r + 1)] {
-            if y >= oh {
-                continue;
-            }
-            let (low, high) = (&rows[half], &rows[half + 2]);
-            let line = &mut out[y * ow..(y + 1) * ow];
-            for c in 0..w {
-                let (even, odd) = taps(|k| low[k], high[c], c, w);
-                let finish = |v: i32| {
-                    if descale {
-                        clamp_pixel(v << 1)
-                    } else {
-                        (v >> 1).clamp(0, 16383) as i16
-                    }
-                };
-                line[2 * c] = finish(even);
-                if 2 * c + 1 < ow {
-                    line[2 * c + 1] = finish(odd);
-                }
-            }
-        }
-    }
-    out
+    let dq =
+        |band: &[i16], q: i32| -> Vec<i16> { band.iter().map(|&v| dequantize(v, q)).collect() };
+    // Proved in vc5_wavelet.rs; `prepare` makes each level fit the one above.
+    crate::vc5_wavelet::invert(
+        ll,
+        &dq(lh, wavelet.quant[1]),
+        &dq(hl, wavelet.quant[2]),
+        &dq(hh, wavelet.quant[3]),
+        wavelet.width,
+        wavelet.height,
+        ow,
+        oh,
+        descale,
+    )
+    .ok_or_else(|| "VC-5 wavelet levels do not fit each other".into())
 }
 
 /// The SDK's `PackComponentsToRAW`: the four channels (a green sum, red and blue
@@ -597,7 +544,7 @@ pub(crate) mod tests {
         #[test]
         fn a_flat_lowpass_with_no_detail_stays_flat(a in -16384i32..16384, n in 3usize..40) {
             for r in 0..n {
-                prop_assert_eq!(taps(|_| a, 0, r, n), (a, a));
+                prop_assert_eq!(crate::vc5_wavelet::taps(a, a, a, 0, r, n), (a, a));
             }
         }
     }

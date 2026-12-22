@@ -71,7 +71,8 @@ picture survives, decoding fails.
   Nikon's sample loop and lossy curve (`nikon_lines.rs`), and the Pentax, Olympus, Sony
   column and Panasonic format-8 line loops (`msb_lines.rs`), Sigma X3F's bit reader, prefix
   codes and line loops (`x3f_lines.rs`), Kodak RADC's reader and band loop
-  (`radc_lines.rs`), VC-5's codebook and band decoders (`vc5_lines.rs`), the word reader
+  (`radc_lines.rs`), VC-5's codebook, band decoders and inverse wavelet (`vc5_lines.rs`,
+  `vc5_wavelet.rs`), the word reader
   Phase One, Hasselblad and Samsung share (`words.rs`), Samsung's three compressed line
   loops (`samsung_lines.rs`), lossless JPEG's difference decoding and line loops,
   subsampled scans included (`jpeg_lines.rs`), compressed RAF's entropy coder and
