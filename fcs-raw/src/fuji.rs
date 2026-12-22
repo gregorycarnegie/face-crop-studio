@@ -4,6 +4,7 @@
 //! from SuperCCD sensors, whose photosites lie on a grid turned 45 degrees.
 
 use crate::camera::{self, Image};
+use crate::rafc;
 use crate::tiff::Tiff;
 use crate::{Cfa, Raw, Result};
 
@@ -125,13 +126,16 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let samples = raw
         .get(off..off.saturating_add(len).min(raw.len()))
         .ok_or("Fujifilm RAW data lies outside the file")?;
-    if samples.len() < w * h * bits as usize / 8 {
-        return Err("Fujifilm compressed RAF is not supported yet".into());
-    }
     let xtrans = table.iter().any(|(t, _)| *t == XTRANS);
+    let short = samples.len() < w * h * bits as usize / 8;
     // Packed samples: most significant first in little-endian 32-bit words, but least
     // significant first in some 12-bit files (X-Pro1), so the two are compared.
-    let data = if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
+    let data = if short && samples.starts_with(b"IS") {
+        compressed_layout(&table, xtrans)?;
+        rafc::decode(samples, w, h, bits, xtrans)?
+    } else if short {
+        return Err("Fujifilm RAF data is compressed in a way fcs-raw does not read".into());
+    } else if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
         let candidates = [camera::Packing::Msb32, camera::Packing::Lsb]
             .map(|p| (p, crate::geometry::row_bytes(w, bits as usize).unwrap_or(0)));
         camera::unpack_among(samples, w, h, bits, "Fujifilm", &candidates, false)?
@@ -160,6 +164,35 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         white: None,
     };
     Ok(camera::finish(image, &previews, orientation))
+}
+
+/// The compressor fixes where the colours lie: one X-Trans arrangement, or a Bayer pattern
+/// with its greens on the anti-diagonal (RGGB or BGGR; swapping red and blue only relabels).
+fn compressed_layout(table: &[(u16, &[u8])], xtrans: bool) -> Result<()> {
+    let find = |tag| table.iter().find(|(t, _)| *t == tag).map(|(_, v)| *v);
+    let fits = if xtrans {
+        find(XTRANS).is_some_and(|l| {
+            l.iter()
+                .rev()
+                .copied()
+                .eq(rafc::XTRANS.iter().flatten().map(|&c| c as u8))
+        })
+    } else {
+        // Each cell's low two bits name its colour; 1 and 3 are both green.
+        find(LAYOUT).is_none_or(|l| {
+            let colours: Vec<u8> = l
+                .iter()
+                .rev()
+                .map(|&c| if c & 3 == 3 { 1 } else { c & 3 })
+                .collect();
+            matches!(colours.as_slice(), [0, 1, 1, 2] | [2, 1, 1, 0])
+        })
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err("Fujifilm compressed RAF has a colour layout fcs-raw does not read".into())
+    }
 }
 
 /// The crop the table gives, or the whole frame.
@@ -497,5 +530,45 @@ mod tests {
     fn only_raf_magic_is_taken() {
         expect_that!(is_raf(b"FUJIFILMCCD-RAW 0201"), eq(true));
         expect_that!(is_raf(b"FUJIFILM"), eq(false));
+    }
+
+    /// The table's X-Trans cells: the compressor's arrangement, stored last cell first.
+    fn stored_xtrans() -> Vec<u8> {
+        rafc::XTRANS
+            .iter()
+            .flatten()
+            .rev()
+            .map(|&c| c as u8)
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::the_compressors_xtrans(Some(stored_xtrans()), None, true)]
+    #[case::xtrans_with_red_and_blue_swapped(
+        Some(stored_xtrans().iter().map(|&c| [2, 1, 0][c as usize]).collect()),
+        None,
+        false
+    )]
+    #[case::bayer_unstated(None, None, true)]
+    // Stored last cell first: these read RGGB, BGGR (green as 3), GRBG.
+    #[case::rggb(None, Some(vec![2, 1, 1, 0]), true)]
+    #[case::bggr(None, Some(vec![0, 3, 1, 2]), true)]
+    #[case::grbg(None, Some(vec![1, 2, 0, 1]), false)]
+    fn compressed_files_must_have_the_compressors_layout(
+        #[case] xtrans: Option<Vec<u8>>,
+        #[case] layout: Option<Vec<u8>>,
+        #[case] fits: bool,
+    ) {
+        let mut table: Vec<(u16, &[u8])> = Vec::new();
+        if let Some(x) = &xtrans {
+            table.push((XTRANS, x));
+        }
+        if let Some(l) = &layout {
+            table.push((LAYOUT, l));
+        }
+        assert_that!(
+            compressed_layout(&table, xtrans.is_some()).is_ok(),
+            eq(fits)
+        );
     }
 }

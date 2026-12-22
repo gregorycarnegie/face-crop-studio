@@ -40,6 +40,7 @@ mod packed;
 mod panasonic;
 mod pentax;
 mod phaseone;
+mod rafc;
 mod samsung;
 mod sony;
 mod tiff;

@@ -76,7 +76,11 @@ copyright 2015 Roland Karlsson, Erik Karlsson and Mark Roden, BSD-style licence,
 notice kept in `src/x3f.rs`). The CR3 (Canon CRX) decoder is written from the libcrx format
 description (`SPEC.md` of <https://github.com/kamenlevi/libcrx>, Apache-2.0); its author
 consulted LibRaw's source to understand behaviour, so we read only that description, never
-libcrx's code. LibRaw, rawloader and
+libcrx's code. The compressed RAF (Fujifilm) decoder is ported from craft-libs
+(<https://github.com/storytold/craft-libs>, copyright 2026 ArtCraft Team and the craft-libs
+contributors, MIT OR Apache-2.0, its MIT notice kept in `src/rafc.rs`), itself a clean-room
+work from Fabian's prose description of the format and black-box comparisons. Panasonic's
+RW2 format 8 was worked out from LibRaw's decoded output alone. LibRaw, rawloader and
 rawler (all LGPL) are consulted for facts about file formats,
 never copied, and no camera tables are taken from them. rawler is a dev-dependency used
 only as a test oracle; the library never links it.
