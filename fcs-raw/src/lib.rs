@@ -16,6 +16,7 @@
 
 mod camera;
 mod color;
+mod crw;
 mod demosaic;
 mod develop;
 mod dng;
@@ -64,6 +65,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         phaseone::decode_within(bytes, max_pixels)
     } else if minolta::is_mrw(bytes) {
         minolta::decode_within(bytes, max_pixels)
+    } else if crw::is_crw(bytes) {
+        crw::decode_within(bytes, max_pixels)
     } else {
         camera::decode_within(bytes, max_pixels)
     }
