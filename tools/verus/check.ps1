@@ -27,6 +27,7 @@ $files = @{
     nikon_lines = @('fcs-raw/src/nikon_lines.rs', 'raw', 'nikon_lines', @('huffman', 'msb_bits'))
     msb_lines = @('fcs-raw/src/msb_lines.rs', 'raw', 'msb_lines', @('huffman', 'msb_bits'))
     x3f_lines = @('fcs-raw/src/x3f_lines.rs', 'raw', 'x3f_lines')
+    radc_lines = @('fcs-raw/src/radc_lines.rs', 'raw', 'radc_lines')
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -126,6 +127,12 @@ try {
         @('x3f_lines', 'if first >= out.len() || at >= out.len() - first {', 'if first >= out.len() {', 'X3F plane that writes past its image'),
         @('x3f_lines', 'if dst < size {', 'if dst <= size {', 'X3F CAMF packer that writes past its block'),
         @('x3f_lines', 'if b.len() < 2 || m > b.len() - 2 {', 'if b.len() < 2 {', 'X3F mapping that reads past its table'),
+        @('radc_lines', 'self.pos = if self.pos + 4 <= self.data.len() + SLACK {', 'self.pos = if true {', 'RADC reader that runs on past its slack'),
+        @('radc_lines', '(a[up + x] as i32 + a[here + x + 1] as i32) / 2', '(a[up + x] as i32 + a[here + x + 2] as i32) / 2', 'RADC chroma prediction that reads past its row'),
+        @('radc_lines', 'let x = col + 1 - k % 2;', 'let x = col + 2 - k % 2;', 'RADC cell past its column pair'),
+        @('radc_lines', 'while i < h', 'while i <= h', 'RADC line that writes one sample too many'),
+        @('radc_lines', 'let b = if x + 1 < width { x + 1 } else { x - 1 };', 'let b = x + 1;', 'RADC interpolation that reads past its row'),
+        @('radc_lines', 'if width < 4 || width > 768 || width % 2 != 0 || height > 512 || height % 4 != 0 {', 'if width < 4 || width % 2 != 0 || height > 512 || height % 4 != 0 {', 'RADC decoder that takes rows wider than its planes'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),
