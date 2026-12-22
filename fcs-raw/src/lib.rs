@@ -19,6 +19,7 @@ mod arw6;
 mod arw6_curve;
 #[cfg(test)]
 mod arw6_testenc;
+mod bzip2;
 mod camera;
 mod cmyg;
 mod color;
@@ -87,6 +88,13 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         x3f::decode_within(bytes, max_pixels)
     } else if cr3::is_cr3(bytes) {
         cr3::decode_within(bytes, max_pixels)
+    } else if bzip2::is_bzip2(bytes) {
+        // A RAW file someone compressed; one level only, so streams cannot nest.
+        let inner = bzip2::decompress(bytes, max_pixels.saturating_mul(4))?;
+        if bzip2::is_bzip2(&inner) {
+            return Err("bzip2 stream holds another bzip2 stream".into());
+        }
+        decode_within(&inner, max_pixels)
     } else if tiff::Tiff::new(bytes).is_none() {
         headerless::decode_within(bytes, max_pixels)
     } else {
