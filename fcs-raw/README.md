@@ -89,7 +89,14 @@ picture survives, decoding fails.
   length is exact (`verification/`, translated by Charon and Aeneas).
 - **Tests**: rstest cases, googletest matchers and proptest properties, including
   round trips of the lossless-JPEG and bit-packing paths against independent encoders,
-  and every truncation of sample files decoding or erroring without a panic.
+  and every truncation of sample files decoding or erroring without a panic. That the
+  CR3, TicoRAW and ARW6 inverse wavelets invert their forward transforms is tested by
+  round trips, not proved (VC-5's only by a flat-band property and the sample files): the
+  Verus proofs above cover bounds and overflow.
+- **Reviewed, not proved**: ARW6's inverse wavelet (`llvc.rs`) indexes nothing directly
+  (bounded `get`s and zipped iterators) and filters in 64-bit with saturating narrowing;
+  a property test feeds it hostile bands (any sizes, any phase, `i32` extremes) under
+  overflow checks.
 - **Parity**: `FCS_RAW_SAMPLES=<dir> cargo test --release --test rawler_parity` decodes
   every DNG in a folder with fcs-raw and rawler. Colour-filter DNGs must match rawler
   sample for sample.
