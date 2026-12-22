@@ -561,6 +561,28 @@ mod tests {
             let mut b = Bits::new(&src);
             let _ = vld_decode_line(&mut b, src.len() * 8, width);
         }
+
+        /// Hostile bands for the inverse: any sizes (planes whose data disagrees with their
+        /// size included), any phase (2 is invalid), values at the `i32` extremes. A plane of
+        /// its stated size or an error, never a panic: test builds check overflow too.
+        #[test]
+        fn hostile_bands_never_panic(
+            dims in proptest::collection::vec((0usize..9, 0usize..9, proptest::bool::ANY), 4),
+            fill in proptest::collection::vec(
+                proptest::sample::select(vec![i32::MIN, i32::MAX, i32::MIN + 1, -1, 0, 1, 12345]),
+                81,
+            ),
+            phase in 0u8..3,
+        ) {
+            let band = |i: usize| {
+                let (w, h, lie) = dims[i];
+                let n = w * h + usize::from(lie);
+                Plane { width: w, height: h, data: (0..n).map(|k| fill[(k + 7 * i) % 81]).collect() }
+            };
+            if let Ok(p) = inverse_53_2d(&band(0), &band(1), &band(2), &band(3), phase) {
+                proptest::prop_assert_eq!(p.data.len(), p.width * p.height);
+            }
+        }
     }
 
     fn col(v: &[i32]) -> Plane {
