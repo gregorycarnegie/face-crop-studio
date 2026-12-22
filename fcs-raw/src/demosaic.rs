@@ -62,15 +62,6 @@ impl Cfa {
     pub fn as_bayer(&self) -> Option<[u8; 4]> {
         (self.size() == (2, 2)).then(|| [0, 1, 2, 3].map(|i| self.colours[i]))
     }
-
-    /// The pattern with red and blue exchanged.
-    pub(crate) fn swapped(&self) -> Self {
-        let mut out = *self;
-        for c in &mut out.colours[..self.width * self.height] {
-            *c = 2 - *c;
-        }
-        out
-    }
 }
 
 /// Demosaic `plane` under any pattern by colour difference, into interleaved RGB clamped
@@ -234,10 +225,6 @@ mod tests {
         expect_that!(x.at(7, 8), eq(x.at(1, 2)));
         expect_that!(x.as_bayer(), none());
         expect_that!(Cfa::bayer([0, 1, 1, 2]).as_bayer(), some(eq([0, 1, 1, 2])));
-        expect_that!(
-            Cfa::bayer([0, 1, 1, 2]).swapped(),
-            eq(Cfa::bayer([2, 1, 1, 0]))
-        );
         expect_that!(Cfa::new(6, 6, &XTRANS[..35]), none());
         expect_that!(Cfa::new(2, 2, &[0, 1, 3, 2]), none());
         expect_that!(Cfa::new(7, 1, &[1; 7]), none());

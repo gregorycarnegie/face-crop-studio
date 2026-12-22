@@ -601,22 +601,29 @@ pub(crate) enum Packing {
     LsbPadded,
     /// As `Msb`, padded as `LsbPadded` is (Epson R-D1).
     MsbPadded,
+    /// Bits packed most significant first in little-endian 16-bit words (CHDK dumps).
+    Msb16,
+    /// MIPI CSI-2: each sample's high byte, then the low bits of the group in one byte, least
+    /// significant first (four 10-bit samples in five bytes, two 12-bit ones in three).
+    Mipi,
 }
 
 impl Packing {
     /// The bytes a row of `w` samples of `bits` takes, before any padding.
-    fn row_bytes(self, w: usize, bits: u32) -> Option<usize> {
+    pub(crate) fn row_bytes(self, w: usize, bits: u32) -> Option<usize> {
         match self {
             Packing::Le16 | Packing::Be16 => w.checked_mul(2),
             Packing::Msb | Packing::Lsb => geometry::row_bytes(w, bits as usize),
             Packing::Msb32 => geometry::row_bytes(w, bits as usize).map(|n| n.next_multiple_of(4)),
+            Packing::Msb16 => geometry::row_bytes(w, bits as usize).map(|n| n.next_multiple_of(2)),
+            Packing::Mipi => geometry::row_bytes(w, bits as usize),
             Packing::LsbPadded | Packing::MsbPadded => {
                 geometry::row_bytes(w, bits as usize).map(|n| n.div_ceil(15) * 16)
             }
         }
     }
 
-    fn unpack_row(self, row: &[u8], w: usize, bits: u32) -> Option<Vec<u16>> {
+    pub(crate) fn unpack_row(self, row: &[u8], w: usize, bits: u32) -> Option<Vec<u16>> {
         Some(match self {
             Packing::Le16 => row
                 .get(..w * 2)?
@@ -658,6 +665,33 @@ impl Packing {
                     .0
                     .iter()
                     .flat_map(|&[a, b, c, d]| [d, c, b, a])
+                    .collect();
+                packed::unpack(&swapped, n, 1, w, bits)?
+            }
+            Packing::Mipi => {
+                // A group: as many samples as their low bits fill one byte.
+                let group = (8 / bits.checked_sub(8).filter(|&low| low > 0)?) as usize;
+                let low = bits - 8;
+                let bytes = row.get(..w.div_ceil(group) * (group + 1))?;
+                let mut out = Vec::with_capacity(w);
+                for g in bytes.chunks_exact(group + 1) {
+                    let tail = g[group];
+                    for (k, &high) in g[..group].iter().enumerate() {
+                        let lo = (tail >> (k as u32 * low)) & ((1 << low) - 1);
+                        out.push(u16::from(high) << low | u16::from(lo));
+                    }
+                }
+                out.truncate(w);
+                out
+            }
+            Packing::Msb16 => {
+                let n = self.row_bytes(w, bits)?;
+                let swapped: Vec<u8> = row
+                    .get(..n)?
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|&[a, b]| [b, a])
                     .collect();
                 packed::unpack(&swapped, n, 1, w, bits)?
             }
@@ -831,13 +865,13 @@ fn roughness(v: &[u16], w: usize, rows: usize) -> (u64, u64) {
 }
 
 /// One score from [`roughness`]: lower reads more like an image.
-fn rough_score(v: &[u16], w: usize, rows: usize) -> u64 {
+pub(crate) fn rough_score(v: &[u16], w: usize, rows: usize) -> u64 {
     let (of_level, of_far) = roughness(v, w, rows);
     of_level * of_far
 }
 
 /// Whether [`roughness`] says noise: high on both measures.
-fn looks_like_noise(v: &[u16], w: usize, rows: usize) -> bool {
+pub(crate) fn looks_like_noise(v: &[u16], w: usize, rows: usize) -> bool {
     let (of_level, of_far) = roughness(v, w, rows);
     of_level > 250 && of_far > 700
 }
@@ -1232,20 +1266,36 @@ fn previews<'a>(tiff: &Tiff<'a>, ifds: &[Ifd]) -> Vec<&'a [u8]> {
 }
 
 /// The image's filter, from its metadata or else from its samples: the greens are the
-/// diagonal whose neighbours differ least. Which of the other two is red no longer matters
+/// diagonal whose neighbours correlate best (red and blue can match in level, as GITUP's
+/// do, but not move together as closely). Which of the other two is red no longer matters
 /// once the colour is fitted to the preview; without one it is a guess.
 fn filter_of(image: &Image) -> [u8; 4] {
     let (ax, ay, aw, ah) = image.area;
     let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
-    let (mut main, mut anti) = (0u64, 0u64);
+    // Sums of a, b, a², b² and ab for each diagonal pair.
+    let (mut main, mut anti) = ([0f64; 5], [0f64; 5]);
+    let add = |s: &mut [f64; 5], a: u16, b: u16| {
+        let (a, b) = (f64::from(a), f64::from(b));
+        for (acc, v) in s.iter_mut().zip([a, b, a * a, b * b, a * b]) {
+            *acc += v;
+        }
+    };
+    let mut n = 0f64;
     for y in (ay..ay + ah.saturating_sub(1)).step_by(2 * (ah / 128).max(1)) {
         for x in (ax..ax + aw.saturating_sub(1)).step_by(2) {
             let q = |dy: usize, dx: usize| image.data[(y + dy) * image.width + x + dx];
-            main += u64::from(q(0, 0).abs_diff(q(1, 1)));
-            anti += u64::from(q(0, 1).abs_diff(q(1, 0)));
+            add(&mut main, q(0, 0), q(1, 1));
+            add(&mut anti, q(0, 1), q(1, 0));
+            n += 1.0;
         }
     }
-    let guess = if main <= anti {
+    let corr = |[a, b, aa, bb, ab]: [f64; 5]| {
+        let cov = ab - a * b / n;
+        cov / ((aa - a * a / n) * (bb - b * b / n))
+            .sqrt()
+            .max(f64::MIN_POSITIVE)
+    };
+    let guess = if corr(main) >= corr(anti) {
         [1, 0, 2, 1]
     } else {
         [0, 1, 1, 2]
@@ -1275,14 +1325,15 @@ pub(crate) fn finish_with(
     } else {
         1
     };
-    let (cfa, stated) = match image.cfa {
+    let (guess, stated) = match image.cfa {
         _ if cpp == 3 => (None, true),
-        Some(cfa) => (Some(cfa), true),
+        Some(_) => (None, true),
         None => {
             let guess = filter_of(&image);
-            (Some(Cfa::bayer(guess)), image.hint == Some(guess))
+            (Some(guess), image.hint == Some(guess))
         }
     };
+    let cfa = image.cfa.or(guess.map(Cfa::bayer));
     let (ax, ay, aw, ah) = image.area;
     let white = image.white.unwrap_or_else(|| {
         let mut top = 0u16;
@@ -1333,14 +1384,19 @@ pub(crate) fn finish_with(
         })
     };
     let mut fitted = fit(&raw);
-    if let (false, Some(cfa)) = (stated, cfa) {
-        // Which non-green is red was a guess: keep whichever reading fits better.
-        raw.cfa = Some(cfa.swapped());
-        match fit(&raw) {
-            Some(other) if fitted.is_none_or(|(_, residual)| other.1 < residual) => {
-                fitted = Some(other)
+    if let (false, Some(guess)) = (stated, guess) {
+        // The filter was read from the samples: keep whichever reading fits the preview
+        // best, red and blue either way round and the greens on either diagonal.
+        let bayers = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]];
+        for other in bayers.into_iter().filter(|&b| b != guess) {
+            let keep = raw.cfa;
+            raw.cfa = Some(Cfa::bayer(other));
+            match fit(&raw) {
+                Some(found) if fitted.is_none_or(|(_, residual)| found.1 < residual) => {
+                    fitted = Some(found)
+                }
+                _ => raw.cfa = keep,
             }
-            _ => raw.cfa = Some(cfa),
         }
     }
     if let Some(f) = fitted.map(|(f, _)| f).or_else(|| fit::grey_world(&raw)) {
@@ -1493,7 +1549,8 @@ mod tests {
 
     #[gtest]
     fn the_greens_are_found_on_their_diagonal() {
-        // Greens of 500 on one diagonal; red and blue far apart on the other.
+        // Greens of 500 on one diagonal, following the scene together; red and blue far
+        // apart on the other, each with noise of its own.
         for (cfa, hint, want) in [
             ([500u16, 100, 900, 500], None, [1, 0, 2, 1]),
             ([100, 500, 500, 900], None, [0, 1, 1, 2]),
@@ -1504,7 +1561,17 @@ mod tests {
         ] {
             let (w, h) = (8, 8);
             let data = (0..w * h)
-                .map(|i| cfa[((i / w) & 1) * 2 + ((i % w) & 1)] + (i % 5) as u16)
+                .map(|i| {
+                    let (y, x) = (i / w, i % w);
+                    let level = cfa[(y & 1) * 2 + (x & 1)];
+                    let scene = ((y / 2 * 3 + x / 2 * 5) % 17) as u16;
+                    level
+                        + if level == 500 {
+                            scene
+                        } else {
+                            (i * 7 % 11) as u16
+                        }
+                })
                 .collect();
             let image = Image {
                 width: w,

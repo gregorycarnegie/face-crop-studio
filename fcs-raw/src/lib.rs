@@ -24,6 +24,7 @@ mod fit;
 mod fuji;
 mod geometry;
 mod hasselblad;
+mod headerless;
 mod huffman;
 mod inflate;
 mod jpeg;
@@ -67,6 +68,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         minolta::decode_within(bytes, max_pixels)
     } else if crw::is_crw(bytes) {
         crw::decode_within(bytes, max_pixels)
+    } else if tiff::Tiff::new(bytes).is_none() {
+        headerless::decode_within(bytes, max_pixels)
     } else {
         camera::decode_within(bytes, max_pixels)
     }
