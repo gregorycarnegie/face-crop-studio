@@ -63,6 +63,7 @@ mod tiff;
 mod tiff_reads;
 mod tiles;
 mod vc5;
+mod vc5_lines;
 mod x3f;
 mod x3f_lines;
 

@@ -27,6 +27,8 @@
 //! (LibRaw and rawler both refuse it), so the files were checked by eye.
 
 use crate::Result;
+use crate::vc5_lines::{self, Codebook, Fault};
+use crate::x3f_lines::Bits;
 
 /// The DNG compression code of a VC-5 tile.
 pub(crate) const COMPRESSION: u32 = 9;
@@ -60,9 +62,6 @@ const LARGE_CODEBLOCK: u16 = 0x6000;
 /// The inverse component permutation and transforms, which GPR files do not carry.
 const COMPONENT_TRANSFORMS: [u16; 3] = [0x4001, 0x4002, 0x4003];
 const RAW_FORMAT: u16 = 4;
-
-/// The codeword that closes every highpass band: no samples, special value 1.
-const BAND_END: (u16, i32) = (0, 1);
 
 /// GoPro's table 17: (bits in the codeword, codeword, samples it covers, magnitude).
 #[rustfmt::skip]
@@ -137,6 +136,22 @@ const TABLE17: [(u8, u32, u16, u8); 264] = [
 
 /// Decode a GPR tile of `width` x `height` Bayer samples. `red_first` picks the SDK's two
 /// layouts: RGGB at 14 bits, otherwise GBRG at 12, the depths its DNGs' white levels state.
+/// What a band fault means in a VC-5 tile.
+fn fault(f: Fault) -> crate::Error {
+    match f {
+        Fault::Short => "VC-5 tile ends early",
+        Fault::Code => "VC-5 band holds a codeword outside its codebook",
+        Fault::Run => "VC-5 run passes the end of its band",
+        Fault::End => "VC-5 band does not end with its end marker",
+    }
+    .into()
+}
+
+/// The next `n` bits of the tile, most significant first.
+fn get(bits: &mut Bits, n: u32) -> Result<u32> {
+    bits.get(n).ok_or_else(|| fault(Fault::Short))
+}
+
 pub(crate) fn decode(
     tile: &[u8],
     width: usize,
@@ -144,130 +159,18 @@ pub(crate) fn decode(
     red_first: bool,
 ) -> Result<Vec<u16>> {
     let mut bits = Bits::new(tile);
-    if bits.get(32)? != MAGIC {
+    if get(&mut bits, 32)? != MAGIC {
         return Err("VC-5 tile does not start with its VC-5 tag".into());
     }
     let mut s = Stream::default();
     while s.channel < s.channels.max(1) {
-        let (tag, value) = (bits.get(16)? as u16 as i16, bits.get(16)? as u16);
+        let (tag, value) = (
+            get(&mut bits, 16)? as u16 as i16,
+            get(&mut bits, 16)? as u16,
+        );
         s.segment(tag, value, &mut bits, width, height)?;
     }
     s.finish(width, height, red_first)
-}
-
-/// The bitstream as the SDK reads it: big-endian, most significant bit first, in 32-bit
-/// words. Its segment alignment depends on where in the current word it stands.
-struct Bits<'a> {
-    bytes: &'a [u8],
-    /// Bits consumed.
-    at: usize,
-}
-
-impl<'a> Bits<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
-    }
-
-    /// The next 32 bits without consuming them, zeros past the end.
-    fn peek32(&self) -> u32 {
-        let byte = self.at / 8;
-        let mut word = [0u8; 8];
-        let tail = self.bytes.get(byte..).unwrap_or_default();
-        let n = tail.len().min(8);
-        word[..n].copy_from_slice(&tail[..n]);
-        (u64::from_be_bytes(word) << (self.at % 8) >> 32) as u32
-    }
-
-    fn skip(&mut self, n: usize) -> Result<()> {
-        self.at += n;
-        if self.at > self.bytes.len() * 8 {
-            return Err("VC-5 tile ends early".into());
-        }
-        Ok(())
-    }
-
-    fn get(&mut self, n: u32) -> Result<u32> {
-        let v = if n == 0 { 0 } else { self.peek32() >> (32 - n) };
-        self.skip(n as usize)?;
-        Ok(v)
-    }
-
-    /// Bits left in the word the SDK has buffered.
-    fn buffered(&self) -> usize {
-        (32 - self.at % 32) % 32
-    }
-
-    /// The SDK's `AlignBitsWord`: drop the rest of a partly read word.
-    fn align_word(&mut self) -> Result<()> {
-        self.skip(self.buffered())
-    }
-
-    /// The SDK's `AlignBitsSegment`: to a byte, then whole bytes until the bytes buffered
-    /// count to a multiple of four. Its encoder never leaves an odd number of bytes there.
-    fn align_segment(&mut self) -> Result<()> {
-        self.skip(self.buffered() % 8)?;
-        let bytes = self.buffered() / 8;
-        self.skip((4 - bytes) % 4 * 8)
-    }
-}
-
-/// Table 17 as a lookup on the next 12 bits, with the longer codewords searched in order.
-struct Codebook {
-    /// (codeword bits, samples, magnitude) by the next 12 bits; 0 bits where no short
-    /// codeword fits.
-    short: Vec<(u8, u16, u8)>,
-    long: Vec<(u8, u32, u16, u8)>,
-}
-
-impl Codebook {
-    const SHORT: u8 = 12;
-
-    fn new() -> Self {
-        let mut short = vec![(0, 0, 0); 1 << Self::SHORT];
-        let mut long = Vec::new();
-        for &(size, code, count, value) in &TABLE17 {
-            if size <= Self::SHORT {
-                let spare = Self::SHORT - size;
-                let first = (code << spare) as usize;
-                // The table runs shortest first, and the SDK takes the first codeword that
-                // matches, so an entry already filled stays.
-                for e in &mut short[first..first + (1 << spare)] {
-                    if e.0 == 0 {
-                        *e = (size, count, value);
-                    }
-                }
-            } else {
-                long.push((size, code, count, value));
-            }
-        }
-        Self { short, long }
-    }
-
-    /// The SDK's `GetRlv`: the samples a codeword covers and its unsigned value.
-    fn rlv(&self, bits: &mut Bits) -> Result<(u16, i32)> {
-        let next = bits.peek32();
-        let (size, count, value) = self.short[(next >> (32 - Self::SHORT)) as usize];
-        if size != 0 {
-            bits.skip(size.into())?;
-            return Ok((count, value.into()));
-        }
-        for &(size, code, count, value) in &self.long {
-            if next >> (32 - size) == code {
-                bits.skip(size.into())?;
-                return Ok((count, value.into()));
-            }
-        }
-        Err("VC-5 band holds a codeword outside its codebook".into())
-    }
-
-    /// The SDK's `GetRun`: a nonzero value is followed by its sign, 1 for negative.
-    fn run(&self, bits: &mut Bits) -> Result<(u16, i32)> {
-        let (count, value) = self.rlv(bits)?;
-        if value != 0 && bits.get(1)? == 1 {
-            return Ok((count, -value));
-        }
-        Ok((count, value))
-    }
 }
 
 /// One level of a channel's wavelet tree: four bands of `width` x `height` coefficients.
@@ -330,7 +233,11 @@ impl Stream {
             }
             // A section: its segments follow as they would outside it.
             t if t & LARGE_CHUNK != 0 => {}
-            t if t & SMALL_CHUNK != 0 => bits.skip(v * 32)?,
+            t if t & SMALL_CHUNK != 0 => {
+                if !bits.skip(v * 32) {
+                    return Err(fault(Fault::Short));
+                }
+            }
             _ if optional => {}
             t => return Err(format!("VC-5 tag {t} is not supported").into()),
         }
@@ -370,7 +277,7 @@ impl Stream {
         }
         self.wavelets = vec![levels; CHANNELS];
         self.decoded = vec![0; CHANNELS];
-        self.book = Some(Codebook::new());
+        self.book = Some(Codebook::new(&TABLE17).expect("Table 17 is well formed"));
         Ok(())
     }
 
@@ -388,27 +295,9 @@ impl Stream {
             if self.precision == 0 {
                 return Err("VC-5 lowpass band has no precision".into());
             }
-            for v in data.iter_mut() {
-                *v = bits.get(self.precision)? as u16 as i16;
-            }
-            bits.align_segment()?;
+            vc5_lines::lowpass(bits, data, self.precision).map_err(fault)?;
         } else {
-            bits.align_segment()?;
-            let mut filled = 0;
-            while filled < data.len() {
-                let (count, value) = book.run(bits)?;
-                let end = filled + usize::from(count);
-                data.get_mut(filled..end)
-                    .ok_or("VC-5 run passes the end of its band")?
-                    .fill(value as i16);
-                filled = end;
-            }
-            let (count, value) = book.rlv(bits)?;
-            if count != BAND_END.0 && value != BAND_END.1 {
-                return Err("VC-5 band does not end with its end marker".into());
-            }
-            bits.align_word()?;
-            bits.align_segment()?;
+            vc5_lines::highpass(bits, book, data).map_err(fault)?;
             wavelet.quant[band] = self.quant;
         }
         self.decoded[channel] |= 1 << subband;
@@ -680,7 +569,7 @@ pub(crate) mod tests {
 
     #[gtest]
     fn every_codeword_in_table_17_reads_back_as_itself() {
-        let book = Codebook::new();
+        let book = Codebook::new(&TABLE17).unwrap();
         for &(size, code, count, value) in &TABLE17 {
             let mut w = Writer::default();
             w.put(code, size.into()).put(0b1010_1010, 8);

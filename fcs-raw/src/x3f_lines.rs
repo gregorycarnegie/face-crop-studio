@@ -106,6 +106,8 @@ impl<'a> Bits<'a> {
         ensures
             final(self).wf(),
             final(self).data == old(self).data,
+            ok ==> final(self).at == old(self).at + n,
+            !ok ==> final(self).at == old(self).at,
     {
         if n > self.data.len() * 8 - self.at {
             return false;
@@ -122,6 +124,7 @@ impl<'a> Bits<'a> {
         ensures
             final(self).wf(),
             final(self).data == old(self).data,
+            r is Some ==> final(self).at == old(self).at + n,
             r matches Some(v) ==> n < 32 ==> v < 1u32 << n,
     {
         let v = if n == 0 {

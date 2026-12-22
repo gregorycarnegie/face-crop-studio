@@ -28,6 +28,7 @@ $files = @{
     msb_lines = @('fcs-raw/src/msb_lines.rs', 'raw', 'msb_lines', @('huffman', 'msb_bits'))
     x3f_lines = @('fcs-raw/src/x3f_lines.rs', 'raw', 'x3f_lines')
     radc_lines = @('fcs-raw/src/radc_lines.rs', 'raw', 'radc_lines')
+    vc5_lines = @('fcs-raw/src/vc5_lines.rs', 'raw', 'vc5_lines', @('x3f_lines'))
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -133,6 +134,11 @@ try {
         @('radc_lines', 'while i < h', 'while i <= h', 'RADC line that writes one sample too many'),
         @('radc_lines', 'let b = if x + 1 < width { x + 1 } else { x - 1 };', 'let b = x + 1;', 'RADC interpolation that reads past its row'),
         @('radc_lines', 'if width < 4 || width > 768 || width % 2 != 0 || height > 512 || height % 4 != 0 {', 'if width < 4 || width % 2 != 0 || height > 512 || height % 4 != 0 {', 'RADC decoder that takes rows wider than its planes'),
+        @('vc5_lines', 'if code >> len != 0 {', 'if false {', 'VC-5 codebook that takes a codeword wider than its bits'),
+        @('vc5_lines', 'let (size, count, value) = self.short[(next >> 20u32) as usize];', 'let (size, count, value) = self.short[(next >> 19u32) as usize];', 'VC-5 lookup on a 13-bit prefix'),
+        @('vc5_lines', 'if count > band.len() - filled {', 'if count > band.len() {', 'VC-5 run that passes the end of its band'),
+        @('vc5_lines', '} else if size <= 32 {', '} else if size <= 33 {', 'VC-5 codebook that takes a 33-bit codeword'),
+        @('vc5_lines', 'while i < band.len()', 'while i <= band.len()', 'VC-5 lowpass band that writes one past its end'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),
