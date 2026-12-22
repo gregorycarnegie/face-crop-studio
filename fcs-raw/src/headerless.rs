@@ -12,9 +12,9 @@ use crate::geometry::Rect;
 use crate::{Cfa, Result};
 
 /// The depths and packings dumps use: CHDK packs 10, 12 and 14 bits most significant first
-/// in little-endian words; action cameras write 16-bit words or packed 12-bit; Kodak's
-/// compacts write bytes.
-const LAYOUTS: [(u32, Packing); 10] = [
+/// in little-endian words; action cameras write 16-bit words, packed 12-bit or (Xiro's
+/// Xplorer V drone) packed 10-bit; Kodak's compacts write bytes.
+const LAYOUTS: [(u32, Packing); 11] = [
     (8, Packing::Msb),
     (10, Packing::Msb16),
     (12, Packing::Msb16),
@@ -26,6 +26,7 @@ const LAYOUTS: [(u32, Packing); 10] = [
     (12, Packing::Lsb),
     // Minolta's DiMAGE Z2: most significant bits first in little-endian 32-bit words.
     (12, Packing::Msb32),
+    (10, Packing::Lsb),
 ];
 
 /// Bytes after the last row that a frame may leave over when no frame fits the file exactly
@@ -665,6 +666,23 @@ mod tests {
         expect_that!((raw.width, raw.height), eq((w, h)));
         expect_that!(raw.active_area.0, eq(26));
         expect_that!(raw.active_area.2, eq(w as u32 - 26));
+    }
+
+    #[gtest]
+    fn a_packed_ten_bit_dump_reads_least_significant_first() {
+        // Xiro's Xplorer V: 4320x3240 at 10 bits, least significant first, nothing else.
+        let (w, h) = (480, 300);
+        let samples = frame(w, h, 24);
+        let bytes: Vec<u8> = samples
+            .chunks(4)
+            .flat_map(|g| {
+                let word = g.iter().rev().fold(0u64, |a, &s| a << 10 | u64::from(s));
+                word.to_le_bytes().into_iter().take(5)
+            })
+            .collect();
+        let raw = decode_within(&bytes, usize::MAX).unwrap();
+        expect_that!((raw.width, raw.height), eq((w, h)));
+        expect_that!(raw.data, eq(&samples));
     }
 
     #[gtest]
