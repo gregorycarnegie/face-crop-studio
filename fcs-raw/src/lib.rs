@@ -16,6 +16,7 @@
 
 mod arri;
 mod camera;
+mod cmyg;
 mod color;
 mod crw;
 mod demosaic;

@@ -2,7 +2,8 @@
 //! 64-sample blocks of Huffman-coded differences, the low two bits of 12-bit samples, when
 //! kept, stored apart before them.
 
-use crate::camera::{self, Image};
+use crate::camera::{self, Image, Packing};
+use crate::cmyg;
 use crate::huffman::Bits;
 use crate::{Raw, Result, geometry};
 
@@ -76,10 +77,21 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     if find(RAW_DATA).is_none() {
         return Err("Canon CRW has no raw image".into());
     }
-    let table = find(DECODER_TABLE)
-        .and_then(|d| le32(d, 0))
-        .ok_or("Canon CRW without a decoder table is not supported yet")?;
-    let sensor = find(SENSOR_INFO).ok_or_else(bad)?;
+    let previews: Vec<&[u8]> = find(PREVIEW)
+        .filter(|j| j.starts_with(&[0xFF, 0xD8]))
+        .into_iter()
+        .collect();
+    let table = find(DECODER_TABLE).and_then(|d| le32(d, 0));
+    let Some((sensor, table)) = find(SENSOR_INFO).zip(table) else {
+        // The earliest give only the image's height, and the samples' length.
+        let samples = find(RAW_DATA).unwrap_or_default();
+        let h = find(IMAGE_INFO).and_then(|d| le32(d, 4)).ok_or_else(bad)?;
+        let w = (samples.len() * 4 / 5).checked_div(h).unwrap_or(0);
+        if w == 0 || w.saturating_mul(h) > max_pixels {
+            return Err(format!("Canon CRW has unsupported size {w}x{h}").into());
+        }
+        return uncompressed(samples, w, h, &previews);
+    };
     let field = |k: usize| le16(sensor, 2 * k).ok_or_else(bad);
     let (w, h) = (field(1)?, field(2)?);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
@@ -114,11 +126,34 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         Some(270) => 8,
         _ => 1,
     };
-    let previews: Vec<&[u8]> = find(PREVIEW)
-        .filter(|j| j.starts_with(&[0xFF, 0xD8]))
-        .into_iter()
-        .collect();
     Ok(camera::finish(image, &previews, orientation))
+}
+
+/// The earliest CRWs (the Pro70): no decoder table, the samples 10 bits each, packed most
+/// significant first in little-endian 16-bit words, under a four-colour filter.
+fn uncompressed(samples: &[u8], w: usize, h: usize, previews: &[&[u8]]) -> Result<Raw> {
+    // Measured from LibRaw's samples of the Pro70, which says neither: yellow, cyan / magenta,
+    // green / ..., repeating every 8 rows, and black at 34.
+    const PATTERN: [u8; 16] = [5, 3, 4, 1, 3, 5, 1, 4, 5, 3, 1, 4, 3, 5, 4, 1];
+    const BLACK: f32 = 34.0;
+    if samples.len() != w * h * 10 / 8 {
+        return Err("Canon CRW without a decoder table is not supported yet".into());
+    }
+    let data = camera::unpack_as(samples, w, h, 10, Packing::Msb16, w * 10 / 8, "Canon")?;
+    let full = (0, 0, w as u32, h as u32);
+    let image = Image {
+        width: w,
+        height: h,
+        data,
+        cfa: None,
+        hint: None,
+        area: full,
+        crop: full,
+        black: Some([BLACK; 4]),
+        white: Some(1023.0),
+    };
+    let image = cmyg::developed(image, &PATTERN, 2).ok_or("Canon CRW filter is not supported")?;
+    Ok(camera::finish(image, previews, 1))
 }
 
 /// Whether the file keeps samples' low two bits: the coded stream escapes every 0xFF
@@ -333,6 +368,56 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use proptest::prelude::*;
+
+    /// A CRW whose heap holds `records` (tag, data) and nothing else.
+    fn crw(records: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"II".to_vec();
+        out.extend(26u32.to_le_bytes());
+        out.extend(SIGNATURE);
+        out.resize(26, 0);
+        let mut heap = Vec::new();
+        let mut dir = (records.len() as u16).to_le_bytes().to_vec();
+        for (tag, data) in records {
+            dir.extend(tag.to_le_bytes());
+            dir.extend((data.len() as u32).to_le_bytes());
+            dir.extend((heap.len() as u32).to_le_bytes());
+            heap.extend(data);
+        }
+        let at = heap.len() as u32;
+        heap.extend(dir);
+        heap.extend(at.to_le_bytes());
+        out.extend(heap);
+        out
+    }
+
+    #[gtest]
+    fn the_earliest_crws_are_packed_under_a_four_colour_filter() {
+        let (w, h) = (8usize, 8usize);
+        // Every sample 534, ten bits each, most significant first in little-endian words.
+        let bits: Vec<bool> = (0..w * h)
+            .flat_map(|_| (0..10).rev().map(|i| 534 >> i & 1 == 1))
+            .collect();
+        let samples: Vec<u8> = bits
+            .chunks(16)
+            .flat_map(|word| {
+                word.iter()
+                    .fold(0u16, |a, &b| a << 1 | u16::from(b))
+                    .to_le_bytes()
+            })
+            .collect();
+        let mut info = vec![0u8; 28];
+        info[4..8].copy_from_slice(&(h as u32).to_le_bytes());
+        let raw = decode_within(&crw(&[(RAW_DATA, samples), (IMAGE_INFO, info)]), 1 << 20).unwrap();
+        expect_that!((raw.width, raw.height, raw.cpp), eq((w, h, 3)));
+        // 500 over black in each of C, M, Y and G: red and blue 3/7 of it, green 5/7, on 256.
+        let p = (3 * w + 3) * 3;
+        expect_that!(raw.data[p..p + 3], eq([470, 613, 470]));
+        // Samples not filling the height are refused.
+        let mut info = vec![0u8; 28];
+        info[4..8].copy_from_slice(&7u32.to_le_bytes());
+        let short = crw(&[(RAW_DATA, vec![0; 80]), (IMAGE_INFO, info)]);
+        expect_that!(decode_within(&short, 1 << 20), err(anything()));
+    }
 
     /// Code samples as `decode_blocks` reads them with table `t`, escaping 0xFF bytes;
     /// `None` if a difference needs a code the measured table lacks.

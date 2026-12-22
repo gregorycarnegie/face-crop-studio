@@ -3,6 +3,7 @@
 //! colour fitted to the camera's own JPEG preview (see `fit`), since these files carry no
 //! colour matrix.
 
+use crate::cmyg;
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
@@ -319,15 +320,16 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
     }
     let ycc = tiff.uint_or(raw, PHOTOMETRIC, 0)? == YCBCR;
-    if !ycc
-        && tiff
-            .bytes_of(raw, CFA_PATTERN)?
-            .is_some_and(|p| p.iter().any(|&c| c > 2))
-    {
-        return Err(
-            format!("{make} RAW with a four-colour (CMYG) filter is not supported yet").into(),
-        );
-    }
+    // A four-colour (CMYG) filter, and how many colours it repeats across.
+    let complementary = match tiff.bytes_of(raw, CFA_PATTERN)? {
+        Some(p) if !ycc && p.iter().any(|&c| c > 2) => {
+            let across = tiff
+                .get(raw, CFA_REPEAT_PATTERN_DIM)?
+                .and_then(|d| d.get(1).copied());
+            Some((p, across.unwrap_or(2.0) as usize))
+        }
+        _ => None,
+    };
     let bits = tiff.uint_or(raw, BITS_PER_SAMPLE, 16)?;
     let compression = tiff.uint_or(raw, COMPRESSION, UNCOMPRESSED)?;
     let mut pedestal = 0.0; // added to the black level, for samples lifted off zero
@@ -544,7 +546,13 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .or_else(|| Some(*tiff.get(raw, WHITE_LEVEL).ok()??.first()? as f32 + pedestal))
         .or(curve_top)
         .filter(|_| !ycc); // the sensor's, not that of YCbCr developed from it
-    Ok(Image {
+    // Nikon's CMYG Coolpix (the E5700) store the even rows, then the odd.
+    // shortcut: keyed on make, seen on one camera; read it from the samples if another differs.
+    let data = match complementary {
+        Some(_) if make.starts_with("NIKON") => interleaved(&data, w, h),
+        _ => data,
+    };
+    let image = Image {
         width: w,
         height: h,
         data,
@@ -556,7 +564,24 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         crop,
         black,
         white,
-    })
+    };
+    match complementary {
+        Some((pattern, across)) => cmyg::developed(image, pattern, across).ok_or_else(|| {
+            format!("{make} RAW with this four-colour filter is not supported yet").into()
+        }),
+        None => Ok(image),
+    }
+}
+
+/// `h` rows of `w` stored as two fields, the even rows then the odd, put back in order.
+fn interleaved(data: &[u16], w: usize, h: usize) -> Vec<u16> {
+    let even = h.div_ceil(2);
+    (0..h)
+        .flat_map(|y| {
+            let at = if y % 2 == 0 { y / 2 } else { even + y / 2 };
+            data[at * w..(at + 1) * w].iter().copied()
+        })
+        .collect()
 }
 
 /// Lossless tiles whose JPEG holds each 2x2 filter quad as one four-component sample, half
@@ -1801,6 +1826,16 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use rstest::rstest;
+
+    #[gtest]
+    fn two_fields_are_put_back_in_row_order() {
+        // Rows 0, 2, 4, then 1, 3, of two samples each.
+        let stored = [0, 0, 2, 2, 4, 4, 1, 1, 3, 3];
+        expect_that!(
+            interleaved(&stored, 2, 5),
+            eq(&vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4])
+        );
+    }
 
     proptest::proptest! {
         #[test]
