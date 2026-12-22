@@ -188,14 +188,14 @@ pub(crate) fn decode(
             continue;
         }
         let (x0, x1) = (i * BLOCK, i * BLOCK + stripe.width);
-        let seam = if i > 0 && complete(i - 1) {
-            x0
-        } else if complete(i + 1) {
-            x1
-        } else {
-            continue;
-        };
-        let cut = trusted_rows(&output, width, seam, if xtrans { 6 } else { 2 }, *rows);
+        let seams: Vec<usize> = [
+            (i > 0 && complete(i - 1)).then_some(x0),
+            complete(i + 1).then_some(x1),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let cut = trusted_rows(&output, width, &seams, if xtrans { 6 } else { 2 }, *rows);
         for row in output.chunks_exact_mut(width).take(*rows).skip(cut) {
             row[x0..x1].fill(0);
         }
@@ -205,29 +205,39 @@ pub(crate) fn decode(
 
 /// How many of a damaged stripe's `rows` to keep: corrupt bytes can decode for hundreds of
 /// rows before a code breaks (a GFX100S II file: 150 groups of vertical streaks), so walk
-/// back while the stripe's edge breaks from a complete neighbour's, 24 rows at a time.
-/// `seam` is the first column right of the edge; `d` the distance between same-colour columns.
-fn trusted_rows(image: &[u16], width: usize, seam: usize, d: usize, rows: usize) -> usize {
-    if seam < 3 * d || seam + 3 * d > width {
+/// back while the stripe's edges break from its complete neighbours', 24 rows at a time.
+/// `seams` are the first columns right of those edges; `d` the distance between same-colour
+/// columns. With two, both must break: a real edge lies on one stripe boundary now and then
+/// (a test chart's patch on the X-T4's), on both of one stripe's almost never. Measured on
+/// the corpus's 46 intact compressed RAFs as if each stripe failed at every group: with two
+/// seams no rollback past 12 rows; with one (an edge stripe, or a damaged neighbour) 0.0-2.3%
+/// of failure points lose rows, up to 252 on X-Trans, 48 on Bayer.
+fn trusted_rows(image: &[u16], width: usize, seams: &[usize], d: usize, rows: usize) -> usize {
+    let seams: Vec<usize> = seams
+        .iter()
+        .copied()
+        .filter(|&s| s >= 3 * d && s + 3 * d <= width)
+        .collect();
+    if seams.is_empty() {
         return rows;
     }
     let step =
         |x: usize, y: usize| u64::from(image[y * width + x].abs_diff(image[y * width + x + d]));
-    let mut cut = rows;
-    while cut >= 24 {
+    let breaks = |seam: usize, y0: usize| {
         let (mut across, mut beside) = (0, 0);
-        for y in cut - 24..cut {
+        for y in y0..y0 + 24 {
             across += (seam - d..seam).map(|x| step(x, y)).sum::<u64>();
             beside += (seam - 3 * d..seam - d)
                 .chain(seam..seam + 2 * d)
                 .map(|x| step(x, y))
                 .sum::<u64>();
         }
-        // beside has four times the pairs; in that file an intact edge measured at most 2.9
-        // times their mean, the streaks 3.3 within 48 rows of their start and up to 9 later
-        if across * 4 <= beside * 3 {
-            break;
-        }
+        // beside has four times the pairs; on the GFX100S II an intact edge measured at most
+        // 2.9 times their mean, the streaks 3.3 within 48 rows of their start and up to 9 later
+        across * 4 > beside * 3
+    };
+    let mut cut = rows;
+    while cut >= 24 && seams.iter().all(|&s| breaks(s, cut - 24)) {
         cut -= 6;
     }
     cut
@@ -253,7 +263,7 @@ fn decode_stripe(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::raf_lines::{Bits, MASKS, even_prediction};
     use proptest::prelude::*;
@@ -323,7 +333,7 @@ mod tests {
             .collect()
     }
 
-    fn compressed(bits: u32, xtrans: bool, quantizers: Option<&[u8]>) -> Vec<u8> {
+    pub(crate) fn compressed(bits: u32, xtrans: bool, quantizers: Option<&[u8]>) -> Vec<u8> {
         let groups = quantizers.map_or(3, <[u8]>::len);
         let stream = zero_stream(bits, xtrans, quantizers);
         // Two stripes; the second is mostly padding, which must never enter the output.
@@ -402,10 +412,68 @@ mod tests {
                 *v = 3000 + ((x + y / 7) % 3) as u16 * 40;
             }
         }
-        assert_eq!(trusted_rows(&image, width, 8, 2, rows), 60);
-        assert_eq!(trusted_rows(&image, width, 8, 2, 54), 54);
-        // too narrow a neighbour to judge by
-        assert_eq!(trusted_rows(&image, width, 4, 2, rows), rows);
+        assert_eq!(trusted_rows(&image, width, &[8], 2, rows), 60);
+        assert_eq!(trusted_rows(&image, width, &[8], 2, 54), 54);
+        // too narrow a neighbour to judge by, or none
+        assert_eq!(trusted_rows(&image, width, &[4], 2, rows), rows);
+        assert_eq!(trusted_rows(&image, width, &[], 2, rows), rows);
+    }
+
+    /// Three 24-column stripes of textured ramp, 150 rows; the middle one's columns from
+    /// `onset` set to `streak(x, y)` when it is given, and a vertical step of `edge` on the
+    /// boundary at column 24.
+    fn three_stripes(onset: usize, edge: u16, streak: Option<fn(usize, usize) -> u16>) -> Vec<u16> {
+        (0..72 * 150)
+            .map(|i| {
+                let (x, y) = (i % 72, i / 72);
+                let texture = ((x * 7919 + y * 104_729) % 23) as u16;
+                match streak {
+                    Some(f) if y >= onset && (24..48).contains(&x) => f(x, y),
+                    _ => 1000 + x as u16 * 3 + texture + if x >= 24 { edge } else { 0 },
+                }
+            })
+            .collect()
+    }
+
+    proptest! {
+        /// Streaks from any group, decoding on for up to 60 rows: rolled back to within one
+        /// window of their start, never into the rows before it, Bayer or X-Trans.
+        #[test]
+        fn streaks_on_both_edges_roll_back_to_their_start(
+            group in 4usize..18,
+            more in 0usize..11,
+            d in prop::sample::select(vec![2usize, 6]),
+        ) {
+            let onset = group * 6;
+            let rows = (onset + more * 6).min(150);
+            let image = three_stripes(onset, 0, Some(|x, y| 3000 + ((x + y / 7) % 3) as u16 * 40));
+            let cut = trusted_rows(&image, 72, &[24, 48], d, rows);
+            prop_assert!(onset <= cut && cut <= onset + 24 && cut <= rows, "{onset} {rows} {cut}");
+        }
+    }
+
+    /// A real step on one stripe boundary looks like damage there; with the far boundary
+    /// intact the stripe keeps its rows, with that boundary alone it cannot tell.
+    #[test]
+    fn a_real_edge_on_one_boundary_is_not_damage_when_the_other_agrees() {
+        let image = three_stripes(150, 2000, None);
+        for d in [2, 6] {
+            assert_eq!(trusted_rows(&image, 72, &[24, 48], d, 120), 120);
+            assert!(trusted_rows(&image, 72, &[24], d, 120) < 120);
+        }
+        // Streaks that meet the right neighbour are not rolled back either.
+        let image = three_stripes(
+            60,
+            0,
+            Some(|x, y| {
+                if x < 36 {
+                    3000
+                } else {
+                    1000 + x as u16 * 3 + ((x * 7919 + y * 104_729) % 23) as u16
+                }
+            }),
+        );
+        assert_eq!(trusted_rows(&image, 72, &[24, 48], 2, 120), 120);
     }
 
     #[test]
