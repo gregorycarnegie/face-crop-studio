@@ -322,9 +322,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 .ok_or("Pentax compressed RAW lacks its Huffman table")?;
             pentax::decode(&strips(tiff, raw)?, w, h, table, note.little)?
         }
-        // Pentax and Samsung label plain packed samples PackBits; Samsung's 32769 holds
-        // 16-bit words and its 32770, without a table of row pointers, 12-bit packing.
-        // Samsung's own 32773 is coded unless the strip holds every sample.
+        // Samsung's 32773 (PackBits to others) is coded unless the strip holds every sample.
         PACKBITS
             if make.eq_ignore_ascii_case("samsung")
                 && strips(tiff, raw)?.len() < w * h * bits as usize / 8 =>
@@ -338,6 +336,9 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 bits,
             )?
         }
+        // Pentax and Samsung label plain packed samples PackBits. 32769 holds 16-bit words
+        // (Samsung) or padded 12-bit packing (Epson); Samsung's 32770 without a table of
+        // row starts, 12-bit packing.
         PACKBITS | SAMSUNG_WORDS => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
         SAMSUNG_PACKED if !raw.has(SAMSUNG_ROWS) => {
             unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?
@@ -571,6 +572,8 @@ pub(crate) enum Packing {
     /// As `Lsb`, with a byte of padding after every 15 (ten 12-bit samples in 16 bytes:
     /// Olympus E-300 and E-330).
     LsbPadded,
+    /// As `Msb`, padded as `LsbPadded` is (Epson R-D1).
+    MsbPadded,
 }
 
 impl Packing {
@@ -580,7 +583,7 @@ impl Packing {
             Packing::Le16 | Packing::Be16 => w.checked_mul(2),
             Packing::Msb | Packing::Lsb => geometry::row_bytes(w, bits as usize),
             Packing::Msb32 => geometry::row_bytes(w, bits as usize).map(|n| n.next_multiple_of(4)),
-            Packing::LsbPadded => {
+            Packing::LsbPadded | Packing::MsbPadded => {
                 geometry::row_bytes(w, bits as usize).map(|n| n.div_ceil(15) * 16)
             }
         }
@@ -631,15 +634,20 @@ impl Packing {
                     .collect();
                 packed::unpack(&swapped, n, 1, w, bits)?
             }
-            Packing::LsbPadded => {
+            Packing::LsbPadded | Packing::MsbPadded => {
                 let n = self.row_bytes(w, bits)?;
                 let bare: Vec<u8> = row
                     .get(..n)?
                     .chunks(16)
-                    .flat_map(|c| &c[..15])
+                    .flat_map(|c| &c[..c.len().min(15)])
                     .copied()
                     .collect();
-                Packing::Lsb.unpack_row(&bare, w, bits)?
+                let inner = if self == Packing::LsbPadded {
+                    Packing::Lsb
+                } else {
+                    Packing::Msb
+                };
+                inner.unpack_row(&bare, w, bits)?
             }
         })
     }
@@ -677,9 +685,10 @@ pub(crate) fn unpack_choose(
         Packing::Lsb,
         Packing::Msb32,
         Packing::LsbPadded,
+        Packing::MsbPadded,
     ] {
         if bits >= 16 && !matches!(packing, Packing::Le16 | Packing::Be16)
-            || packing == Packing::LsbPadded && bits != 12
+            || matches!(packing, Packing::LsbPadded | Packing::MsbPadded) && bits != 12
         {
             continue;
         }
@@ -1353,6 +1362,23 @@ mod tests {
                 }).collect();
                 padded.resize(Packing::LsbPadded.row_bytes(samples.len(), 12).unwrap(), 0xEE);
                 let got = Packing::LsbPadded.unpack_row(&padded, samples.len(), 12);
+                proptest::prop_assert_eq!(got, Some(samples.clone()));
+                // Most significant first, padded the same way.
+                let msb: Vec<u8> = samples
+                    .chunks(2)
+                    .flat_map(|p| {
+                        let (a, b) = (p[0], p.get(1).copied().unwrap_or(0));
+                        [(a >> 4) as u8, ((a & 15) << 4 | b >> 8) as u8, b as u8]
+                    })
+                    .collect::<Vec<u8>>()
+                    .chunks(15)
+                    .flat_map(|c| {
+                        let mut c = c.to_vec();
+                        c.resize(16, 0xEE);
+                        c
+                    })
+                    .collect();
+                let got = Packing::MsbPadded.unpack_row(&msb, samples.len(), 12);
                 proptest::prop_assert_eq!(got, Some(samples));
             }
         }
