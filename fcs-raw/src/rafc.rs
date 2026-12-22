@@ -211,7 +211,9 @@ pub(crate) fn decode(
 /// (a test chart's patch on the X-T4's), on both of one stripe's almost never. Measured on
 /// the corpus's 46 intact compressed RAFs as if each stripe failed at every group: with two
 /// seams no rollback past 12 rows; with one (an edge stripe, or a damaged neighbour) 0.0-2.3%
-/// of failure points lose rows, up to 252 on X-Trans, 48 on Bayer.
+/// of failure points lose rows, up to 252 on X-Trans, 48 on Bayer. So one seam on X-Trans
+/// rolls back at most 48 rows; on Bayer it stays unbounded, as corruption trials there decode
+/// thousands of rows of garbage and no intact file lost more than 48.
 fn trusted_rows(image: &[u16], width: usize, seams: &[usize], d: usize, rows: usize) -> usize {
     let seams: Vec<usize> = seams
         .iter()
@@ -236,8 +238,13 @@ fn trusted_rows(image: &[u16], width: usize, seams: &[usize], d: usize, rows: us
         // 2.9 times their mean, the streaks 3.3 within 48 rows of their start and up to 9 later
         across * 4 > beside * 3
     };
+    let floor = if seams.len() == 1 && d == 6 {
+        rows.saturating_sub(48)
+    } else {
+        0
+    };
     let mut cut = rows;
-    while cut >= 24 && seams.iter().all(|&s| breaks(s, cut - 24)) {
+    while cut >= 24 && cut > floor && seams.iter().all(|&s| breaks(s, cut - 24)) {
         cut -= 6;
     }
     cut
@@ -461,6 +468,8 @@ pub(crate) mod tests {
             assert_eq!(trusted_rows(&image, 72, &[24, 48], d, 120), 120);
             assert!(trusted_rows(&image, 72, &[24], d, 120) < 120);
         }
+        // One X-Trans seam rolls back at most 48 rows.
+        assert_eq!(trusted_rows(&image, 72, &[24], 6, 120), 72);
         // Streaks that meet the right neighbour are not rolled back either.
         let image = three_stripes(
             60,
