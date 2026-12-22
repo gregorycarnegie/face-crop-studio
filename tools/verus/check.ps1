@@ -138,6 +138,7 @@ try {
         @('x3f_lines', 'if b.len() < 2 || m > b.len() - 2 {', 'if b.len() < 2 {', 'X3F mapping that reads past its table'),
         @('radc_lines', 'self.pos = if self.pos + 4 <= self.data.len() + SLACK {', 'self.pos = if true {', 'RADC reader that runs on past its slack'),
         @('radc_lines', '(a[up + x] as i32 + a[here + x + 1] as i32) / 2', '(a[up + x] as i32 + a[here + x + 2] as i32) / 2', 'RADC chroma prediction that reads past its row'),
+        @('radc_lines', 'let n = if col > 2 { (rd.sym(lut, 9) + 1).max(1) } else { 1 };', 'let n = if col > 2 { rd.sym(lut, 9) + 1 } else { 1 };', 'RADC run of length 0 that never ends'),
         @('radc_lines', 'let x = col + 1 - k % 2;', 'let x = col + 2 - k % 2;', 'RADC cell past its column pair'),
         @('radc_lines', 'while i < h', 'while i <= h', 'RADC line that writes one sample too many'),
         @('radc_lines', 'let b = if x + 1 < width { x + 1 } else { x - 1 };', 'let b = x + 1;', 'RADC interpolation that reads past its row'),
@@ -204,7 +205,7 @@ try {
         & $verus --crate-type lib --no-cheating $mutantWrapperPath *> $log
         $ErrorActionPreference = 'Stop'
         if ($LASTEXITCODE -eq 0) { throw "Verus accepted a $($m[3])" }
-        if (!(Select-String -Path $log -Pattern 'invariant not satisfied|postcondition not satisfied|precondition not satisfied|precondition not met: index in bounds|assertion failed|requires not satisfied|callee\.requires' -Quiet)) {
+        if (!(Select-String -Path $log -Pattern 'invariant not satisfied|postcondition not satisfied|precondition not satisfied|precondition not met: index in bounds|assertion failed|requires not satisfied|callee\.requires|decreases not satisfied' -Quiet)) {
             Get-Content $log
             throw "Mutation failed for an unexpected reason: $($m[3])"
         }

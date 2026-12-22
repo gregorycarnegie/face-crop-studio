@@ -200,8 +200,6 @@ fn cell(base: usize, col: usize, k: usize) -> (r: (usize, usize, usize))
 }
 
 /// Decode one pass of the plane at `base`: fills rows 1 and 2 over columns `0..h`.
-// A run of length 0 leaves the column where it was, so the loop has no measure that shrinks.
-#[verifier::exec_allows_no_decreases_clause]
 pub fn pass(
     rd: &mut Bits,
     lut: &[[u16; 256]; 18],
@@ -236,7 +234,9 @@ pub fn pass(
             s <= 8,
             1 <= m < 64,
             2 <= lit_shift <= 3,
+        decreases col,
     {
+        let ghost start = col;
         let t = rd.sym(lut, s);
         s = if t < 0 || t > 8 { 8 } else { t as usize };
         if 1 <= s && s <= 7 {
@@ -301,8 +301,15 @@ pub fn pass(
                     base + PLANE <= a.len(),
                     h + 2 <= COLS,
                     col <= h,
+                    0 < start,
+                    col <= start,
+                ensures
+                    col < start,
+                decreases col,
             {
-                let n = if col > 2 { rd.sym(lut, 9) + 1 } else { 1 };
+                let ghost before = col;
+                // The table's runs are 1 to 9 long: the bound only proves the loop ends.
+                let n = if col > 2 { (rd.sym(lut, 9) + 1).max(1) } else { 1 };
                 let mut k: i32 = 0;
                 while k < 8 && k < n && col > 0
                     invariant
@@ -313,6 +320,10 @@ pub fn pass(
                         h + 2 <= COLS,
                         col <= h,
                         0 <= k <= 8,
+                        col < before || (k == 0 && col == before),
+                        1 <= n,
+                    ensures
+                        col < before || col == 0,
                     decreases 8 - k,
                 {
                     if col < 2 {
@@ -352,6 +363,9 @@ pub fn pass(
                         }
                     }
                     k += 1;
+                }
+                proof {
+                    assert(before > 0 ==> col < before);
                 }
                 if n != 9 {
                     break;
