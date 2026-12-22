@@ -100,7 +100,9 @@ pub struct Raw {
     /// The colour profile's tone curve: linear (input, output) points from (0, 0) to (1, 1).
     pub tone_curve: Option<Vec<[f32; 2]>>,
     /// The exposure to develop at, in EV: BaselineExposure plus the profile's
-    /// BaselineExposureOffset.
+    /// BaselineExposureOffset. Set it before [`Raw::develop`] to override what the file
+    /// asks for: `0.0` develops as LibRaw and rawler do, and `exposure.min(1.0)` tames the
+    /// +2 to +4 EV some cinema cameras (Blackmagic) declare on data already well exposed.
     pub exposure: f32,
     /// EXIF orientation, 1 to 8.
     pub orientation: u16,

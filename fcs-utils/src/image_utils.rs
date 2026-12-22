@@ -96,7 +96,9 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         pool.install(|| -> std::result::Result<_, String> {
             if is_dng {
                 let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-                let raw = fcs_raw::decode(&bytes).map_err(|e| e.to_string())?;
+                let mut raw = fcs_raw::decode(&bytes).map_err(|e| e.to_string())?;
+                // Blackmagic DNGs ask for +2 to +4 EV on data already well exposed.
+                raw.exposure = raw.exposure.min(1.0);
                 let image = raw.develop().map_err(|e| e.to_string())?;
                 let rgb = RgbImage::from_raw(image.width as u32, image.height as u32, image.pixels)
                     .ok_or("developed DNG has a mismatched buffer")?;
