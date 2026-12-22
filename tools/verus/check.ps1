@@ -110,6 +110,7 @@ try {
         @('packed', 'let b1: u32 = if end - i > 1 {', 'let b1: u32 = if src.len() - i > 1 {', 'bit unpacker that reads into the next row'),
         @('packed', 'let i = start + bit / 8;', 'let i = bit / 8;', 'bit unpacker that ignores the row start'),
         @('packed', 'if row_bits > row_capacity {', 'if false {', 'bit unpacker that accepts rows too short for their samples'),
+        @('packed', 'if bits == 0 || bits > 16 {', 'if bits > 16 {', 'bit unpacker that takes a depth of 0'),
         @('bwt', 'start.set(b, at + 1);', 'start.set(b, at);', 'counting sort that puts equal bytes on one row'),
         @('bwt', 'sum += count[b];', 'sum += count[b] / 2;', 'counting sort whose byte values overlap'),
         @('bwt', '        p = next[p] as usize;', '        p = next[origin] as usize;', 'walk that restarts at every step'),

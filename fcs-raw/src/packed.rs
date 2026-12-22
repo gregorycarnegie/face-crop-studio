@@ -32,16 +32,20 @@ pub open spec fn sample(src: Seq<u8>, start: int, end: int, k: int, bits: u32) -
 }
 
 /// Unpack `rows` rows of `cols` samples of `bits` bits, each row `row_bytes` long, from the
-/// start of `src`. `None` when a row's samples do not fit its bytes or `src` is too short.
+/// start of `src`. `None` when `bits` is not 1 to 16, a row's samples do not fit its bytes or
+/// `src` is too short.
 pub fn unpack(src: &[u8], row_bytes: usize, rows: usize, cols: usize, bits: u32) -> (out: Option<Vec<u16>>)
-    requires
-        1 <= bits <= 16,
     ensures
+        out is Some ==> 1 <= bits <= 16,
         out is Some ==> cols * bits <= row_bytes * 8 && rows * row_bytes <= src.len(),
         out matches Some(v) ==> v.len() == rows * cols && forall|r: int, k: int|
             0 <= r < rows && 0 <= k < cols ==> #[trigger] v[r * cols + k]
                 == sample(src@, r * row_bytes, (r + 1) * row_bytes, k, bits),
 {
+    // A TIFF can state any depth, 0 included.
+    if bits == 0 || bits > 16 {
+        return None;
+    }
     let row_bits = cols.checked_mul(bits as usize)?;
     let row_capacity = row_bytes.checked_mul(8)?;
     if row_bits > row_capacity {
@@ -192,6 +196,13 @@ mod tests {
         expect_that!(unpack(&[0; 3], 3, 1, 3, 12), none()); // 36 bits in 24
         expect_that!(unpack(&[0; 5], 3, 2, 2, 12), none()); // second row missing a byte
         expect_that!(unpack(&[0; 3], usize::MAX, 1, 1, 8), none());
+    }
+
+    #[gtest]
+    fn refuses_depths_outside_one_to_sixteen() {
+        // A zero depth fits any row in no bytes, which used to index past them.
+        expect_that!(unpack(&[0xAB; 16], 0, 1, 4, 0), none());
+        expect_that!(unpack(&[0xAB; 16], 16, 1, 4, 17), none());
     }
 
     proptest! {
