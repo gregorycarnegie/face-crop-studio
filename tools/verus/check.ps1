@@ -34,6 +34,7 @@ $files = @{
     jpeg_lines = @('fcs-raw/src/jpeg_lines.rs', 'raw', 'jpeg_lines', @('huffman', 'tiles'))
     raf_lines = @('fcs-raw/src/raf_lines.rs', 'raw', 'raf_lines')
     pana_lines = @('fcs-raw/src/pana_lines.rs', 'raw', 'pana_lines')
+    phaseone_lines = @('fcs-raw/src/phaseone_lines.rs', 'raw', 'phaseone_lines', @('words'))
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -166,6 +167,11 @@ try {
         @('pana_lines', 'let per_word = (128 / bits.max(1)) as usize;', 'let per_word = (129 / bits.max(1)) as usize;', 'Panasonic samples past their word'),
         @('pana_lines', 'if bits == 12 { (8, 4) } else { (10, 3) };', 'if bits == 12 { (8, 5) } else { (10, 3) };', 'Panasonic format 6 block past 128 bits'),
         @('pana_lines', 'word |= (data[b * 16 + i] as u128)', 'word |= (data[b * 16 + i + 1] as u128)', 'Panasonic format 6 byte past the data'),
+        @('phaseone_lines', 'len[c] = LENGTHS[(zeros - 1) * 2 + b as usize];', 'len[c] = LENGTHS[zeros * 2 + b as usize];', 'Phase One length past its table'),
+        @('phaseone_lines', 'return (last + bit(bits)).min(SV2_LITERAL);', 'return last + bit(bits);', 'Phase One Sv2 range past literal'),
+        @('phaseone_lines', 'if zeros >= 6 || bit(bits) != 0 {', 'if zeros >= 7 || bit(bits) != 0 {', 'Phase One Sv2 prefix past its table'),
+        @('phaseone_lines', 'let (p, n) = (i % 2, range[i % 2]);', 'let (p, n) = (i % 2, range[i % 3]);', 'Phase One Sv2 parity past its ranges'),
+        @('phaseone_lines', 'if x + k < w {', 'if x + k <= w {', 'Hasselblad sample past its row'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

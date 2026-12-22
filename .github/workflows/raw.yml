@@ -83,7 +83,7 @@ jobs:
         run: ./tools/verus/setup.ps1
       - name: Verify fcs-raw's readers and reject broken ones
         shell: pwsh
-        run: ./tools/verus/check.ps1 -Only tiles,tiff_reads,huffman,packed,bwt,cr3_lines,msb_bits,nikon_lines,msb_lines,x3f_lines,radc_lines,vc5_lines,words,samsung_lines,jpeg_lines,raf_lines,pana_lines
+        run: ./tools/verus/check.ps1 -Only tiles,tiff_reads,huffman,packed,bwt,cr3_lines,msb_bits,nikon_lines,msb_lines,x3f_lines,radc_lines,vc5_lines,words,samsung_lines,jpeg_lines,raf_lines,pana_lines,phaseone_lines
 
   lean:
     name: Lean geometry

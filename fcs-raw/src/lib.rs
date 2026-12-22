@@ -54,6 +54,7 @@ mod pana_lines;
 mod panasonic;
 mod pentax;
 mod phaseone;
+mod phaseone_lines;
 mod radc;
 mod radc_lines;
 mod raf_lines;

@@ -75,7 +75,8 @@ picture survives, decoding fails.
   Phase One, Hasselblad and Samsung share (`words.rs`), Samsung's three compressed line
   loops (`samsung_lines.rs`), lossless JPEG's difference decoding and line loops,
   subsampled scans included (`jpeg_lines.rs`), compressed RAF's entropy coder and
-  stripe loop (`raf_lines.rs`), and Panasonic's 2007-2017 compressor, packed words and format 6 (`pana_lines.rs`).
+  stripe loop (`raf_lines.rs`), Panasonic's 2007-2017 compressor, packed words and format 6 (`pana_lines.rs`), and
+  Phase One's IIQ and Sv2 rows and Hasselblad's predictor-8 rows (`phaseone_lines.rs`).
   Every read
   stays in bounds, nothing overflows, and where a file states a specification (the
   readers, Huffman decode, tile placement), every output equals it.

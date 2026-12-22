@@ -9,7 +9,7 @@
 //! alone, bit for bit on the corpus's eight IIQ Sv2 files.
 
 use crate::camera::{self, Image};
-use crate::words::Words;
+use crate::phaseone_lines::{row, sv2_row};
 use crate::{Raw, Result};
 
 const BASE: usize = 8;
@@ -26,14 +26,6 @@ const FORMAT: u32 = 0x10e;
 const DATA: u32 = 0x10f;
 const ROWS: u32 = 0x21c;
 const BLACK: u32 = 0x21d;
-
-/// The bit lengths a row's unary prefixes choose between, two to a prefix length.
-const LENGTHS: [u32; 10] = [8, 7, 6, 9, 11, 10, 5, 12, 14, 13];
-/// The length that means a whole 16-bit sample follows.
-const LITERAL: u32 = 14;
-/// IIQ Sv2's ranges for a prefix of 2 to 6 zeros, by the bit after it; 12 means literal.
-const SV2_RANGES: [[u32; 2]; 5] = [[6, 5], [4, 7], [9, 8], [3, 10], [12, 11]];
-const SV2_LITERAL: u32 = 12;
 
 pub(crate) fn is_iiq(bytes: &[u8]) -> bool {
     bytes.get(BASE..BASE + MAGIC.len()) == Some(MAGIC)
@@ -74,92 +66,6 @@ impl<'a> Directory<'a> {
         let at = BASE.checked_add(at as usize)?;
         self.bytes.get(at..at.checked_add(size as usize)?)
     }
-}
-
-/// One row of `w` samples coded from `data`: every eight columns a unary prefix per
-/// column parity picks a bit length; each sample adds a difference to the last of its
-/// parity, or at the literal length replaces it. The last columns are all literal.
-fn row(data: &[u8], w: usize) -> Vec<u16> {
-    let mut bits = Words::new(data);
-    let (mut len, mut pred) = ([0u32; 2], [0i32; 2]);
-    let mut out = Vec::with_capacity(w);
-    for x in 0..w {
-        if x >= w & !7 {
-            len = [LITERAL; 2];
-        } else if x % 8 == 0 {
-            for l in &mut len {
-                let mut zeros = 0;
-                while zeros < 5 && bits.take(1) == 0 {
-                    zeros += 1;
-                }
-                // A one at once keeps the length; one to five zeros pick from the table.
-                if zeros > 0 {
-                    *l = LENGTHS[(zeros - 1) * 2 + bits.take(1) as usize];
-                }
-            }
-        }
-        let p = &mut pred[x & 1];
-        let n = len[x & 1];
-        *p = if n == LITERAL {
-            bits.take(16) as i32
-        } else {
-            // A length never chosen (damage) reads nothing and adds nothing.
-            *p + bits.take(n) as i32 + 1 - (1 << n.saturating_sub(1))
-        };
-        out.push((*p).clamp(0, 0xffff) as u16);
-    }
-    out
-}
-
-/// An IIQ Sv2 range code: "1" then a bit keeps the last range or adds one, "01" takes one
-/// away, and two to six zeros then a bit (the sixth zero needing no closing one) name it.
-fn sv2_range(bits: &mut Words, last: u32) -> u32 {
-    if bits.take(1) == 1 {
-        return (last + bits.take(1)).min(SV2_LITERAL);
-    }
-    let mut zeros = 1;
-    while zeros < 6 && bits.take(1) == 0 {
-        zeros += 1;
-    }
-    if zeros == 1 {
-        // A range of nothing is damage; keep reading one-bit ranges.
-        return last.saturating_sub(1).max(1);
-    }
-    SV2_RANGES[zeros - 2][bits.take(1) as usize]
-}
-
-/// One IIQ Sv2 row of `w` (at least 8) samples, 14 bits each: a 33-bit header, eight
-/// literals, then eight columns at a time a range per column parity and a field width for
-/// both. Each sample adds to the last of its parity a difference in that range, its field
-/// scaled to it (the low bits dropped, and a one added); the literal range replaces it.
-/// The columns past the last multiple of eight are literal.
-fn sv2_row(data: &[u8], w: usize) -> Vec<u16> {
-    let mut bits = Words::new(data);
-    bits.take(32);
-    bits.take(1);
-    let mut out: Vec<i32> = (0..8).map(|_| bits.take(14) as i32).collect();
-    let mut last = [out[6], out[7]];
-    let mut range = [SV2_LITERAL; 2];
-    for _ in (8..w & !7).step_by(8) {
-        range = range.map(|r| sv2_range(&mut bits, r));
-        let width = if bits.take(1) == 1 {
-            3
-        } else {
-            4 + bits.take(2)
-        };
-        for i in 0..8 {
-            let (p, n) = (i & 1, range[i & 1]);
-            last[p] = if n >= SV2_LITERAL {
-                bits.take(14) as i32
-            } else {
-                let field = (i64::from(bits.take(width)) << n >> width) as i32;
-                last[p] + field + 1 - (1 << (n - 1))
-            };
-            out.push(last[p]);
-        }
-    }
-    out.extend((out.len()..w).map(|_| bits.take(14) as i32));
-    out.iter().map(|&v| v.clamp(0, 0x3fff) as u16).collect()
 }
 
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
@@ -247,6 +153,8 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phaseone_lines::{SV2_LITERAL, sv2_range};
+    use crate::words::Words;
     use googletest::prelude::*;
 
     /// MSB-first bits packed into little-endian 32-bit words.

@@ -5,7 +5,7 @@
 //! The code was measured against LibRaw's output on three models (H5D-40, CFV-50, X2D).
 
 use crate::Result;
-use crate::words::Words;
+use crate::phaseone_lines::{self, Fault};
 
 /// The code when the stream has no table (most files): codes per length, 1 to 16 bits,
 /// and the difference lengths they stand for, in order.
@@ -84,39 +84,13 @@ pub(crate) fn decode(scan: &Scan, w: usize, h: usize) -> Result<Vec<u16>> {
         next += usize::from(count);
         code <<= 1;
     }
-    let mut bits = Words::new(scan.data);
-    let mut out = vec![0u16; w * h];
-    for row in out.chunks_exact_mut(w.max(1)) {
-        let mut pred = [32768i32; 2];
-        for x in (0..w).step_by(2) {
-            let mut len = [0u32; 2];
-            for l in &mut len {
-                let (n, symbol) = lookup[bits.peek(16) as usize];
-                if n == 0 {
-                    return Err("Hasselblad RAW holds an invalid Huffman code".into());
-                }
-                bits.take(n);
-                *l = u32::from(symbol);
-            }
-            for (k, &n) in len.iter().enumerate() {
-                let v = bits.take(n) as i32;
-                let diff = match n {
-                    0 => 0,
-                    16 if v == 0xFFFF => -32768,
-                    _ if v < 1 << (n - 1) => v - (1 << n) + 1,
-                    _ => v,
-                };
-                pred[k] = (pred[k] + diff) & 0xFFFF;
-                if let Some(slot) = row.get_mut(x + k) {
-                    *slot = pred[k] as u16;
-                }
-            }
+    phaseone_lines::pairs(scan.data, &lookup, w, h).map_err(|f| {
+        match f {
+            Fault::Code => "Hasselblad RAW holds an invalid Huffman code",
+            Fault::Short => "Hasselblad RAW data ends early",
         }
-        if bits.read() > scan.data.len() + 8 {
-            return Err("Hasselblad RAW data ends early".into());
-        }
-    }
-    Ok(out)
+        .into()
+    })
 }
 
 #[cfg(test)]
