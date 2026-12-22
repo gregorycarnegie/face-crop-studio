@@ -11,74 +11,9 @@ use crate::Result;
 /// multiple of eight), signed as lossless JPEG signs them, each added to the last sample of
 /// its column parity in the block.
 pub(crate) fn decode_65000(data: &[u8], w: usize, h: usize, little: bool) -> Result<Vec<u16>> {
-    fn take<'d>(data: &'d [u8], at: &mut usize, n: usize) -> Result<&'d [u8]> {
-        let bytes = data.get(*at..*at + n).ok_or("Kodak RAW data ends early")?;
-        *at += n;
-        Ok(bytes)
-    }
-    let mut at = 0usize;
-    let mut out = Vec::with_capacity(w * h);
-    for _ in 0..h {
-        for col in (0..w).step_by(256) {
-            let n = 256.min(w - col);
-            let size = n.next_multiple_of(4);
-            let lens: Vec<u32> = data
-                .get(at..at + size / 2)
-                .ok_or("Kodak RAW data ends early")?
-                .iter()
-                .flat_map(|&c| [c & 15, c >> 4])
-                .map(u32::from)
-                .collect();
-            let mut block = Vec::with_capacity(size + 8);
-            if lens.iter().any(|&l| l > 12) {
-                for _ in (0..size).step_by(8) {
-                    let words: Vec<u16> = take(data, &mut at, 12)?
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&b| {
-                            if little {
-                                u16::from_le_bytes(b)
-                            } else {
-                                u16::from_be_bytes(b)
-                            }
-                        })
-                        .collect();
-                    let top = |a: usize| {
-                        words[a] >> 12 << 8 | words[a + 2] >> 12 << 4 | words[a + 4] >> 12
-                    };
-                    block.extend([top(0), top(1)]);
-                    block.extend(words.iter().map(|v| v & 0xfff));
-                }
-            } else {
-                at += size / 2;
-                let (mut buf, mut have) = (0u64, 0u32);
-                if size % 8 == 4 {
-                    let b = take(data, &mut at, 2)?;
-                    buf = u64::from(b[0]) << 8 | u64::from(b[1]);
-                    have = 16;
-                }
-                let mut pred = [0i32; 2];
-                for (i, &len) in lens.iter().enumerate() {
-                    if have < len {
-                        let b = take(data, &mut at, 4)?;
-                        buf |= u64::from(u32::from_be_bytes([b[2], b[3], b[0], b[1]])) << have;
-                        have += 32;
-                    }
-                    let mut diff = (buf & ((1 << len) - 1)) as i32;
-                    buf >>= len;
-                    have -= len;
-                    if len > 0 && diff >> (len - 1) == 0 {
-                        diff -= (1 << len) - 1;
-                    }
-                    pred[i & 1] += diff;
-                    block.push(pred[i & 1] as u16);
-                }
-            }
-            out.extend(&block[..n]);
-        }
-    }
-    Ok(out)
+    // Proved in kodak_lines.rs.
+    crate::kodak_lines::decode_65000(data, w, h, little)
+        .map_err(|_| "Kodak RAW data ends early".into())
 }
 
 /// The DC120's sensor: 848 by 976 pixels, a byte each, under a directory that says

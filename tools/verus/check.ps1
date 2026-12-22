@@ -35,6 +35,7 @@ $files = @{
     raf_lines = @('fcs-raw/src/raf_lines.rs', 'raw', 'raf_lines')
     pana_lines = @('fcs-raw/src/pana_lines.rs', 'raw', 'pana_lines')
     phaseone_lines = @('fcs-raw/src/phaseone_lines.rs', 'raw', 'phaseone_lines', @('words'))
+    kodak_lines = @('fcs-raw/src/kodak_lines.rs', 'raw', 'kodak_lines')
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -172,6 +173,10 @@ try {
         @('phaseone_lines', 'if zeros >= 6 || bit(bits) != 0 {', 'if zeros >= 7 || bit(bits) != 0 {', 'Phase One Sv2 prefix past its table'),
         @('phaseone_lines', 'let (p, n) = (i % 2, range[i % 2]);', 'let (p, n) = (i % 2, range[i % 3]);', 'Phase One Sv2 parity past its ranges'),
         @('phaseone_lines', 'if x + k < w {', 'if x + k <= w {', 'Hasselblad sample past its row'),
+        @('kodak_lines', 'if size / 2 > data.len() - at {', 'if size / 2 > data.len() {', 'Kodak lengths past the data'),
+        @('kodak_lines', 'if lens[i] > 12 {', 'if lens[i] > 13 {', 'Kodak difference past 12 bits'),
+        @('kodak_lines', '                    e += 8;', '                    e += 9;', 'Kodak stored block short of its samples'),
+        @('kodak_lines', 'if 4 > data.len() - at {', 'if 3 > data.len() - at {', 'Kodak word past the data'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

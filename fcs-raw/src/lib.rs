@@ -40,6 +40,7 @@ mod inflate;
 mod jpeg;
 mod jpeg_lines;
 mod kodak;
+mod kodak_lines;
 mod llvc;
 mod lri;
 mod minolta;
