@@ -7,10 +7,9 @@ use crate::Result;
 use crate::camera::{self, Packing};
 use crate::nikon::Bits;
 
-/// Bytes before the bit stream, and what they hold in every file this reads. The OM-1
-/// Mark II's 14-bit high-resolution mode starts otherwise, with a different code.
-const SKIP: usize = 7;
-const PREAMBLE: [u8; SKIP] = [0, 0, 0, 0, 1, 0, 0];
+/// What comes before the bit stream: seven bytes, or eight in the OM-1 Mark II's 14-bit
+/// high-resolution files (its code is the same).
+const PREAMBLES: [&[u8]; 2] = [&[0, 0, 0, 0, 1, 0, 0], &[0, 0, 0, 0, 0, 1, 0, 0]];
 
 /// The state each column parity keeps along a row.
 #[derive(Default, Clone, Copy)]
@@ -68,12 +67,10 @@ fn predict(left: Option<i32>, up: Option<i32>, corner: Option<i32>) -> i32 {
 
 /// The `w` x `h` samples of a compressed ORF strip.
 pub(crate) fn decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
-    let (head, stream) = data
-        .split_at_checked(SKIP)
-        .ok_or("Olympus RAW data ends early")?;
-    if head != PREAMBLE {
-        return Err("this Olympus RAW compression is not supported yet".into());
-    }
+    let stream = PREAMBLES
+        .iter()
+        .find_map(|p| data.strip_prefix(*p))
+        .ok_or("this Olympus RAW compression is not supported yet")?;
     let mut bits = Bits::new(stream);
     let mut out = vec![0i32; w * h];
     for y in 0..h {
@@ -165,10 +162,10 @@ mod tests {
         }
     }
 
-    /// The inverse of [`decode`], for samples the code can hold.
-    fn encode(samples: &[i32], w: usize, h: usize) -> Vec<u8> {
+    /// The inverse of [`decode`], for samples the code can hold, after `preamble`.
+    fn encode(samples: &[i32], w: usize, h: usize, preamble: &[u8]) -> Vec<u8> {
         let mut out = Writer::default();
-        out.bytes.extend(PREAMBLE);
+        out.bytes.extend(preamble);
         for y in 0..h {
             let mut carry = [Carry::default(); 2];
             for x in 0..w {
@@ -233,7 +230,7 @@ mod tests {
 
     #[gtest]
     fn refuses_another_preamble() {
-        let mut bytes = encode(&[5; 16], 4, 4);
+        let mut bytes = encode(&[5; 16], 4, 4, PREAMBLES[0]);
         bytes[5] = 1;
         expect_that!(decode(&bytes, 4, 4), err(anything()));
     }
@@ -241,7 +238,7 @@ mod tests {
     #[gtest]
     fn refuses_a_stream_that_ends_early() {
         let samples: Vec<i32> = (0..64 * 16).map(|i| i * 37 % 4001).collect();
-        let bytes = encode(&samples, 64, 16);
+        let bytes = encode(&samples, 64, 16, PREAMBLES[0]);
         expect_that!(decode(&bytes[..bytes.len() / 4], 64, 16), err(anything()));
     }
 
@@ -249,10 +246,11 @@ mod tests {
         #[test]
         fn round_trips(
             (w, h, samples) in (2usize..24, 2usize..12).prop_flat_map(|(w, h)| {
-                (Just(w), Just(h), proptest::collection::vec(0i32..4096, w * h))
-            })
+                (Just(w), Just(h), proptest::collection::vec(0i32..16384, w * h))
+            }),
+            preamble in 0usize..2,
         ) {
-            let bytes = encode(&samples, w, h);
+            let bytes = encode(&samples, w, h, PREAMBLES[preamble]);
             let want: Vec<u16> = samples.iter().map(|&v| v as u16).collect();
             prop_assert_eq!(decode(&bytes, w, h).unwrap(), want);
         }

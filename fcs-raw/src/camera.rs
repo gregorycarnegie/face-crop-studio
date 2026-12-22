@@ -31,6 +31,13 @@ const CFA_REPEAT_PATTERN_DIM: u16 = 33421;
 const CFA_PATTERN: u16 = 33422;
 const EXIF_IFD: u16 = 34665;
 const MAKER_NOTE: u16 = 37500;
+const OLYMPUS_CAMERA_SETTINGS: u16 = 0x2020;
+const OLYMPUS_IMAGE_PROCESSING: u16 = 0x2040;
+const OLYMPUS_PREVIEW_START: u16 = 0x101;
+const OLYMPUS_PREVIEW_LENGTH: u16 = 0x102;
+const OLYMPUS_BLACK_LEVEL2: u16 = 0x600;
+const OLYMPUS_VALID_BITS: u16 = 0x611;
+const OLYMPUS_BLACK_LEVEL: u16 = 0x1012;
 const EXIF_CFA_PATTERN: u16 = 41730;
 const CR2_SLICES: u16 = 50752;
 const BLACK_LEVEL: u16 = 50714;
@@ -131,7 +138,8 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             .unwrap_or(1),
         o => o,
     };
-    let previews = previews(&tiff, &ifds);
+    let mut previews = previews(&tiff, &ifds);
+    previews.extend(olympus_preview(&tiff, ifd0));
     Ok(finish_with(
         image,
         &previews,
@@ -533,6 +541,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .find_map(|ifd| four(tiff.get(ifd, SONY_BLACK_LEVEL).ok()??))
         .or_else(|| four(tiff.get(raw, BLACK_LEVEL).ok()??))
         .or_else(|| nikon_black(tiff, ifd0, bits))
+        .or_else(|| olympus_black(tiff, ifd0))
         .map(|b| b.map(|v| v + pedestal))
         // Sony's YCbCr keeps the sensor's black, given at 14 bits, as a luma pedestal at
         // the samples' depth (1024 at 15 bits, measured on 10 files): an offset in R, G and B.
@@ -706,6 +715,68 @@ fn pentax_note<'a>(tiff: &Tiff<'a>, ifd0: &Ifd) -> Option<(Tiff<'a>, Ifd)> {
     };
     let ifd = inner.ifd(first_ifd).ok()?;
     Some((inner, ifd))
+}
+
+/// Olympus's maker note: "OLYMPUS\0" or "OM SYSTEM\0", a byte order, then a directory
+/// whose offsets count from the note's start; or the older "OLYMP\0", from the file's.
+fn olympus_note<'a>(tiff: &Tiff<'a>, ifd0: &Ifd) -> Option<(Tiff<'a>, Ifd)> {
+    let exif = tiff.ifd(tiff.uint(ifd0, EXIF_IFD).ok()? as usize).ok()?;
+    let (at, note) = tiff.bytes_at(&exif, MAKER_NOTE).ok()??;
+    let (bytes, little, first_ifd) = if note.starts_with(b"OLYMPUS\0") {
+        (note, note.get(8..10)? == b"II", 12)
+    } else if note.starts_with(b"OM SYSTEM\0") {
+        (note, note.get(12..14)? == b"II", 16)
+    } else if note.starts_with(b"OLYMP\0") {
+        (tiff.bytes, tiff.little, at + 8)
+    } else {
+        return None;
+    };
+    let inner = Tiff {
+        bytes,
+        little,
+        first_ifd,
+    };
+    let ifd = inner.ifd(first_ifd).ok()?;
+    Some((inner, ifd))
+}
+
+/// One of the Olympus note's directories: at an offset, or written in place (older notes).
+fn olympus_sub(note: &Tiff, ifd: &Ifd, tag: u16) -> Option<Ifd> {
+    let at = match ifd.find(tag)?.kind {
+        7 => note.bytes_at(ifd, tag).ok()??.0,
+        _ => note.uint(ifd, tag).ok()? as usize,
+    };
+    note.ifd(at).ok()
+}
+
+/// Olympus's black per filter colour: ImageProcessing's, at 12 bits whatever the samples'
+/// depth (its valid bits say), else the older note's own, as the samples hold it.
+/// shortcut: taken in red, green, green, blue order as an RGGB filter has them, which every
+/// ORF here is; map by colour if one is not.
+fn olympus_black(tiff: &Tiff, ifd0: &Ifd) -> Option<[f32; 4]> {
+    let (note, ifd) = olympus_note(tiff, ifd0)?;
+    if let Some(p) = olympus_sub(&note, &ifd, OLYMPUS_IMAGE_PROCESSING)
+        && let Some(black) = note
+            .get(&p, OLYMPUS_BLACK_LEVEL2)
+            .ok()
+            .flatten()
+            .and_then(four)
+    {
+        let bits = note.uint_or(&p, OLYMPUS_VALID_BITS, 12).unwrap_or(12);
+        return Some(black.map(|v| v * (bits as f32 - 12.0).exp2()));
+    }
+    four(note.get(&ifd, OLYMPUS_BLACK_LEVEL).ok()??)
+}
+
+/// Olympus's preview JPEG, which CameraSettings places.
+fn olympus_preview<'a>(tiff: &Tiff<'a>, ifd0: &Ifd) -> Option<&'a [u8]> {
+    let (note, ifd) = olympus_note(tiff, ifd0)?;
+    let settings = olympus_sub(&note, &ifd, OLYMPUS_CAMERA_SETTINGS)?;
+    let at = note.uint(&settings, OLYMPUS_PREVIEW_START).ok()? as usize;
+    let len = note.uint(&settings, OLYMPUS_PREVIEW_LENGTH).ok()? as usize;
+    note.bytes
+        .get(at..at.checked_add(len)?)
+        .filter(|j| j.starts_with(&[0xFF, 0xD8]))
 }
 
 /// A directory's strips, joined.
@@ -1826,6 +1897,86 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use rstest::rstest;
+
+    /// A directory of `(tag, kind, count, value)` entries, little-endian.
+    fn directory(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
+        let mut out = (entries.len() as u16).to_le_bytes().to_vec();
+        for &(tag, kind, count, value) in entries {
+            out.extend(tag.to_le_bytes());
+            out.extend(kind.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        out.extend([0; 4]);
+        out
+    }
+
+    /// A TIFF whose IFD0 points at an EXIF directory holding `note` (at byte 44) as its
+    /// maker note.
+    fn with_maker_note(note: &[u8]) -> Vec<u8> {
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        file.extend(directory(&[(EXIF_IFD, 4, 1, 26)]));
+        file.extend(directory(&[(MAKER_NOTE, 7, note.len() as u32, 44)]));
+        file.extend(note);
+        file
+    }
+
+    #[gtest]
+    fn olympus_notes_give_black_and_preview_either_way_they_are_written() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
+        // Newer: offsets from the note's start, directories by offset, black at 12 bits
+        // for samples of 14.
+        let mut note = b"OLYMPUS\0II\x03\0".to_vec();
+        note.extend(directory(&[
+            (OLYMPUS_CAMERA_SETTINGS, 13, 1, 42),
+            (OLYMPUS_IMAGE_PROCESSING, 13, 1, 72),
+        ]));
+        note.extend(directory(&[
+            (OLYMPUS_PREVIEW_START, 4, 1, 110),
+            (OLYMPUS_PREVIEW_LENGTH, 4, 1, 4),
+        ]));
+        note.extend(directory(&[
+            (OLYMPUS_BLACK_LEVEL2, 3, 4, 102),
+            (OLYMPUS_VALID_BITS, 3, 2, 14),
+        ]));
+        note.extend([255u16, 254, 253, 252].iter().flat_map(|v| v.to_le_bytes()));
+        note.extend(jpeg);
+        let file = with_maker_note(&note);
+        let tiff = Tiff::new(&file).unwrap();
+        let ifd0 = tiff.ifd(8).unwrap();
+        expect_that!(
+            olympus_black(&tiff, &ifd0),
+            some(eq([1020.0, 1016.0, 1012.0, 1008.0]))
+        );
+        expect_that!(olympus_preview(&tiff, &ifd0), some(eq(&jpeg[..])));
+        // Cut short, the note gives nothing.
+        let file = with_maker_note(&note[..50]);
+        let tiff = Tiff::new(&file).unwrap();
+        expect_that!(olympus_black(&tiff, &ifd0), none());
+        expect_that!(olympus_preview(&tiff, &ifd0), none());
+
+        // Older: offsets from the file's start, directories written in place, black as the
+        // samples hold it. The note starts at 44, its directory at 52.
+        let mut note = b"OLYMP\0\x02\0".to_vec();
+        note.extend(directory(&[
+            (OLYMPUS_BLACK_LEVEL, 3, 4, 112),
+            (OLYMPUS_CAMERA_SETTINGS, 7, 30, 82),
+        ]));
+        note.extend(directory(&[
+            (OLYMPUS_PREVIEW_START, 4, 1, 120),
+            (OLYMPUS_PREVIEW_LENGTH, 4, 1, 4),
+        ]));
+        note.extend([63u16, 64, 65, 66].iter().flat_map(|v| v.to_le_bytes()));
+        note.extend(jpeg);
+        let file = with_maker_note(&note);
+        let tiff = Tiff::new(&file).unwrap();
+        let ifd0 = tiff.ifd(8).unwrap();
+        expect_that!(
+            olympus_black(&tiff, &ifd0),
+            some(eq([63.0, 64.0, 65.0, 66.0]))
+        );
+        expect_that!(olympus_preview(&tiff, &ifd0), some(eq(&jpeg[..])));
+    }
 
     #[gtest]
     fn two_fields_are_put_back_in_row_order() {
