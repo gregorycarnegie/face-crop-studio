@@ -8,7 +8,7 @@ use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
     Black, Cfa, Raw, Rect, Result, Rgb8, arw6, fit, geometry, hasselblad, jpeg, kodak, nikon,
-    olympus, packed, panasonic, pentax, samsung, sony,
+    olympus, packed, panasonic, pentax, radc, samsung, sony, srf,
 };
 
 const IMAGE_WIDTH: u16 = 256;
@@ -18,6 +18,7 @@ const COMPRESSION: u16 = 259;
 const PHOTOMETRIC: u16 = 262;
 const SAMPLES_PER_PIXEL: u16 = 277;
 const MAKE: u16 = 271;
+const MODEL: u16 = 272;
 const STRIP_OFFSETS: u16 = 273;
 const ORIENTATION: u16 = 274;
 const STRIP_BYTE_COUNTS: u16 = 279;
@@ -89,6 +90,9 @@ const NIKON_OLD_HEADER_AT: usize = 2110;
 const SONY: u32 = 32767;
 /// Sony's ARW6 ("Compressed RAW 2"), a wavelet code.
 const ARW6: u32 = 32766;
+/// Kodak's RADC (the DC40 and DC50), and the bit rate that picks its literal width.
+const RADC: u32 = 32867;
+const COMPRESSED_BITS_PER_PIXEL: u16 = 0x9102;
 
 /// The raw image before colour: what each format's reader finds.
 pub(crate) struct Image {
@@ -298,6 +302,10 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         return match make {
             "Nikon" => scan_image(tiff, ifds, max_pixels),
             "Canon" => canon_tif(tiff, &ifds[0], max_pixels),
+            "SONY" if srf::is_srf(&text(tiff, &ifds[0], MODEL)?) => {
+                let (w, h) = size(&ifds[0]);
+                srf::image(tiff.bytes, w, h, max_pixels)
+            }
             "SONY" => sony_a100(tiff, &ifds[0], max_pixels),
             _ if tiff.uint(&ifds[0], KDC_IFD).is_ok() => kdc_packed(tiff, &ifds[0], max_pixels),
             _ if tiff
@@ -329,7 +337,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             white: Some(255.0),
         });
     }
-    let (w, mut h) = size(raw);
+    let (mut w, mut h) = size(raw);
     if w == 0 || h == 0 || w.saturating_mul(h + 8) > max_pixels {
         return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
     }
@@ -453,6 +461,18 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 })
                 .unwrap_or([0x3ffc; 4]);
             sony::decode(&strips(tiff, raw)?, w, h, &sony::curve(knees))?
+        }
+        // The whole 768x512 sensor, whatever the tags say (756x504 on the DC50).
+        RADC => {
+            (w, h) = (768, 512);
+            let rate = tiff.get(raw, COMPRESSED_BITS_PER_PIXEL)?;
+            curve_top = Some(radc::WHITE);
+            radc::decode(
+                &strips(tiff, raw)?,
+                w,
+                h,
+                rate.and_then(|r| r.first().copied()).unwrap_or(0.0),
+            )?
         }
         // Its samples come out in units of half a 14-bit step (white 32766).
         ARW6 if bits == 14 => {

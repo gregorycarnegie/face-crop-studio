@@ -1,6 +1,6 @@
-//! Complementary filters (cyan, magenta, yellow and green): interpolated to red, green and
-//! blue samples, so the rest of the pipeline sees a three-sample image whose colour is fitted
-//! to the preview as any other.
+//! Four-colour filters (cyan, magenta, yellow and green; or Sony's red, green, blue and
+//! emerald): interpolated to red, green and blue samples, so the rest of the pipeline sees a
+//! three-sample image whose colour is fitted to the preview as any other.
 
 use crate::camera::Image;
 
@@ -31,6 +31,32 @@ pub(crate) fn developed(image: Image, pattern: &[u8], width: usize) -> Option<Im
             }
         }
     }
+    // Least squares for C = G + B, M = R + B, Y = R + G and G.
+    Some(develop(image, &colours, width, height, |[c, m, ye, g]| {
+        [
+            (3.0 * m + 4.0 * ye - 3.0 * c - g) / 7.0,
+            (2.0 * c - 2.0 * m + 2.0 * ye + 3.0 * g) / 7.0,
+            (4.0 * c + 3.0 * m - 3.0 * ye - g) / 7.0,
+        ]
+    }))
+}
+
+/// `image` under a 2x2 filter whose `colours` (row by row from the corner) are 0 red, 1
+/// green, 2 blue and 3 emerald, developed to three samples a pixel; emerald is counted as
+/// green, the preview fit correcting the difference.
+pub(crate) fn emerald(image: Image, colours: [usize; 4]) -> Image {
+    develop(image, &colours, 2, 2, |[r, g, b, e]| [r, (g + e) / 2.0, b])
+}
+
+/// `image` under the repeating `width` x `height` filter `colours` (slots 0 to 3), each
+/// pixel's four means over its 3x3 neighbourhood mapped to RGB by `mix`.
+fn develop(
+    image: Image,
+    colours: &[usize],
+    width: usize,
+    height: usize,
+    mix: impl Fn([f32; 4]) -> [f32; 3],
+) -> Image {
     let (w, h) = (image.width, image.height);
     let black = image.black.map_or(0.0, |b| b[0]);
     let mut out = vec![0u16; w * h * 3];
@@ -50,20 +76,13 @@ pub(crate) fn developed(image: Image, pattern: &[u8], width: usize) -> Option<Im
                 .map(|k| sum[k] / n[k] as f32)
                 .collect();
             let fill = have.iter().sum::<f32>() / have.len() as f32;
-            let [c, m, ye, g] =
-                [0, 1, 2, 3].map(|k| if n[k] > 0 { sum[k] / n[k] as f32 } else { fill });
-            // Least squares for C = G + B, M = R + B, Y = R + G and G.
-            let rgb = [
-                (3.0 * m + 4.0 * ye - 3.0 * c - g) / 7.0,
-                (2.0 * c - 2.0 * m + 2.0 * ye + 3.0 * g) / 7.0,
-                (4.0 * c + 3.0 * m - 3.0 * ye - g) / 7.0,
-            ];
+            let rgb = mix([0, 1, 2, 3].map(|k| if n[k] > 0 { sum[k] / n[k] as f32 } else { fill }));
             for (o, v) in out[(y * w + x) * 3..][..3].iter_mut().zip(rgb) {
                 *o = (v + PEDESTAL).clamp(0.0, 65535.0) as u16;
             }
         }
     }
-    Some(Image {
+    Image {
         data: out,
         cfa: None,
         hint: None,
@@ -71,7 +90,7 @@ pub(crate) fn developed(image: Image, pattern: &[u8], width: usize) -> Option<Im
         // The sensor's range, on the same scale: an RGB unit is a filter sample's.
         white: image.white.map(|w| PEDESTAL + w - black),
         ..image
-    })
+    }
 }
 
 #[cfg(test)]

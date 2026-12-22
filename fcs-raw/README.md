@@ -81,7 +81,13 @@ libcrx's code. The compressed RAF (Fujifilm) decoder is ported from craft-libs
 contributors, MIT OR Apache-2.0, its MIT notice kept in `src/rafc.rs`), itself a clean-room
 work from Fabian's prose description of the format and black-box comparisons; so is Sony's
 ARW6 ("Compressed RAW 2", `src/arw6.rs`, `src/arw6_curve.rs`, `src/llvc.rs`), written there
-from SMPTE RDD 34 and black-box inspection. Panasonic's
+from SMPTE RDD 34 and black-box inspection. Kodak's RADC (the DC40 and DC50, `src/radc.rs`)
+and Sony's SRF decryption (`src/srf.rs`) are ported from FlashRaw
+(<https://github.com/ybouane/flashraw>, copyright 2026 Yassine Bouanane and FlashRaw
+contributors, MIT OR Apache-2.0, its MIT notice kept in both files). FlashRaw states no
+provenance for them, and the same schemes appear in dcraw's lineage, so these two are the
+exception to the clean-room rule; the SRF generator's recurrence was confirmed here
+independently by black-box analysis. Panasonic's
 RW2 format 8 was worked out from LibRaw's decoded output alone. LibRaw, rawloader and
 rawler (all LGPL) are consulted for facts about file formats,
 never copied, and no camera tables are taken from them. rawler is a dev-dependency used
