@@ -36,6 +36,7 @@ $files = @{
     pana_lines = @('fcs-raw/src/pana_lines.rs', 'raw', 'pana_lines')
     phaseone_lines = @('fcs-raw/src/phaseone_lines.rs', 'raw', 'phaseone_lines', @('words'))
     kodak_lines = @('fcs-raw/src/kodak_lines.rs', 'raw', 'kodak_lines')
+    crw_lines = @('fcs-raw/src/crw_lines.rs', 'raw', 'crw_lines', @('huffman'))
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -177,6 +178,11 @@ try {
         @('kodak_lines', 'if lens[i] > 12 {', 'if lens[i] > 13 {', 'Kodak difference past 12 bits'),
         @('kodak_lines', '                    e += 8;', '                    e += 9;', 'Kodak stored block short of its samples'),
         @('kodak_lines', 'if 4 > data.len() - at {', 'if 3 > data.len() - at {', 'Kodak word past the data'),
+        @('crw_lines', 'if len == 0 {', 'if len == 1 {', 'CRW zero-length code consumed'),
+        @('crw_lines', 'if len > 0 {', 'if len >= 0 {', 'CRW zero-bit difference read'),
+        @('crw_lines', 'if i < 64 {', 'if i < 65 {', 'CRW difference past its block'),
+        @('crw_lines', 'let nb = m * w / 64;', 'let nb = m * w / 63;', 'CRW block past its strip'),
+        @('crw_lines', 'let p = k % 2;', 'let p = k % 3;', 'CRW parity past its bases'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

@@ -4,7 +4,6 @@
 
 use crate::camera::{self, Image, Packing};
 use crate::cmyg;
-use crate::huffman::Bits;
 use crate::{Raw, Result, geometry};
 
 const SIGNATURE: &[u8] = b"HEAPCCDR";
@@ -196,54 +195,9 @@ fn decode_blocks(data: &[u8], w: usize, h: usize, table: usize) -> Result<Vec<u1
         1 => (lookup(&DC1), lookup(&AC1)),
         t => return Err(format!("Canon CRW decoder table {t} is not supported yet").into()),
     };
-    fn symbol(bits: &mut Bits, lut: &[(u8, u8)]) -> Result<u8> {
-        let (len, sym) = lut[usize::from(bits.peek16())];
-        if len == 0 {
-            return Err("Canon CRW data has an invalid code".into());
-        }
-        bits.consume(u32::from(len));
-        Ok(sym)
-    }
-    let mut bits = Bits::new(data);
-    let mut out = vec![0u16; w * h];
-    let (mut carry, mut base, mut count) = (0i32, [512i32; 2], 0usize);
-    for row in (0..h).step_by(8) {
-        for block in 0..(8.min(h - row) * w) / 64 {
-            let mut diff = [0i32; 64];
-            let mut i = 0;
-            while i < 64 {
-                let leaf = symbol(&mut bits, if i == 0 { &first } else { &rest })?;
-                if leaf == 0 && i > 0 {
-                    break;
-                }
-                if leaf != 0xFF {
-                    i += usize::from(leaf >> 4);
-                    let len = u32::from(leaf & 15);
-                    if len > 0 {
-                        let mut d = bits.take(len) as i32;
-                        if d >> (len - 1) == 0 {
-                            d -= (1 << len) - 1;
-                        }
-                        if i < 64 {
-                            diff[i] = d;
-                        }
-                    }
-                }
-                i += 1;
-            }
-            diff[0] += carry;
-            carry = diff[0];
-            for (k, d) in diff.iter().enumerate() {
-                if count % w == 0 {
-                    base = [512; 2];
-                }
-                count += 1;
-                base[k & 1] += d;
-                out[row * w + block * 64 + k] = base[k & 1] as u16;
-            }
-        }
-    }
-    Ok(out)
+    // Proved in crw_lines.rs.
+    crate::crw_lines::blocks(data, w, h, &first, &rest)
+        .map_err(|_| "Canon CRW data has an invalid code".into())
 }
 
 /// Append each sample's low two bits, four samples to a byte from the low bits up, kept

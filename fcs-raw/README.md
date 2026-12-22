@@ -77,7 +77,7 @@ picture survives, decoding fails.
   subsampled scans included (`jpeg_lines.rs`), compressed RAF's entropy coder and
   stripe loop (`raf_lines.rs`), Panasonic's 2007-2017 compressor, packed words and format 6 (`pana_lines.rs`),
   Phase One's IIQ and Sv2 rows and Hasselblad's predictor-8 rows (`phaseone_lines.rs`),
-  and Kodak's 65000 compression (`kodak_lines.rs`).
+  Kodak's 65000 compression (`kodak_lines.rs`), and Canon CRW's blocks (`crw_lines.rs`).
   Every read
   stays in bounds, nothing overflows, and where a file states a specification (the
   readers, Huffman decode, tile placement), every output equals it.

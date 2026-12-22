@@ -27,6 +27,7 @@ mod color;
 mod cr3;
 mod cr3_lines;
 mod crw;
+mod crw_lines;
 mod demosaic;
 mod develop;
 mod dng;
