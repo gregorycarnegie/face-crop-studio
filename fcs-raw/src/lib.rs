@@ -26,6 +26,7 @@ mod jpeg;
 mod nikon;
 mod packed;
 mod panasonic;
+mod sony;
 mod tiff;
 mod tiff_reads;
 mod tiles;

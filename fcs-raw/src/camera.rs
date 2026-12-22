@@ -5,7 +5,7 @@
 
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
-use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, nikon, packed, panasonic};
+use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, nikon, packed, panasonic, sony};
 
 const IMAGE_WIDTH: u16 = 256;
 const IMAGE_LENGTH: u16 = 257;
@@ -31,6 +31,7 @@ const DEFAULT_CROP_ORIGIN: u16 = 50719;
 const DEFAULT_CROP_SIZE: u16 = 50720;
 const SONY_BLACK_LEVEL: u16 = 0x7310;
 const SONY_WHITE_LEVEL: u16 = 0x787f;
+const SONY_CURVE: u16 = 0x7010;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
 const NIKON_BLACK_LEVEL: u16 = 0x003d;
 const NIKON_COMPRESSION_HEADER: u16 = 0x0096;
@@ -40,6 +41,7 @@ const UNCOMPRESSED: u32 = 1;
 const OLD_JPEG: u32 = 6;
 const LOSSLESS_JPEG: u32 = 7;
 const NIKON: u32 = 34713;
+const SONY: u32 = 32767;
 
 /// The raw image before colour: what each format's reader finds.
 struct Image {
@@ -141,8 +143,8 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             w.saturating_mul(h)
         })
         .ok_or_else(|| format!("{make} file has no raw image fcs-raw can find"))?;
-    let (w, h) = size(raw);
-    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+    let (w, mut h) = size(raw);
+    if w == 0 || h == 0 || w.saturating_mul(h + 8) > max_pixels {
         return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
     }
     if tiff
@@ -178,6 +180,25 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             // Without the header Nikon's 34713 holds plain packed samples.
             _ => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
         },
+        // Sony's 32767 is a block code at a byte a pixel, or else 12-bit packing.
+        SONY if (w * h..w * (h + 1)).contains(&strips(tiff, raw)?.len()) => {
+            // Without the tag, knees at the top leave the curve the identity.
+            let knees = [raw, &ifds[0]]
+                .into_iter()
+                .find_map(|ifd| {
+                    let k = tiff.get(ifd, SONY_CURVE).ok()??;
+                    Some([k.first()?, k.get(1)?, k.get(2)?, k.get(3)?].map(|&v| v as u16))
+                })
+                .unwrap_or([0x3ffc; 4]);
+            sony::decode(&strips(tiff, raw)?, w, h, &sony::curve(knees))?
+        }
+        SONY if strips(tiff, raw)?.len() == w * h / 2 * 3 => {
+            unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?
+        }
+        SONY => {
+            h += 8;
+            sony::decode_columns(&strips(tiff, raw)?, w, h)?
+        }
         c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
     };
     let area = (0, 0, w as u32, h as u32);

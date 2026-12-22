@@ -51,14 +51,23 @@ const LOSSLESS: u8 = 0x46;
 const SPLIT: usize = 562;
 
 /// MSB-first bits with no byte stuffing, reading zeros past the end.
-struct Bits<'a> {
+pub(crate) struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     buf: u64,
     count: u32,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Bits {
+            data,
+            pos: 0,
+            buf: 0,
+            count: 0,
+        }
+    }
+
     fn fill(&mut self) {
         while self.count <= 56 {
             let b = self.data.get(self.pos).copied().unwrap_or(0);
@@ -68,17 +77,17 @@ impl Bits<'_> {
         }
     }
 
-    fn peek16(&mut self) -> u16 {
+    pub(crate) fn peek16(&mut self) -> u16 {
         self.fill();
         (self.buf >> 48) as u16
     }
 
-    fn consume(&mut self, n: u32) {
+    pub(crate) fn consume(&mut self, n: u32) {
         self.buf <<= n;
         self.count -= n;
     }
 
-    fn take(&mut self, n: u32) -> u32 {
+    pub(crate) fn take(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
@@ -89,7 +98,7 @@ impl Bits<'_> {
     }
 
     /// Whether the reads so far went past the data.
-    fn overran(&self) -> bool {
+    pub(crate) fn overran(&self) -> bool {
         self.pos.saturating_sub(self.count as usize / 8) > self.data.len()
     }
 }
@@ -183,12 +192,7 @@ pub(crate) fn decode(
         .as_ref()
         .map_or((1i32 << bits) - 1, |m| m.len() as i32 - 1);
     let mut out = vec![0u16; w.checked_mul(h).ok_or("Nikon RAW is too large")?];
-    let mut stream = Bits {
-        data,
-        pos: 0,
-        buf: 0,
-        count: 0,
-    };
+    let mut stream = Bits::new(data);
     for y in 0..h {
         let table = if y < split || split == 0 {
             &first
