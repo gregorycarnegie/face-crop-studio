@@ -2,7 +2,7 @@
 //! block, "IIII" and "CwaR", whose directory gives sizes, margins and the samples. Format
 //! 0 stores them as 16-bit words; formats 3 ("IIQ L") and 5 ("IIQ S") as rows of
 //! variable-length differences, 5 square-root companded; format 6 ("IIQ Sv2") as rows of
-//! quantised differences.
+//! quantised differences; format 8 as format 3's rows, of 16-bit samples.
 //!
 //! Format semantics from public descriptions, checked bit for bit against LibRaw's output;
 //! no code is taken from another decoder. Format 6 was worked out from LibRaw's output
@@ -220,7 +220,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let format = need(FORMAT)?;
     let data = match format {
         0 => camera::unpack_as(samples, w, h, 16, camera::Packing::Le16, w * 2, "Phase One")?,
-        3 | 5 | 6 => {
+        3 | 5 | 6 | 8 => {
             let offsets = dir.data(ROWS).ok_or_else(bad)?;
             let mut out = Vec::with_capacity(w * h);
             for y in 0..h {
@@ -232,15 +232,16 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
                     row(data, w)
                 });
             }
-            // 14-bit samples, which LibRaw and the black level count in 16; format 5's
-            // under 256 are square roots, the rest (literals) as they are.
+            // 14-bit samples (format 8's are 16), which LibRaw and the black level count
+            // in 16; format 5's under 256 are square roots, the rest (literals) as they are.
+            let shift = if format == 8 { 0 } else { 2 };
             for v in &mut out {
                 let s = if format == 5 && *v < 256 {
                     (f64::from(*v) * f64::from(*v) / 3.969 + 0.5) as u32
                 } else {
                     u32::from(*v)
                 };
-                *v = (s << 2).min(0xffff) as u16;
+                *v = (s << shift).min(0xffff) as u16;
             }
             out
         }
@@ -371,6 +372,48 @@ mod tests {
         // Six zeros need no closing one: the next bit picks.
         expect_that!(range("0000000", 3), eq(SV2_LITERAL));
         expect_that!(range("0000001", 3), eq(11));
+    }
+
+    /// An IIQ of one `w`-sample row in `format`, coded as `row` codes it.
+    fn iiq(format: u32, row: &[u8], w: u32) -> Vec<u8> {
+        let mut bytes = b"II*\0\0\0\0\0IIIICwaR".to_vec();
+        let rel = |b: &Vec<u8>| (b.len() - BASE) as u32;
+        bytes.extend(0u32.to_le_bytes()); // the directory's offset, set below
+        let data = rel(&bytes);
+        bytes.extend(row);
+        let rows = rel(&bytes);
+        bytes.extend(0u32.to_le_bytes());
+        let dir = rel(&bytes);
+        bytes[16..20].copy_from_slice(&dir.to_le_bytes());
+        let entries = [
+            (RAW_WIDTH, 4, w),
+            (RAW_HEIGHT, 4, 1),
+            (FORMAT, 4, format),
+            (BLACK, 4, 0),
+            (DATA, row.len() as u32, data),
+            (ROWS, 4, rows),
+        ];
+        bytes.extend((entries.len() as u32).to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        for (tag, size, value) in entries {
+            for v in [tag, 4, size, value] {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    #[rstest::rstest]
+    #[case::iiq_l(3, [65535, 40000])]
+    #[case::sixteen_bit(8, [40000, 10000])]
+    fn format_8_is_iiq_l_of_sixteen_bit_samples(#[case] format: u32, #[case] want: [u16; 2]) {
+        // Five zeros and a "0" pick the literal length for each parity.
+        let mut s = String::from("000000000000");
+        for _ in 0..4 {
+            s += &format!("{:016b}{:016b}", 40000, 10000);
+        }
+        let raw = decode_within(&iiq(format, &words(&s), 8), 1 << 20).unwrap();
+        assert_that!(raw.data[..2], eq(want));
     }
 
     #[gtest]
