@@ -47,7 +47,8 @@ impl<'a> Tiff<'a> {
             little,
             first_ifd: 0,
         };
-        if tiff.u16_at(2)? != 42 {
+        // 42, or the magic numbers Panasonic (0x55) and Olympus ("RO", "RS") write instead.
+        if !matches!(tiff.u16_at(2)?, 42 | 0x55 | 0x4F52 | 0x5352) {
             return None;
         }
         tiff.first_ifd = tiff.u32_at(4)? as usize;
@@ -78,6 +79,13 @@ impl<'a> Tiff<'a> {
             })
             .collect::<Result<_>>()
             .map(Ifd)
+    }
+
+    /// The offset of the directory after the one at `at`; `None` at the end of the chain.
+    pub fn next_ifd(&self, at: usize) -> Option<usize> {
+        let n = usize::from(self.u16_at(at)?);
+        let next = self.u32_at(at.checked_add(2 + n * 12)?)? as usize;
+        (next != 0).then_some(next)
     }
 
     /// Where `e`'s values start: in the entry itself when they fit in four bytes.
@@ -136,6 +144,11 @@ impl<'a> Tiff<'a> {
 
     /// A tag's raw bytes (BYTE, ASCII or UNDEFINED); `None` when the tag is absent.
     pub fn bytes_of(&self, ifd: &Ifd, tag: u16) -> Result<Option<&'a [u8]>> {
+        Ok(self.bytes_at(ifd, tag)?.map(|(_, b)| b))
+    }
+
+    /// [`Tiff::bytes_of`], with the offset in the file the bytes start at.
+    pub fn bytes_at(&self, ifd: &Ifd, tag: u16) -> Result<Option<(usize, &'a [u8])>> {
         let Some(e) = ifd.find(tag) else {
             return Ok(None);
         };
@@ -146,7 +159,7 @@ impl<'a> Tiff<'a> {
         start
             .checked_add(e.count)
             .and_then(|end| self.bytes.get(start..end))
-            .map(Some)
+            .map(|b| Some((start, b)))
             .ok_or_else(|| format!("TIFF tag {tag} lies outside the file").into())
     }
 

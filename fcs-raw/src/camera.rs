@@ -1,0 +1,831 @@
+//! Camera makers' own RAW formats, as far as they are TIFF underneath: the raw image's
+//! samples, filter, levels and crop from the file's directories and maker notes, and its
+//! colour fitted to the camera's own JPEG preview (see `fit`), since these files carry no
+//! colour matrix.
+
+use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
+use crate::tiff::{Ifd, Tiff};
+use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, packed};
+
+const IMAGE_WIDTH: u16 = 256;
+const IMAGE_LENGTH: u16 = 257;
+const BITS_PER_SAMPLE: u16 = 258;
+const COMPRESSION: u16 = 259;
+const PHOTOMETRIC: u16 = 262;
+const MAKE: u16 = 271;
+const STRIP_OFFSETS: u16 = 273;
+const ORIENTATION: u16 = 274;
+const STRIP_BYTE_COUNTS: u16 = 279;
+const SUB_IFDS: u16 = 330;
+const JPEG_OFFSET: u16 = 513;
+const JPEG_LENGTH: u16 = 514;
+const CFA_REPEAT_PATTERN_DIM: u16 = 33421;
+const CFA_PATTERN: u16 = 33422;
+const EXIF_IFD: u16 = 34665;
+const MAKER_NOTE: u16 = 37500;
+const EXIF_CFA_PATTERN: u16 = 41730;
+const CR2_SLICES: u16 = 50752;
+const BLACK_LEVEL: u16 = 50714;
+const WHITE_LEVEL: u16 = 50717;
+const DEFAULT_CROP_ORIGIN: u16 = 50719;
+const DEFAULT_CROP_SIZE: u16 = 50720;
+const SONY_BLACK_LEVEL: u16 = 0x7310;
+const SONY_WHITE_LEVEL: u16 = 0x787f;
+const CANON_SENSOR_INFO: u16 = 0x00e0;
+const NIKON_BLACK_LEVEL: u16 = 0x003d;
+
+const CFA: u32 = 32803;
+const UNCOMPRESSED: u32 = 1;
+const OLD_JPEG: u32 = 6;
+const LOSSLESS_JPEG: u32 = 7;
+
+/// The raw image before colour: what each format's reader finds.
+struct Image {
+    width: usize,
+    height: usize,
+    data: Vec<u16>,
+    /// The filter from the file's metadata, when it says.
+    cfa: Option<[u8; 4]>,
+    area: Rect,
+    crop: Rect,
+    /// Black per filter position (row by row from the area's corner), when the file says.
+    black: Option<[f32; 4]>,
+    white: Option<f32>,
+}
+
+/// Decode a non-DNG camera RAW file, refusing images over `max_pixels`.
+pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
+    let tiff = Tiff::new(bytes).ok_or("not a RAW format fcs-raw knows")?;
+    let chain = chain(&tiff)?;
+    let ifd0 = chain.first().ok_or("TIFF has no directories")?;
+    let make = text(&tiff, ifd0, MAKE)?;
+    let mut ifds = chain.clone();
+    for ifd in &chain {
+        for at in tiff
+            .get(ifd, SUB_IFDS)?
+            .unwrap_or_default()
+            .into_iter()
+            .take(8)
+        {
+            if let Ok(sub) = tiff.ifd(at as usize) {
+                ifds.push(sub);
+            }
+        }
+    }
+    let image = if bytes.get(8..10) == Some(b"CR") {
+        cr2(&tiff, &chain, max_pixels)?
+    } else {
+        tiff_image(&tiff, &ifds, &make, max_pixels)?
+    };
+    let orientation = tiff.uint_or(ifd0, ORIENTATION, 1)?;
+    let previews = previews(&tiff, &ifds);
+    Ok(finish(image, &previews, orientation))
+}
+
+/// IFD0 and the directories chained after it.
+fn chain(tiff: &Tiff) -> Result<Vec<Ifd>> {
+    let mut out = vec![tiff.ifd(tiff.first_ifd)?];
+    let mut at = tiff.first_ifd;
+    while out.len() < 16 {
+        match tiff.next_ifd(at) {
+            Some(next) if next != at => match tiff.ifd(next) {
+                Ok(ifd) => {
+                    out.push(ifd);
+                    at = next;
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+fn text(tiff: &Tiff, ifd: &Ifd, tag: u16) -> Result<String> {
+    let bytes = tiff.bytes_of(ifd, tag)?.unwrap_or_default();
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    Ok(String::from_utf8_lossy(&bytes[..end]).trim().to_owned())
+}
+
+/// The maker note's directory, for makers that write it as a plain IFD at its offset
+/// with offsets from the start of the file (Canon).
+fn maker_note_ifd(tiff: &Tiff, ifd0: &Ifd) -> Option<Ifd> {
+    let exif = tiff.ifd(tiff.uint(ifd0, EXIF_IFD).ok()? as usize).ok()?;
+    let (at, _) = tiff.bytes_at(&exif, MAKER_NOTE).ok()??;
+    tiff.ifd(at).ok()
+}
+
+/// The raw image of a TIFF-shaped file: the largest image whose samples are deeper than
+/// eight bits.
+fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Result<Image> {
+    let size = |ifd: &Ifd| -> (usize, usize) {
+        let w = tiff.uint_or(ifd, IMAGE_WIDTH, 0).unwrap_or(0) as usize;
+        let h = tiff.uint_or(ifd, IMAGE_LENGTH, 0).unwrap_or(0) as usize;
+        (w, h)
+    };
+    let raw = ifds
+        .iter()
+        .filter(|ifd| {
+            let bits = tiff.uint_or(ifd, BITS_PER_SAMPLE, 0).unwrap_or(0);
+            let photometric = tiff.uint_or(ifd, PHOTOMETRIC, 0).unwrap_or(0);
+            photometric == CFA || (bits > 8 && photometric != 2 && photometric != 6)
+        })
+        .max_by_key(|ifd| {
+            let (w, h) = size(ifd);
+            w.saturating_mul(h)
+        })
+        .ok_or_else(|| format!("{make} file has no raw image fcs-raw can find"))?;
+    let (w, h) = size(raw);
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+        return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
+    }
+    if tiff
+        .bytes_of(raw, CFA_PATTERN)?
+        .is_some_and(|p| p.iter().any(|&c| c > 2))
+    {
+        return Err(
+            format!("{make} RAW with a four-colour (CMYG) filter is not supported yet").into(),
+        );
+    }
+    let bits = tiff.uint_or(raw, BITS_PER_SAMPLE, 16)?;
+    let compression = tiff.uint_or(raw, COMPRESSION, UNCOMPRESSED)?;
+    let data = match compression {
+        UNCOMPRESSED => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
+        LOSSLESS_JPEG => {
+            let layout = Layout::of(tiff, raw, w, h, max_pixels)?;
+            match quad_tiles(tiff, &layout, w, h)? {
+                Some(data) => data,
+                None => dng::read_tiles(tiff, &layout, w, h, 1, LOSSLESS_JPEG, bits, CFA, false)?,
+            }
+        }
+        c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
+    };
+    let area = (0, 0, w as u32, h as u32);
+    let crop = match (
+        tiff.get(raw, DEFAULT_CROP_ORIGIN)?,
+        tiff.get(raw, DEFAULT_CROP_SIZE)?,
+    ) {
+        (Some(o), Some(s)) if o.len() == 2 && s.len() == 2 => geometry::default_crop(
+            w as u32,
+            h as u32,
+            o[0] as u32,
+            o[1] as u32,
+            s[0] as u32,
+            s[1] as u32,
+        )
+        .unwrap_or(area),
+        _ => area,
+    };
+    let ifd0 = &ifds[0];
+    let black = [raw, ifd0]
+        .into_iter()
+        .find_map(|ifd| four(tiff.get(ifd, SONY_BLACK_LEVEL).ok()??))
+        .or_else(|| four(tiff.get(raw, BLACK_LEVEL).ok()??))
+        .or_else(|| nikon_black(tiff, ifd0));
+    let white = [raw, ifd0]
+        .into_iter()
+        .find_map(|ifd| Some(*tiff.get(ifd, SONY_WHITE_LEVEL).ok()??.first()? as f32))
+        .or_else(|| Some(*tiff.get(raw, WHITE_LEVEL).ok()??.first()? as f32));
+    Ok(Image {
+        width: w,
+        height: h,
+        data,
+        cfa: cfa_of(tiff, raw).or_else(|| exif_cfa(tiff, ifd0)),
+        area,
+        crop,
+        black,
+        white,
+    })
+}
+
+/// Lossless tiles whose JPEG holds each 2x2 filter quad as one four-component sample, half
+/// the tile's width and height (Sony); `None` when the first tile is not laid out so.
+fn quad_tiles(tiff: &Tiff, layout: &Layout, w: usize, h: usize) -> Result<Option<Vec<u16>>> {
+    let tile = |t: usize| -> Result<&[u8]> {
+        let (start, len) = (layout.offsets[t] as usize, layout.counts[t] as usize);
+        start
+            .checked_add(len)
+            .and_then(|end| tiff.bytes.get(start..end))
+            .ok_or_else(|| "RAW tile lies outside the file".into())
+    };
+    let (tw, th) = (layout.tile_w, layout.tile_h);
+    if lossless_frame(tile(0)?) != Some((th / 2, tw / 2, 4)) || tw % 2 == 1 || th % 2 == 1 {
+        return Ok(None);
+    }
+    let mut data = vec![0u16; w * h];
+    for t in 0..layout.across * layout.down {
+        let samples = jpeg::decode_lossless(tile(t)?, tw * th..=tw * th, false)?;
+        let (x0, y0) = (t % layout.across * tw, t / layout.across * th);
+        for (q, quad) in samples.as_chunks::<4>().0.iter().enumerate() {
+            let (qx, qy) = (q % (tw / 2), q / (tw / 2));
+            for (c, &v) in quad.iter().enumerate() {
+                let (x, y) = (x0 + qx * 2 + c % 2, y0 + qy * 2 + c / 2);
+                if x < w && y < h {
+                    data[y * w + x] = v;
+                }
+            }
+        }
+    }
+    Ok(Some(data))
+}
+
+/// One value repeated, or four, as black levels per filter position.
+fn four(v: Vec<f64>) -> Option<[f32; 4]> {
+    match v[..] {
+        [a] => Some([a as f32; 4]),
+        [a, b, c, d, ..] => Some([a, b, c, d].map(|x| x as f32)),
+        _ => None,
+    }
+}
+
+/// Nikon's black levels: maker-note tag 0x3d, in a maker note that is a TIFF of its own
+/// after the "Nikon" header.
+fn nikon_black(tiff: &Tiff, ifd0: &Ifd) -> Option<[f32; 4]> {
+    let exif = tiff.ifd(tiff.uint(ifd0, EXIF_IFD).ok()? as usize).ok()?;
+    let note = tiff.bytes_of(&exif, MAKER_NOTE).ok()??;
+    if !note.starts_with(b"Nikon\0") {
+        return None;
+    }
+    let inner = Tiff::new(note.get(10..)?)?;
+    let ifd = inner.ifd(inner.first_ifd).ok()?;
+    four(inner.get(&ifd, NIKON_BLACK_LEVEL).ok()??)
+}
+
+/// A directory's strips, joined.
+fn strips<'a>(tiff: &Tiff<'a>, ifd: &Ifd) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let offsets = tiff.need(ifd, STRIP_OFFSETS)?;
+    let counts = tiff.need(ifd, STRIP_BYTE_COUNTS)?;
+    let piece = |o: f64, c: f64| {
+        let (o, c) = (o as usize, c as usize);
+        o.checked_add(c)
+            .and_then(|end| tiff.bytes.get(o..end.min(tiff.bytes.len())))
+            .ok_or("RAW strip lies outside the file")
+    };
+    if let ([o], [c]) = (&offsets[..], &counts[..]) {
+        return Ok(std::borrow::Cow::Borrowed(piece(*o, *c)?));
+    }
+    let mut out = Vec::new();
+    for (&o, &c) in offsets.iter().zip(&counts) {
+        out.extend_from_slice(piece(o, c)?);
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// How uncompressed samples are laid out in a row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Packing {
+    /// 16-bit words, little-endian.
+    Le16,
+    /// 16-bit words, big-endian.
+    Be16,
+    /// Bits packed most significant first.
+    Msb,
+    /// Two 12-bit samples in three bytes, least significant first.
+    Lsb12,
+    /// Bits packed most significant first in little-endian 32-bit words (Olympus).
+    Msb32,
+}
+
+impl Packing {
+    /// The bytes a row of `w` samples of `bits` takes, before any padding.
+    fn row_bytes(self, w: usize, bits: u32) -> Option<usize> {
+        match self {
+            Packing::Le16 | Packing::Be16 => w.checked_mul(2),
+            Packing::Lsb12 => (bits == 12 && w.is_multiple_of(2)).then(|| w / 2 * 3),
+            Packing::Msb => geometry::row_bytes(w, bits as usize),
+            Packing::Msb32 => geometry::row_bytes(w, bits as usize).map(|n| n.next_multiple_of(4)),
+        }
+    }
+
+    fn unpack_row(self, row: &[u8], w: usize, bits: u32) -> Option<Vec<u16>> {
+        Some(match self {
+            Packing::Le16 => row
+                .get(..w * 2)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect(),
+            Packing::Be16 => row
+                .get(..w * 2)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_be_bytes(b))
+                .collect(),
+            Packing::Lsb12 => row
+                .get(..w / 2 * 3)?
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|b| {
+                    let (b0, b1, b2) = (u16::from(b[0]), u16::from(b[1]), u16::from(b[2]));
+                    [b0 | (b1 & 15) << 8, b1 >> 4 | b2 << 4]
+                })
+                .collect(),
+            Packing::Msb => {
+                let n = geometry::row_bytes(w, bits as usize)?;
+                packed::unpack(row.get(..n)?, n, 1, w, bits)?
+            }
+            Packing::Msb32 => {
+                let n = self.row_bytes(w, bits)?;
+                let swapped: Vec<u8> = row
+                    .get(..n)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[a, b, c, d]| [d, c, b, a])
+                    .collect();
+                packed::unpack(&swapped, n, 1, w, bits)?
+            }
+        })
+    }
+}
+
+/// Uncompressed samples whose packing the file does not state, nor always their depth
+/// truly (Sony's 12-bit files hold 14-bit levels): whichever packing and row stride make
+/// the smoothest image, scored on a sample of rows. Samples no packing makes smooth are
+/// compressed, and refused rather than shown as noise.
+fn unpack_guess(bytes: &[u8], w: usize, h: usize, bits: u32, make: &str) -> Result<Vec<u16>> {
+    let short =
+        || format!("uncompressed {make} RAW of {w}x{h} at {bits} bits is shorter than its rows");
+    let mut candidates = Vec::new();
+    for packing in [
+        Packing::Le16,
+        Packing::Be16,
+        Packing::Msb,
+        Packing::Lsb12,
+        Packing::Msb32,
+    ] {
+        if bits >= 16 && !matches!(packing, Packing::Le16 | Packing::Be16) {
+            continue;
+        }
+        let Some(row) = packing.row_bytes(w, bits) else {
+            continue;
+        };
+        // Rows back to back, or padded to fill the strip.
+        for stride in [row, bytes.len() / h.max(1)] {
+            if stride >= row
+                && stride
+                    .checked_mul(h - 1)
+                    .and_then(|n| n.checked_add(row))
+                    .is_some_and(|n| n <= bytes.len())
+            {
+                candidates.push((packing, stride));
+            }
+        }
+    }
+    candidates.dedup();
+    let rows: Vec<usize> = (0..h).step_by((h / 24).max(1)).collect();
+    let score = |&(packing, stride): &(Packing, usize)| -> Option<f64> {
+        let (mut jumps, mut level) = (0u64, 0u64);
+        for &y in &rows {
+            let v = packing.unpack_row(&bytes[y * stride..], w, bits)?;
+            jumps += v
+                .windows(3)
+                .map(|t| u64::from(t[0].abs_diff(t[2])))
+                .sum::<u64>();
+            level += v.iter().map(|&s| u64::from(s)).sum::<u64>();
+        }
+        Some(jumps as f64 / (level as f64 + 1.0))
+    };
+    let (best, roughness) = candidates
+        .iter()
+        .filter_map(|c| Some((*c, score(c)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .ok_or_else(short)?;
+    // Real images change little between same-colour neighbours; wrongly read or compressed
+    // samples jump about by half their level.
+    if roughness > 0.3 {
+        return Err(format!(
+            "{make} RAW samples are compressed in a way fcs-raw does not read yet"
+        )
+        .into());
+    }
+    let (packing, stride) = best;
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        out.extend(
+            packing
+                .unpack_row(&bytes[y * stride..], w, bits)
+                .ok_or_else(short)?,
+        );
+    }
+    Ok(out)
+}
+
+/// The 2x2 filter a directory states, when it is a Bayer filter.
+fn cfa_of(tiff: &Tiff, ifd: &Ifd) -> Option<[u8; 4]> {
+    if tiff.get(ifd, CFA_REPEAT_PATTERN_DIM).ok()?? != [2.0, 2.0] {
+        return None;
+    }
+    bayer(tiff.bytes_of(ifd, CFA_PATTERN).ok()??.try_into().ok()?)
+}
+
+/// The EXIF CFAPattern: horizontal and vertical repeat, then the filter colours.
+fn exif_cfa(tiff: &Tiff, ifd0: &Ifd) -> Option<[u8; 4]> {
+    let exif = tiff.ifd(tiff.uint(ifd0, EXIF_IFD).ok()? as usize).ok()?;
+    let b = tiff.bytes_of(&exif, EXIF_CFA_PATTERN).ok()??;
+    // The repeat is two shorts in either byte order; a 2x2 pattern reads 2 both ways round.
+    if b.len() == 8 && (b[..4] == [0, 2, 0, 2] || b[..4] == [2, 0, 2, 0]) {
+        bayer(b[4..8].try_into().ok()?)
+    } else {
+        None
+    }
+}
+
+fn bayer(cfa: [u8; 4]) -> Option<[u8; 4]> {
+    let mut sorted = cfa;
+    sorted.sort_unstable();
+    (sorted == [0, 1, 1, 2] && cfa[0] != cfa[3])
+        .then_some(cfa)
+        .filter(|c| c[0] == c[3] || c[1] == c[2])
+}
+
+/// Canon CR2: the raw image is IFD3's lossless JPEG, cut into vertical slices that follow
+/// one another in the stream (tag 0xc640: the count of full slices, their width, and the
+/// last one's width). The maker note's SensorInfo gives the area the sensor exposes.
+fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
+    let raw = chain.get(3).ok_or("CR2 has no raw image directory")?;
+    if tiff.uint_or(raw, COMPRESSION, 0)? != OLD_JPEG {
+        return Err("CR2 raw image is not lossless JPEG".into());
+    }
+    let stream = strips(tiff, raw)?;
+    let (jh, jw, comps) =
+        lossless_frame(&stream).ok_or("CR2 raw image has no lossless JPEG frame")?;
+    let slices = tiff.get(raw, CR2_SLICES)?.unwrap_or_default();
+    let widths: Vec<usize> = match slices[..] {
+        [n, w, last] if (0.0..64.0).contains(&n) && w > 0.0 => {
+            let mut v = vec![w as usize; n as usize];
+            v.push(last as usize);
+            v
+        }
+        _ => vec![jw * comps],
+    };
+    let width: usize = widths.iter().sum();
+    let total = jh.checked_mul(jw * comps).ok_or("CR2 is too large")?;
+    if width == 0 || total % width != 0 || total > max_pixels {
+        return Err(
+            format!("CR2 slices of {widths:?} do not tile a {jw}x{jh}x{comps} frame").into(),
+        );
+    }
+    let height = total / width;
+    let samples = jpeg::decode_lossless(&stream, total..=total, false)?;
+    let mut data = vec![0u16; total];
+    let mut at = 0;
+    let mut x0 = 0;
+    for &sw in &widths {
+        for y in 0..height {
+            data[y * width + x0..][..sw].copy_from_slice(&samples[at..at + sw]);
+            at += sw;
+        }
+        x0 += sw;
+    }
+    let (area, black) = match maker_note_ifd(tiff, &chain[0])
+        .and_then(|note| tiff.get(&note, CANON_SENSOR_INFO).ok()?)
+    {
+        Some(info) if info.len() > 8 => {
+            let [left, top, right, bottom] = [info[5], info[6], info[7], info[8]].map(|v| v as u32);
+            let area = geometry::active_area(
+                width as u32,
+                height as u32,
+                top,
+                left,
+                bottom + 1,
+                right + 1,
+            )
+            .unwrap_or((0, 0, width as u32, height as u32));
+            (area, masked_black(&data, width, area))
+        }
+        _ => ((0, 0, width as u32, height as u32), None),
+    };
+    Ok(Image {
+        width,
+        height,
+        data,
+        cfa: None,
+        area,
+        crop: (0, 0, area.2, area.3),
+        black,
+        white: None,
+    })
+}
+
+/// The lossless JPEG's frame: height, width and components.
+fn lossless_frame(data: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut pos = 2;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return None;
+        }
+        let marker = data[pos + 1];
+        let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+        if marker == 0xC3 {
+            let f = data.get(pos + 4..pos + 10)?;
+            let h = usize::from(u16::from_be_bytes([f[1], f[2]]));
+            let w = usize::from(u16::from_be_bytes([f[3], f[4]]));
+            return Some((h, w, usize::from(f[5])));
+        }
+        pos += 2 + len;
+    }
+    None
+}
+
+/// Black per filter position from the masked columns left of `area` (or the rows above
+/// it). Which of them are masked is read from the samples, not the maker note's borders,
+/// which some cameras set past the first exposed columns: the run of columns from the edge
+/// that stay at the darkest level, less one at each end where the sensor bleeds.
+fn masked_black(data: &[u16], width: usize, (ax, ay, aw, ah): Rect) -> Option<[f32; 4]> {
+    let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
+    let mean = |pixels: &mut dyn Iterator<Item = usize>| {
+        let (sum, n) = pixels.fold((0u64, 0u64), |(s, n), i| (s + u64::from(data[i]), n + 1));
+        sum as f64 / n.max(1) as f64
+    };
+    let col_means: Vec<f64> = (0..ax)
+        .map(|x| mean(&mut (ay..ay + ah).step_by(4).map(|y| y * width + x)))
+        .collect();
+    let row_means: Vec<f64> = (0..ay)
+        .map(|y| mean(&mut (ax..ax + aw).step_by(4).map(|x| y * width + x)))
+        .collect();
+    let dark_run = |means: &[f64]| {
+        let lo = means.iter().copied().fold(f64::INFINITY, f64::min);
+        let n = means
+            .iter()
+            .take_while(|&&m| m <= lo + (lo * 0.02).max(16.0))
+            .count();
+        (n >= 6).then(|| 1..n - 1)
+    };
+    let (cols, rows) = if let Some(cols) = dark_run(&col_means) {
+        (cols, ay..ay + ah)
+    } else {
+        (ax..ax + aw, dark_run(&row_means)?)
+    };
+    let mut sum = [0u64; 4];
+    let mut n = [0u64; 4];
+    for y in rows {
+        for x in cols.clone() {
+            // Positions counted from the area's corner, as Black holds them.
+            let p = ((y + 2 - ay % 2) & 1) * 2 + ((x + 2 - ax % 2) & 1);
+            sum[p] += u64::from(data[y * width + x]);
+            n[p] += 1;
+        }
+    }
+    (n.iter().all(|&c| c > 0)).then(|| [0, 1, 2, 3].map(|p| sum[p] as f32 / n[p] as f32))
+}
+
+/// Every embedded JPEG: thumbnails by JPEGInterchangeFormat, and strips that are JPEG.
+fn previews<'a>(tiff: &Tiff<'a>, ifds: &[Ifd]) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    for ifd in ifds {
+        if let (Ok(Some(at)), Ok(Some(len))) =
+            (tiff.get(ifd, JPEG_OFFSET), tiff.get(ifd, JPEG_LENGTH))
+            && let (Some(&at), Some(&len)) = (at.first(), len.first())
+            && let Some(b) = tiff
+                .bytes
+                .get(at as usize..(at as usize).saturating_add(len as usize))
+        {
+            out.push(b);
+        }
+        let jpeg_strip = matches!(
+            tiff.uint_or(ifd, COMPRESSION, 0),
+            Ok(OLD_JPEG | LOSSLESS_JPEG)
+        ) && tiff.uint_or(ifd, BITS_PER_SAMPLE, 8).is_ok_and(|b| b == 8);
+        if jpeg_strip
+            && let Ok(std::borrow::Cow::Borrowed(b)) = strips(tiff, ifd)
+            && b.starts_with(&[0xFF, 0xD8])
+        {
+            out.push(b);
+        }
+    }
+    out.retain(|b| b.starts_with(&[0xFF, 0xD8]));
+    out
+}
+
+/// The image's filter, from its metadata or else from its samples: the greens are the
+/// diagonal whose neighbours differ least. Which of the other two is red no longer matters
+/// once the colour is fitted to the preview; without one it is a guess.
+fn filter_of(image: &Image) -> [u8; 4] {
+    if let Some(cfa) = image.cfa {
+        return cfa;
+    }
+    let (ax, ay, aw, ah) = image.area;
+    let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
+    let (mut main, mut anti) = (0u64, 0u64);
+    for y in (ay..ay + ah.saturating_sub(1)).step_by(2 * (ah / 128).max(1)) {
+        for x in (ax..ax + aw.saturating_sub(1)).step_by(2) {
+            let q = |dy: usize, dx: usize| image.data[(y + dy) * image.width + x + dx];
+            main += u64::from(q(0, 0).abs_diff(q(1, 1)));
+            anti += u64::from(q(0, 1).abs_diff(q(1, 0)));
+        }
+    }
+    if main <= anti {
+        [1, 0, 2, 1]
+    } else {
+        [0, 1, 1, 2]
+    }
+}
+
+/// The finished [`Raw`]: levels, filter and colour.
+fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw {
+    let cfa = filter_of(&image);
+    let stated = image.cfa.is_some();
+    let (ax, ay, aw, ah) = image.area;
+    let white = image.white.unwrap_or_else(|| {
+        let mut top = 0u16;
+        for y in ay as usize..(ay + ah) as usize {
+            for &v in &image.data[y * image.width + ax as usize..][..aw as usize] {
+                top = top.max(v);
+            }
+        }
+        f32::from(top)
+    });
+    let black = image.black.unwrap_or([0.0; 4]);
+    let mut raw = Raw {
+        width: image.width,
+        height: image.height,
+        cpp: 1,
+        data: image.data,
+        cfa: Some(cfa),
+        active_area: image.area,
+        crop: image.crop,
+        black: Black {
+            repeat: (2, 2),
+            levels: black.to_vec(),
+            ..Black::default()
+        },
+        white: [white.max(black.iter().copied().fold(0.0, f32::max) + 1.0); 3],
+        neutral: [1.0; 3],
+        xyz_to_cam: None,
+        hue_sat_map: None,
+        look_table: None,
+        tone_curve: Some(DEFAULT_TONE_CURVE.to_vec()),
+        exposure: 0.0,
+        orientation: if (1..=8).contains(&orientation) {
+            orientation as u16
+        } else {
+            1
+        },
+    };
+    let mut fitted = fit::fit(&raw, previews, &DEFAULT_TONE_CURVE);
+    if !stated {
+        // Which non-green is red was a guess: keep whichever reading fits better.
+        raw.cfa = Some(cfa.map(|c| 2 - c));
+        match fit::fit(&raw, previews, &DEFAULT_TONE_CURVE) {
+            Some(other) if fitted.is_none_or(|(_, residual)| other.1 < residual) => {
+                fitted = Some(other)
+            }
+            _ => raw.cfa = Some(cfa),
+        }
+    }
+    if let Some(f) = fitted.map(|(f, _)| f).or_else(|| fit::grey_world(&raw)) {
+        raw.xyz_to_cam = Some(f.xyz_to_cam);
+        raw.neutral = f.neutral;
+        raw.exposure = f.exposure;
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use rstest::rstest;
+
+    #[rstest]
+    fn words_are_read_in_whichever_order_keeps_them_smooth(#[values(true, false)] le: bool) {
+        let (w, h) = (16, 8);
+        // Levels past 12 bits, as Sony's 12-bit files have.
+        let samples: Vec<u16> = (0..w * h)
+            .map(|i| (3000 + (i % w) * 37 + (i / w) * 11) as u16)
+            .collect();
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|&s| if le { s.to_le_bytes() } else { s.to_be_bytes() })
+            .collect();
+        assert_that!(
+            unpack_guess(&bytes, w, h, 12, "Test").unwrap(),
+            eq(&samples)
+        );
+    }
+
+    #[gtest]
+    fn rows_packed_in_little_endian_words_are_unpacked() {
+        let (w, h) = (16usize, 8usize);
+        let samples: Vec<u16> = (0..w * h)
+            .map(|i| (300 + (i % w) * 53 + (i / w) * 7) as u16 & 0xFFF)
+            .collect();
+        let msb: Vec<u8> = samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[a, b]| [(a >> 4) as u8, ((a & 15) << 4 | b >> 8) as u8, b as u8])
+            .collect();
+        let swapped: Vec<u8> = msb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[a, b, c, d]| [d, c, b, a])
+            .collect();
+        expect_that!(
+            unpack_guess(&swapped, w, h, 12, "Test").unwrap(),
+            eq(&samples)
+        );
+    }
+
+    #[gtest]
+    fn noise_is_refused_as_compressed() {
+        // splitmix64: no structure between samples two apart, unlike a linear generator.
+        let bytes: Vec<u8> = (0..16 * 8 * 2u64)
+            .map(|i| {
+                let mut x = i.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                (x ^ (x >> 31)) as u8
+            })
+            .collect();
+        expect_that!(
+            unpack_guess(&bytes, 16, 8, 16, "Test"),
+            err(displays_as(contains_substring("compressed")))
+        );
+    }
+
+    #[gtest]
+    fn twelve_bit_rows_packed_either_way_are_unpacked() {
+        let (w, h) = (16usize, 8usize);
+        let samples: Vec<u16> = (0..w * h)
+            .map(|i| (300 + (i % w) * 53 + (i / w) * 7) as u16 & 0xFFF)
+            .collect();
+        let msb: Vec<u8> = samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[a, b]| [(a >> 4) as u8, ((a & 15) << 4 | b >> 8) as u8, b as u8])
+            .collect();
+        let lsb: Vec<u8> = samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[a, b]| [a as u8, ((a >> 8) | (b & 15) << 4) as u8, (b >> 4) as u8])
+            .collect();
+        expect_that!(unpack_guess(&msb, w, h, 12, "Test").unwrap(), eq(&samples));
+        expect_that!(unpack_guess(&lsb, w, h, 12, "Test").unwrap(), eq(&samples));
+    }
+
+    #[gtest]
+    fn the_greens_are_found_on_their_diagonal() {
+        // Greens of 500 on one diagonal; red and blue far apart on the other.
+        for (cfa, want) in [
+            ([500u16, 100, 900, 500], [1, 0, 2, 1]),
+            ([100, 500, 500, 900], [0, 1, 1, 2]),
+        ] {
+            let (w, h) = (8, 8);
+            let data = (0..w * h)
+                .map(|i| cfa[((i / w) & 1) * 2 + ((i % w) & 1)] + (i % 5) as u16)
+                .collect();
+            let image = Image {
+                width: w,
+                height: h,
+                data,
+                cfa: None,
+                area: (0, 0, 8, 8),
+                crop: (0, 0, 8, 8),
+                black: None,
+                white: None,
+            };
+            expect_that!(filter_of(&image), eq(want));
+        }
+    }
+
+    #[gtest]
+    fn masked_columns_give_black_per_filter_position() {
+        let (w, h) = (40usize, 6usize);
+        // Masked columns 0..10 read 60 + position; exposed ones from 10 read 1000, though
+        // the area is said to start at column 16, row 1.
+        let mut data = vec![1000u16; w * h];
+        for y in 0..h {
+            for x in 0..10 {
+                data[y * w + x] = 60 + (((y + 1) & 1) * 2 + (x & 1)) as u16;
+            }
+        }
+        expect_that!(
+            masked_black(&data, w, (16, 1, 24, 5)),
+            some(eq([60.0, 61.0, 62.0, 63.0]))
+        );
+    }
+
+    #[gtest]
+    fn masked_rows_serve_when_no_columns_are() {
+        let (w, h) = (12usize, 20usize);
+        let mut data = vec![900u16; w * h];
+        data[..8 * w].fill(50);
+        expect_that!(masked_black(&data, w, (0, 10, 12, 10)), some(eq([50.0; 4])));
+        // No margin, nothing masked to measure.
+        expect_that!(masked_black(&data, w, (0, 0, 12, 20)), none());
+    }
+
+    #[gtest]
+    fn a_lossless_frame_header_is_read() {
+        let stream = crate::jpeg::tests::encode(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 2, 12, 1);
+        expect_that!(lossless_frame(&stream), some(eq((2, 2, 2))));
+    }
+}

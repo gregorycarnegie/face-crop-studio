@@ -131,8 +131,15 @@ impl Black {
     }
 }
 
+/// Whether `bytes` is a DNG: a TIFF whose first directory has DNGVersion.
+pub(crate) fn is_dng(bytes: &[u8]) -> bool {
+    Tiff::new(bytes)
+        .and_then(|tiff| tiff.ifd(tiff.first_ifd).ok())
+        .is_some_and(|ifd0| ifd0.has(DNG_VERSION))
+}
+
 /// Decode a DNG's full-resolution image, refusing images over `max_pixels`.
-pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
+pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let tiff = Tiff::new(bytes).ok_or("not a TIFF-based file")?;
     let ifd0 = tiff.ifd(tiff.first_ifd)?;
     if !ifd0.has(DNG_VERSION) {
@@ -414,7 +421,7 @@ fn matrix(values: &[f64]) -> Option<Matrix> {
 /// average (9.4 on a half held out of the fit). Above 0.45 the preview clipped, so the
 /// shoulder to (1, 1) is the spline's. shortcut: one scene; refit over more Adobe-converted
 /// DNGs, with the same method, as they turn up.
-const DEFAULT_TONE_CURVE: [[f32; 2]; 11] = [
+pub(crate) const DEFAULT_TONE_CURVE: [[f32; 2]; 11] = [
     [0.0, 0.0],
     [0.003_18, 0.001_43],
     [0.018_30, 0.018_65],
@@ -672,18 +679,24 @@ fn colour(tiff: &Tiff, ifd0: &Ifd) -> Result<(Option<Matrix>, [f32; 3], Option<H
 }
 
 /// How the main image is cut up: tiles, or strips as full-width tiles.
-struct Layout {
-    tile_w: usize,
-    tile_h: usize,
-    across: usize,
-    down: usize,
-    offsets: Vec<f64>,
-    counts: Vec<f64>,
+pub(crate) struct Layout {
+    pub tile_w: usize,
+    pub tile_h: usize,
+    pub across: usize,
+    pub down: usize,
+    pub offsets: Vec<f64>,
+    pub counts: Vec<f64>,
 }
 
 impl Layout {
     /// The layout, refusing tiles of over `max_pixels` before anything is allocated for them.
-    fn of(tiff: &Tiff, raw: &Ifd, width: usize, height: usize, max_pixels: usize) -> Result<Self> {
+    pub(crate) fn of(
+        tiff: &Tiff,
+        raw: &Ifd,
+        width: usize,
+        height: usize,
+        max_pixels: usize,
+    ) -> Result<Self> {
         let (tile_w, tile_h, offsets, counts) = match tiff.get(raw, TILE_OFFSETS)? {
             Some(offsets) => (
                 tiff.uint(raw, TILE_WIDTH)? as usize,
@@ -742,7 +755,7 @@ impl Layout {
 
 /// Decode every tile (or strip) into one interleaved buffer of stored sample values.
 #[allow(clippy::too_many_arguments)]
-fn read_tiles(
+pub(crate) fn read_tiles(
     tiff: &Tiff,
     layout: &Layout,
     width: usize,
@@ -1198,7 +1211,8 @@ mod tests {
                 .unwrap();
             bytes[at..at + 2].copy_from_slice(&0xC6FFu16.to_le_bytes());
         }
-        let err = decode(&bytes).unwrap_err();
+        // The DNG reader itself: without DNGVersion the crate hands a TIFF to `camera`.
+        let err = decode_within(&bytes, MAX_PIXELS).unwrap_err();
         assert_that!(err.to_string(), contains_substring(message));
     }
 

@@ -144,6 +144,12 @@ pub fn srgb_from_camera(xyz_to_cam: Option<&Matrix>) -> Matrix {
     inverse(&cam_from_srgb).unwrap_or(IDENTITY)
 }
 
+/// The XYZ-to-camera matrix [`srgb_from_camera`] turns back into `to_srgb`, for a matrix that
+/// takes balanced white to white; `None` for a singular one.
+pub fn xyz_to_cam_for(to_srgb: &Matrix) -> Option<Matrix> {
+    Some(mul(&inverse(to_srgb)?, &inverse(&XYZ_FROM_SRGB)?))
+}
+
 /// Entries in the transfer-curve table: 14 bits keeps every 8-bit output level reachable.
 pub const CURVE_SIZE: usize = 1 << 14;
 

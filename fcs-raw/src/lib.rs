@@ -14,10 +14,12 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod camera;
 mod color;
 mod demosaic;
 mod develop;
 mod dng;
+mod fit;
 mod geometry;
 mod huffman;
 mod jpeg;
@@ -28,12 +30,22 @@ mod tiles;
 
 pub use color::HueSatMap;
 pub use develop::Rgb8;
-pub use dng::{Black, MAX_PIXELS, Raw, decode_within};
+pub use dng::{Black, MAX_PIXELS, Raw};
 pub use geometry::Rect;
 
-/// Decode a DNG's full-resolution image, refusing images over [`MAX_PIXELS`].
+/// Decode a RAW file's full-resolution image, refusing images over [`MAX_PIXELS`].
 pub fn decode(bytes: &[u8]) -> Result<Raw> {
     decode_within(bytes, MAX_PIXELS)
+}
+
+/// Decode a RAW file's full-resolution image, refusing images over `max_pixels`: a DNG, or
+/// a camera maker's own format.
+pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
+    if dng::is_dng(bytes) {
+        dng::decode_within(bytes, max_pixels)
+    } else {
+        camera::decode_within(bytes, max_pixels)
+    }
 }
 
 /// Why a file could not be decoded.
