@@ -1563,7 +1563,12 @@ fn panasonic_image(
 ) -> Result<(Image, bool)> {
     let w = tiff.uint(ifd0, PANA_WIDTH)? as usize;
     let h = tiff.uint(ifd0, PANA_HEIGHT)? as usize;
-    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+    // The last clause is what `pana_lines::decode_packed` assumes; no real file comes near it.
+    if w == 0
+        || h == 0
+        || w.saturating_mul(h) > max_pixels
+        || (w + 128).saturating_mul(h) > usize::MAX / 32
+    {
         return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
     }
     let format = tiff.uint_or(ifd0, PANA_FORMAT, 0)?;
