@@ -24,6 +24,7 @@ mod geometry;
 mod huffman;
 mod jpeg;
 mod packed;
+mod panasonic;
 mod tiff;
 mod tiff_reads;
 mod tiles;

@@ -5,7 +5,7 @@
 
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
-use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, packed};
+use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, packed, panasonic};
 
 const IMAGE_WIDTH: u16 = 256;
 const IMAGE_LENGTH: u16 = 257;
@@ -46,6 +46,8 @@ struct Image {
     data: Vec<u16>,
     /// The filter from the file's metadata, when it says.
     cfa: Option<[u8; 4]>,
+    /// The filter the metadata suggests but that is not trusted over the preview fit.
+    hint: Option<[u8; 4]>,
     area: Rect,
     crop: Rect,
     /// Black per filter position (row by row from the area's corner), when the file says.
@@ -74,6 +76,8 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     }
     let image = if bytes.get(8..10) == Some(b"CR") {
         cr2(&tiff, &chain, max_pixels)?
+    } else if tiff.u16_at(2) == Some(0x55) {
+        panasonic_image(&tiff, ifd0, &make, max_pixels)?
     } else {
         tiff_image(&tiff, &ifds, &make, max_pixels)?
     };
@@ -191,6 +195,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         height: h,
         data,
         cfa: cfa_of(tiff, raw).or_else(|| exif_cfa(tiff, ifd0)),
+        hint: None,
         area,
         crop,
         black,
@@ -376,27 +381,32 @@ fn unpack_guess(bytes: &[u8], w: usize, h: usize, bits: u32, make: &str) -> Resu
         }
     }
     candidates.dedup();
-    let rows: Vec<usize> = (0..h).step_by((h / 24).max(1)).collect();
-    let score = |&(packing, stride): &(Packing, usize)| -> Option<f64> {
-        let (mut jumps, mut level) = (0u64, 0u64);
-        for &y in &rows {
-            let v = packing.unpack_row(&bytes[y * stride..], w, bits)?;
-            jumps += v
-                .windows(3)
-                .map(|t| u64::from(t[0].abs_diff(t[2])))
-                .sum::<u64>();
-            level += v.iter().map(|&s| u64::from(s)).sum::<u64>();
-        }
-        Some(jumps as f64 / (level as f64 + 1.0))
+    // Three bands of rows, a quarter, half and three quarters down (one may be damaged),
+    // each scored as `roughness` scores images.
+    let band = h.min(16);
+    let bands = |packing: Packing, stride: usize| -> Option<Vec<Vec<u16>>> {
+        (1..=3)
+            .map(|quarter| {
+                let first = (h - band) * quarter / 4;
+                let mut v = Vec::with_capacity(w * band);
+                for y in first..first + band {
+                    v.extend(packing.unpack_row(&bytes[y * stride..], w, bits)?);
+                }
+                Some(v)
+            })
+            .collect()
     };
-    let (best, roughness) = candidates
+    let (best, sampled) = candidates
         .iter()
-        .filter_map(|c| Some((*c, score(c)?)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .filter_map(|&(packing, stride)| Some(((packing, stride), bands(packing, stride)?)))
+        .min_by_key(|(_, bands)| bands.iter().map(|v| rough_score(v, w, band)).sum::<u64>())
         .ok_or_else(short)?;
-    // Real images change little between same-colour neighbours; wrongly read or compressed
-    // samples jump about by half their level.
-    if roughness > 0.3 {
+    if sampled
+        .iter()
+        .filter(|v| looks_like_noise(v, w, band))
+        .count()
+        >= 2
+    {
         return Err(format!(
             "{make} RAW samples are compressed in a way fcs-raw does not read yet"
         )
@@ -412,6 +422,38 @@ fn unpack_guess(bytes: &[u8], w: usize, h: usize, bits: u32, make: &str) -> Resu
         );
     }
     Ok(out)
+}
+
+/// Two measures of how much neighbouring samples of the same filter colour (two apart
+/// across and down) differ, per thousand: of their level, and of how much distant ones
+/// differ. Misread samples are noise, high on both; an image is low on at least one (a
+/// flat one on the first, a detailed one on the second).
+fn roughness(v: &[u16], w: usize, rows: usize) -> (u64, u64) {
+    let rows = rows.min(v.len() / w.max(1));
+    let (far_x, far_y) = (2 * (w / 7).max(1), 2 * (rows / 5).max(1));
+    let (mut near, mut far, mut level) = (0u64, 0u64, 0u64);
+    for y in (0..rows.saturating_sub(far_y.max(2))).step_by(3) {
+        for x in (0..w.saturating_sub(far_x.max(2))).step_by(3) {
+            let at = |dy: usize, dx: usize| u64::from(v[(y + dy) * w + x + dx]);
+            let here = at(0, 0);
+            near += here.abs_diff(at(0, 2)) + here.abs_diff(at(2, 0));
+            far += 2 * here.abs_diff(at(far_y, far_x));
+            level += 2 * here;
+        }
+    }
+    (near * 1000 / (level + 1), near * 1000 / (far + 1))
+}
+
+/// One score from [`roughness`]: lower reads more like an image.
+fn rough_score(v: &[u16], w: usize, rows: usize) -> u64 {
+    let (of_level, of_far) = roughness(v, w, rows);
+    of_level * of_far
+}
+
+/// Whether [`roughness`] says noise: high on both measures.
+fn looks_like_noise(v: &[u16], w: usize, rows: usize) -> bool {
+    let (of_level, of_far) = roughness(v, w, rows);
+    of_level > 250 && of_far > 700
 }
 
 /// The 2x2 filter a directory states, when it is a Bayer filter.
@@ -504,11 +546,142 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
         height,
         data,
         cfa: None,
+        hint: None,
         area,
         crop: (0, 0, area.2, area.3),
         black,
         white: None,
     })
+}
+
+/// Panasonic's IFD0 tags: the sensor's size, the borders of the area it exposes, the raw
+/// format's generation, its depth and compression, and where the samples start.
+const PANA_WIDTH: u16 = 0x02;
+const PANA_HEIGHT: u16 = 0x03;
+const PANA_BORDERS: [u16; 4] = [0x04, 0x05, 0x06, 0x07]; // top, left, bottom, right
+const PANA_CFA: u16 = 0x09;
+const PANA_BITS: u16 = 0x0a;
+const PANA_COMPRESSION: u16 = 0x0b;
+const PANA_BLACK: [u16; 3] = [0x1c, 0x1d, 0x1e];
+const PANA_FORMAT: u16 = 0x2d;
+const PANA_DATA: u16 = 0x118;
+const PANA_JPEG: u16 = 0x2e;
+const PANA_COMPRESSED: u32 = 34316;
+
+/// Panasonic RW2 and RWL, and the RAW files before them.
+fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Result<Image> {
+    let w = tiff.uint(ifd0, PANA_WIDTH)? as usize;
+    let h = tiff.uint(ifd0, PANA_HEIGHT)? as usize;
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+        return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
+    }
+    let format = tiff.uint_or(ifd0, PANA_FORMAT, 0)?;
+    let bits = tiff.uint_or(ifd0, PANA_BITS, 12)?;
+    let compression = tiff.uint_or(ifd0, PANA_COMPRESSION, 0)?;
+    let start = match tiff.get(ifd0, PANA_DATA)? {
+        Some(v) if !v.is_empty() => v[0] as usize,
+        _ => tiff.uint(ifd0, STRIP_OFFSETS)? as usize,
+    };
+    let data = tiff
+        .bytes
+        .get(start..)
+        .ok_or("Panasonic raw data lies outside the file")?;
+    let samples = match (format, compression) {
+        (0..=5, _) => {
+            // The generations differ in ways the tags do not all say: the 14-pixel codec, or
+            // whole samples in 128-bit words with blocks swapped at 0x2008, 0x1ff8 or not at
+            // all and rows aligned to words or not. Of the ways the data is long enough for,
+            // whichever reads smoothest over the first rows is right.
+            type Decode<'d> = Box<dyn Fn(usize) -> Vec<u16> + 'd>;
+            let mut decoders: Vec<Decode> = Vec::new();
+            // The codec takes 16 bytes per 14 pixels, whole samples 16 per 128/bits: a way of
+            // reading that needs more data than the file has is not this file's.
+            let fits = |bytes: usize| bytes <= data.len();
+            if compression == PANA_COMPRESSED && format <= 4 && fits(w.div_ceil(14) * h * 16) {
+                // RW2 and RWL (which point at their data with tag 0x118) swap their blocks'
+                // parts at 0x2008; the RAW files before them do not.
+                let split = if tiff.get(ifd0, PANA_DATA)?.is_some() {
+                    0x2008
+                } else {
+                    0
+                };
+                decoders.push(Box::new(move |rows| {
+                    panasonic::decode_v4(data, w, rows, split)
+                }));
+            }
+            if compression != PANA_COMPRESSED {
+                decoders.push(Box::new(move |rows| {
+                    unpack_guess(data, w, rows, bits, make).unwrap_or_default()
+                }));
+            }
+            let per_word = 128 / bits.max(1) as usize;
+            if matches!(bits, 12 | 14)
+                && (fits((w * h).div_ceil(per_word) * 16) || fits(w.div_ceil(per_word) * h * 16))
+            {
+                for split in [0, 0x2008, 0x1ff8] {
+                    for aligned in [true, false] {
+                        decoders.push(Box::new(move |rows| {
+                            panasonic::decode_packed(data, w, rows, bits, split, aligned)
+                        }));
+                    }
+                }
+            }
+            let rows = h.min(96);
+            let (best, sample) = decoders
+                .iter()
+                .map(|d| (d, d(rows)))
+                .min_by_key(|(_, v)| rough_score(v, w, rows))
+                .ok_or_else(|| {
+                    format!("Panasonic raw format {format} at {bits} bits is not supported yet")
+                })?;
+            if looks_like_noise(&sample, w, rows) {
+                return Err(format!(
+                    "Panasonic raw format {format} is coded in a way fcs-raw does not read yet"
+                )
+                .into());
+            }
+            best(h)
+        }
+        (f, _) => return Err(format!("Panasonic raw format {f} is not supported yet").into()),
+    };
+    let [top, left, bottom, right] = PANA_BORDERS.map(|t| tiff.uint_or(ifd0, t, 0).unwrap_or(0));
+    let area = geometry::active_area(w as u32, h as u32, top, left, bottom, right)
+        .unwrap_or((0, 0, w as u32, h as u32));
+    let black = masked_black(&samples, w, area).or_else(|| {
+        let [r, g, b] = PANA_BLACK.map(|t| {
+            tiff.get(ifd0, t)
+                .ok()
+                .flatten()
+                .and_then(|v| v.first().copied())
+        });
+        Some([r?, g?, g?, b?].map(|v| v as f32))
+    });
+    // Tag 9 names the filter at the sensor's corner: 1 RGGB, 2 GRBG, 3 GBRG, 4 BGGR.
+    let hint = match tiff.uint_or(ifd0, PANA_CFA, 0)? {
+        1 => Some([0, 1, 1, 2]),
+        2 => Some([1, 0, 2, 1]),
+        3 => Some([1, 2, 0, 1]),
+        4 => Some([2, 1, 1, 0]),
+        _ => None,
+    }
+    .map(|c: [u8; 4]| shifted(c, area.0, area.1));
+    Ok(Image {
+        width: w,
+        height: h,
+        data: samples,
+        cfa: None,
+        hint,
+        area,
+        crop: (0, 0, area.2, area.3),
+        black,
+        white: None,
+    })
+}
+
+/// A 2x2 filter given at the sensor's corner, as seen from `(x, y)`.
+fn shifted(cfa: [u8; 4], x: u32, y: u32) -> [u8; 4] {
+    let (dx, dy) = ((x & 1) as usize, (y & 1) as usize);
+    [0, 1, 2, 3].map(|p| cfa[(((p >> 1) + dy) & 1) * 2 + (((p & 1) + dx) & 1)])
 }
 
 /// The lossless JPEG's frame: height, width and components.
@@ -586,6 +759,10 @@ fn previews<'a>(tiff: &Tiff<'a>, ifds: &[Ifd]) -> Vec<&'a [u8]> {
         {
             out.push(b);
         }
+        // Panasonic keeps a full JPEG (with its own EXIF) in IFD0's tag 0x2e.
+        if let Ok(Some(b)) = tiff.bytes_of(ifd, PANA_JPEG) {
+            out.push(b);
+        }
         let jpeg_strip = matches!(
             tiff.uint_or(ifd, COMPRESSION, 0),
             Ok(OLD_JPEG | LOSSLESS_JPEG)
@@ -618,17 +795,22 @@ fn filter_of(image: &Image) -> [u8; 4] {
             anti += u64::from(q(0, 1).abs_diff(q(1, 0)));
         }
     }
-    if main <= anti {
+    let guess = if main <= anti {
         [1, 0, 2, 1]
     } else {
         [0, 1, 1, 2]
+    };
+    // A hint whose greens agree with the samples also says which of the others is red.
+    match image.hint {
+        Some(h) if (h[0] == 1) == (guess[0] == 1) => h,
+        _ => guess,
     }
 }
 
 /// The finished [`Raw`]: levels, filter and colour.
 fn finish(image: Image, previews: &[&[u8]], orientation: u32) -> Raw {
     let cfa = filter_of(&image);
-    let stated = image.cfa.is_some();
+    let stated = image.cfa.is_some() || image.hint == Some(cfa);
     let (ax, ay, aw, ah) = image.area;
     let white = image.white.unwrap_or_else(|| {
         let mut top = 0u16;
@@ -774,9 +956,13 @@ mod tests {
     #[gtest]
     fn the_greens_are_found_on_their_diagonal() {
         // Greens of 500 on one diagonal; red and blue far apart on the other.
-        for (cfa, want) in [
-            ([500u16, 100, 900, 500], [1, 0, 2, 1]),
-            ([100, 500, 500, 900], [0, 1, 1, 2]),
+        for (cfa, hint, want) in [
+            ([500u16, 100, 900, 500], None, [1, 0, 2, 1]),
+            ([100, 500, 500, 900], None, [0, 1, 1, 2]),
+            // A hint with the same greens decides red and blue; one without is ignored.
+            ([500, 100, 900, 500], Some([1, 2, 0, 1]), [1, 2, 0, 1]),
+            ([100, 500, 500, 900], Some([2, 1, 1, 0]), [2, 1, 1, 0]),
+            ([100, 500, 500, 900], Some([1, 2, 0, 1]), [0, 1, 1, 2]),
         ] {
             let (w, h) = (8, 8);
             let data = (0..w * h)
@@ -787,6 +973,7 @@ mod tests {
                 height: h,
                 data,
                 cfa: None,
+                hint,
                 area: (0, 0, 8, 8),
                 crop: (0, 0, 8, 8),
                 black: None,
@@ -821,6 +1008,15 @@ mod tests {
         expect_that!(masked_black(&data, w, (0, 10, 12, 10)), some(eq([50.0; 4])));
         // No margin, nothing masked to measure.
         expect_that!(masked_black(&data, w, (0, 0, 12, 20)), none());
+    }
+
+    #[gtest]
+    fn a_filter_is_seen_from_an_offset_corner() {
+        let rggb = [0, 1, 1, 2];
+        expect_that!(shifted(rggb, 0, 0), eq(rggb));
+        expect_that!(shifted(rggb, 1, 0), eq([1, 0, 2, 1]));
+        expect_that!(shifted(rggb, 0, 1), eq([1, 2, 0, 1]));
+        expect_that!(shifted(rggb, 3, 5), eq([2, 1, 1, 0]));
     }
 
     #[gtest]
