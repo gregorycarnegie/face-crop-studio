@@ -177,6 +177,63 @@ fn maker_note_ifd(tiff: &Tiff, ifd0: &Ifd) -> Option<Ifd> {
     tiff.ifd(at).ok()
 }
 
+/// Nikon's Coolscan film scanners write NEF too: the scan is the largest uncompressed RGB
+/// image, 8 or 16 bits a sample, taken as it is (8-bit samples scaled to 16), as LibRaw
+/// takes it.
+/// shortcut: scans are likely gamma-encoded and shown so, until a scan's curve is known.
+fn scan_image(tiff: &Tiff, ifds: &[Ifd], max_pixels: usize) -> Result<Image> {
+    let none = "Nikon file has no raw image fcs-raw can find";
+    let field = |ifd: &Ifd, tag, default| tiff.uint_or(ifd, tag, default).unwrap_or(0) as usize;
+    let scan = ifds
+        .iter()
+        .filter(|ifd| {
+            field(ifd, COMPRESSION, UNCOMPRESSED) == UNCOMPRESSED as usize
+                && field(ifd, PHOTOMETRIC, 0) == 2
+                && field(ifd, SAMPLES_PER_PIXEL, 1) == 3
+                && matches!(field(ifd, BITS_PER_SAMPLE, 0), 8 | 16)
+        })
+        .max_by_key(|ifd| field(ifd, IMAGE_WIDTH, 0).saturating_mul(field(ifd, IMAGE_LENGTH, 0)))
+        .ok_or(none)?;
+    let (w, h) = (field(scan, IMAGE_WIDTH, 0), field(scan, IMAGE_LENGTH, 0));
+    let n = w.saturating_mul(h).saturating_mul(3);
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+        return Err(format!("Nikon scan has unsupported size {w}x{h}").into());
+    }
+    let bytes = strips(tiff, scan)?;
+    let short = || "Nikon scan is shorter than its pixels";
+    let data: Vec<u16> = if field(scan, BITS_PER_SAMPLE, 0) == 8 {
+        bytes
+            .get(..n)
+            .ok_or_else(short)?
+            .iter()
+            .map(|&b| u16::from(b) * 257)
+            .collect()
+    } else {
+        let words = bytes.get(..n * 2).ok_or_else(short)?.as_chunks::<2>().0;
+        words
+            .iter()
+            .map(|&b| {
+                if tiff.little {
+                    u16::from_le_bytes(b)
+                } else {
+                    u16::from_be_bytes(b)
+                }
+            })
+            .collect()
+    };
+    Ok(Image {
+        width: w,
+        height: h,
+        data,
+        cfa: None,
+        hint: None,
+        area: (0, 0, w as u32, h as u32),
+        crop: (0, 0, w as u32, h as u32),
+        black: None,
+        white: Some(65535.0),
+    })
+}
+
 /// The raw image of a TIFF-shaped file: the largest image whose samples are deeper than
 /// eight bits.
 fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Result<Image> {
@@ -198,8 +255,13 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .min_by_key(|ifd| {
             let (w, h) = size(ifd);
             std::cmp::Reverse(w.saturating_mul(h))
-        })
-        .ok_or_else(|| format!("{make} file has no raw image fcs-raw can find"))?;
+        });
+    let Some(raw) = raw else {
+        return match make {
+            "Nikon" => scan_image(tiff, ifds, max_pixels),
+            _ => Err(format!("{make} file has no raw image fcs-raw can find").into()),
+        };
+    };
     let (w, mut h) = size(raw);
     if w == 0 || h == 0 || w.saturating_mul(h + 8) > max_pixels {
         return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
@@ -1465,6 +1527,53 @@ mod tests {
                 proptest::prop_assert_eq!(got, Some(samples));
             }
         }
+    }
+
+    #[rstest]
+    fn a_film_scan_is_taken_as_rgb(#[values(8, 16)] bits: u16) {
+        let (w, h) = (4u32, 2u32);
+        let samples: Vec<u16> = (0..w * h * 3).map(|i| (i * 7 + 3) as u16).collect();
+        let pixels: Vec<u8> = if bits == 8 {
+            samples.iter().map(|&s| s as u8).collect()
+        } else {
+            samples
+                .iter()
+                .flat_map(|&s| (s * 300).to_le_bytes())
+                .collect()
+        };
+        let (bps_at, make_at, data_at) = (122u32, 128u32, 134u32);
+        let entries: [(u16, u16, u32, u32); 9] = [
+            (IMAGE_WIDTH, 4, 1, w),
+            (IMAGE_LENGTH, 4, 1, h),
+            (BITS_PER_SAMPLE, 3, 3, bps_at),
+            (COMPRESSION, 3, 1, 1),
+            (PHOTOMETRIC, 3, 1, 2),
+            (MAKE, 2, 6, make_at),
+            (STRIP_OFFSETS, 4, 1, data_at),
+            (SAMPLES_PER_PIXEL, 3, 1, 3),
+            (STRIP_BYTE_COUNTS, 4, 1, pixels.len() as u32),
+        ];
+        let mut file = b"II*\0\x08\0\0\0\x09\0".to_vec();
+        for (tag, kind, count, value) in entries {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(count.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 4]);
+        file.extend([bits, bits, bits].iter().flat_map(|b| b.to_le_bytes()));
+        file.extend(b"Nikon\0");
+        file.extend(&pixels);
+        let tiff = Tiff::new(&file).unwrap();
+        let ifds = chain(&tiff).unwrap();
+        let image = scan_image(&tiff, &ifds, 1 << 20).unwrap();
+        let scale = if bits == 8 { 257 } else { 300 };
+        let want: Vec<u16> = samples.iter().map(|&s| s * scale).collect();
+        assert_that!(image.data, eq(&want));
+        assert_that!((image.width, image.height), eq((4, 2)));
+        assert_that!(scan_image(&tiff, &ifds, 7).is_err(), eq(true));
+        let short = Tiff::new(&file[..file.len() - 1]).unwrap();
+        assert_that!(scan_image(&short, &ifds, 1 << 20).is_err(), eq(true));
     }
 
     #[rstest]
