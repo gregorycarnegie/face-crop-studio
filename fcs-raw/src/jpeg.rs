@@ -17,6 +17,36 @@ pub(crate) fn decode_lossless(
     expected: RangeInclusive<usize>,
     dng_1_0: bool,
 ) -> Result<Vec<u16>> {
+    decode(data, expected, dng_1_0, Luma::Canon)
+}
+
+/// How a chroma-subsampled scan predicts its luma samples: makers disagree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Luma {
+    /// From the luma sample decoded before (Canon's sRAW).
+    Canon,
+    /// From the left neighbour in the luma plane, as T.81 has it; but a row's first sample
+    /// from the one two lines up, the first of the MCU above (Sony's YCbCr raws).
+    Sony,
+}
+
+/// [`decode_lossless`] for a scan whose chroma is subsampled, with `luma` predicted as
+/// that maker does. Matched against LibRaw's development of Sony files and smoothness of
+/// Canon's.
+pub(crate) fn decode_subsampled(
+    data: &[u8],
+    expected: RangeInclusive<usize>,
+    luma: Luma,
+) -> Result<Vec<u16>> {
+    decode(data, expected, false, luma)
+}
+
+fn decode(
+    data: &[u8],
+    expected: RangeInclusive<usize>,
+    dng_1_0: bool,
+    order: Luma,
+) -> Result<Vec<u16>> {
     let short = || "lossless JPEG is truncated";
     if data.get(0..2) != Some(&[0xFF, 0xD8][..]) {
         return Err("lossless JPEG lacks its start marker".into());
@@ -165,7 +195,7 @@ pub(crate) fn decode_lossless(
                             &comp_tables,
                             chunk,
                             stride,
-                            luma,
+                            (luma, order),
                             initial,
                         )?;
                         continue;
@@ -216,15 +246,15 @@ fn decode_rows(
 }
 
 /// Decode a subsampled scan predicted from the left (predictor 1): each MCU is `luma` luma
-/// samples then one of each chroma. Canon predicts each luma sample from the one decoded
-/// before it (the previous MCU's last for the first), measured on 2x1 and 2x2 sRAW; a row's
-/// first MCU is predicted from the one above, and the very first from `initial`.
+/// samples (2 x 1 or 2 x 2, in raster order) then one of each chroma, the luma predicted as
+/// `order` says; chroma from the previous MCU's, a row's first from the one above, and the
+/// very first sample of each from `initial`.
 fn decode_sampled(
     bits: &mut Bits,
     tables: &[&Huffman],
     out: &mut [u16],
     stride: usize,
-    luma: usize,
+    (luma, order): (usize, Luma),
     initial: u16,
 ) -> Result<()> {
     let n = tables.len();
@@ -232,10 +262,14 @@ fn decode_sampled(
         let (row, k) = (i / stride, i % stride % n);
         let first = i % stride < n; // the row's first MCU
         let diff = decode_difference(tables[k], bits, false)?;
-        let predicted = match () {
-            _ if k > 0 && k < luma => out[i - 1],
-            _ if !first && k == 0 => out[i - n + luma - 1],
-            _ if !first => out[i - n],
+        let (dx, dy) = (k % 2, k / 2);
+        let predicted = match order {
+            _ if k >= luma && !first => out[i - n],
+            Luma::Canon if k > 0 && k < luma => out[i - 1],
+            Luma::Canon if k == 0 && !first => out[i - n + luma - 1],
+            Luma::Sony if k < luma && dx == 1 => out[i - 1],
+            Luma::Sony if k < luma && !first => out[i - n + 1],
+            Luma::Sony if k < luma && dy == 1 => out[i - 2],
             _ if row > 0 => out[i - stride],
             _ => initial,
         };
@@ -396,10 +430,18 @@ pub(crate) mod tests {
         out
     }
 
-    /// A Canon sRAW stream: `rows` x `cols` MCUs of `luma` luma samples (2 for 2x1, 4 for
-    /// 2x2) then Cb and Cr, predicted from the left as Canon does: luma from the sample
-    /// before it, chroma from the previous MCU's, a row's first MCU from the one above.
-    pub(crate) fn encode_sampled(mcus: &[u16], cols: usize, luma: usize, precision: u8) -> Vec<u8> {
+    /// A subsampled stream: `rows` x `cols` MCUs of `luma` luma samples (2 for 2x1, 4 for
+    /// 2x2) then Cb and Cr, predicted from the left. Canon's luma comes from the sample
+    /// before it; Sony's from its left neighbour in the luma plane (x, y) = (2 col + k % 2,
+    /// 2 row + k / 2), a line's first from two lines up. Chroma from the previous MCU's, a
+    /// row's first MCU from the one above.
+    pub(crate) fn encode_sampled(
+        mcus: &[u16],
+        cols: usize,
+        luma: usize,
+        precision: u8,
+        order: Luma,
+    ) -> Vec<u8> {
         let n = luma + 2;
         let rows = mcus.len() / (cols * n);
         let mut out = vec![0xFF, 0xD8];
@@ -422,11 +464,19 @@ pub(crate) mod tests {
         let stride = cols * n;
         for (i, &v) in mcus.iter().enumerate() {
             let (row, col, k) = (i / stride, i % stride / n, i % n);
-            let predicted = match k {
-                1.. if k < luma => mcus[i - 1],
-                0 if col > 0 => mcus[i - n + luma - 1],
-                _ if col > 0 => mcus[i - n],
-                _ if row > 0 => mcus[i - stride],
+            // Sony's luma plane, read back by coordinates.
+            let plane = |x: usize, y: usize| {
+                mcus[(y / (luma / 2) * cols + x / 2) * n + y % (luma / 2) * 2 + x % 2]
+            };
+            let (x, y) = (col * 2 + k % 2, row * (luma / 2) + k / 2);
+            let predicted = match (order, k < luma) {
+                (Luma::Canon, true) if k > 0 => mcus[i - 1],
+                (Luma::Canon, true) if col > 0 => mcus[i - n + luma - 1],
+                (Luma::Sony, true) if x > 0 => plane(x - 1, y),
+                (Luma::Sony, true) if k > 0 => plane(x, y - 1),
+                (_, true) if row > 0 => mcus[i - stride],
+                (_, false) if col > 0 => mcus[i - n],
+                (_, false) if row > 0 => mcus[i - stride],
                 _ => 1 << (precision - 1),
             };
             w.difference(i32::from(v) - i32::from(predicted), false);
@@ -500,22 +550,23 @@ pub(crate) mod tests {
 
     proptest! {
         #[test]
-        fn canon_sraw_round_trips(
+        fn subsampled_scans_round_trip(
             luma in prop_oneof![Just(2usize), Just(4)],
+            order in prop_oneof![Just(Luma::Canon), Just(Luma::Sony)],
             cols in 1usize..6,
             rows in 1usize..5,
             seed in 0u16..1000,
         ) {
             let len = cols * rows * (luma + 2);
             let mcus: Vec<u16> = pseudo_random(len + usize::from(seed), 32767)[usize::from(seed)..].to_vec();
-            let got = decode_lossless(&encode_sampled(&mcus, cols, luma, 15), len..=len, false);
+            let got = decode_subsampled(&encode_sampled(&mcus, cols, luma, 15, order), len..=len, order);
             prop_assert_eq!(got.ok(), Some(mcus));
         }
     }
 
     #[gtest]
     fn subsampled_scans_need_predictor_1() {
-        let mut stream = encode_sampled(&[1000; 12], 2, 4, 15);
+        let mut stream = encode_sampled(&[1000; 12], 2, 4, 15, Luma::Canon);
         let p = at(&stream, 0xDA) + 4 + 7; // the predictor
         stream[p] = 2;
         let err = decode_lossless(&stream, 12..=12, false)

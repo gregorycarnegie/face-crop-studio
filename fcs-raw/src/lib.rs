@@ -22,6 +22,7 @@ mod dng;
 mod fit;
 mod fuji;
 mod geometry;
+mod hasselblad;
 mod huffman;
 mod jpeg;
 mod minolta;

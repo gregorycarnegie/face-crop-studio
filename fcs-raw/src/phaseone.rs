@@ -71,25 +71,44 @@ impl<'a> Directory<'a> {
 }
 
 /// MSB-first bits in little-endian 32-bit words, reading zeros past the end.
-struct Words<'a> {
+pub(crate) struct Words<'a> {
     data: &'a [u8],
     at: usize,
     buf: u64,
     count: u32,
 }
 
-impl Words<'_> {
-    fn take(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
+impl<'a> Words<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Words {
+            data,
+            at: 0,
+            buf: 0,
+            count: 0,
         }
+    }
+
+    /// The next `n` bits (1 to 32), not consumed; zeros past the end.
+    pub(crate) fn peek(&mut self, n: u32) -> u32 {
         if self.count < n {
             let word = le32(self.data, self.at).unwrap_or(0);
             self.at += 4;
             self.buf |= u64::from(word) << (32 - self.count);
             self.count += 32;
         }
-        let v = (self.buf >> (64 - n)) as u32;
+        (self.buf >> (64 - n)) as u32
+    }
+
+    /// Bytes read so far, past the end once the data has run out.
+    pub(crate) fn read(&self) -> usize {
+        self.at
+    }
+
+    pub(crate) fn take(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let v = self.peek(n);
         self.buf <<= n;
         self.count -= n;
         v
@@ -100,12 +119,7 @@ impl Words<'_> {
 /// column parity picks a bit length; each sample adds a difference to the last of its
 /// parity, or at the literal length replaces it. The last columns are all literal.
 fn row(data: &[u8], w: usize) -> Vec<u16> {
-    let mut bits = Words {
-        data,
-        at: 0,
-        buf: 0,
-        count: 0,
-    };
+    let mut bits = Words::new(data);
     let (mut len, mut pred) = ([0u32; 2], [0i32; 2]);
     let mut out = Vec::with_capacity(w);
     for x in 0..w {

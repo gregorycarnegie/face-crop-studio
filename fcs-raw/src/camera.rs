@@ -6,8 +6,8 @@
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
 use crate::{
-    Black, Cfa, Raw, Rect, Result, Rgb8, fit, geometry, jpeg, nikon, olympus, packed, panasonic,
-    pentax, sony,
+    Black, Cfa, Raw, Rect, Result, Rgb8, fit, geometry, hasselblad, jpeg, nikon, olympus, packed,
+    panasonic, pentax, sony,
 };
 
 const IMAGE_WIDTH: u16 = 256;
@@ -46,6 +46,9 @@ const NIKON_BLACK_LEVEL: u16 = 0x003d;
 const NIKON_COMPRESSION_HEADER: u16 = 0x0096;
 
 const CFA: u32 = 32803;
+const YCBCR: u32 = 6;
+/// What signed Hasselblad samples are lifted by.
+const SIGNED_PEDESTAL: u16 = 256;
 const UNCOMPRESSED: u32 = 1;
 const OLD_JPEG: u32 = 6;
 const LOSSLESS_JPEG: u32 = 7;
@@ -180,7 +183,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             let photometric = tiff.uint_or(ifd, PHOTOMETRIC, 0).unwrap_or(0);
             // Old Olympus raws say RGB but hold one sample a pixel.
             let rgb = photometric == 2 && tiff.uint_or(ifd, SAMPLES_PER_PIXEL, 3).unwrap_or(3) != 1;
-            photometric == CFA || (bits > 8 && !rgb && photometric != 6)
+            photometric == CFA || (bits > 8 && !rgb)
         })
         // The largest; of equals (pixel-shift frames) the first, the primary one.
         .min_by_key(|ifd| {
@@ -192,9 +195,11 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     if w == 0 || h == 0 || w.saturating_mul(h + 8) > max_pixels {
         return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
     }
-    if tiff
-        .bytes_of(raw, CFA_PATTERN)?
-        .is_some_and(|p| p.iter().any(|&c| c > 2))
+    let ycc = tiff.uint_or(raw, PHOTOMETRIC, 0)? == YCBCR;
+    if !ycc
+        && tiff
+            .bytes_of(raw, CFA_PATTERN)?
+            .is_some_and(|p| p.iter().any(|&c| c > 2))
     {
         return Err(
             format!("{make} RAW with a four-colour (CMYG) filter is not supported yet").into(),
@@ -202,6 +207,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     }
     let bits = tiff.uint_or(raw, BITS_PER_SAMPLE, 16)?;
     let compression = tiff.uint_or(raw, COMPRESSION, UNCOMPRESSED)?;
+    let mut pedestal = 0.0; // added to the black level, for samples lifted off zero
     let data = match compression {
         // Older Olympus raws ("IIRS") hold the even rows, then the odd, from the first strip
         // on: their strip byte counts cover only part of it.
@@ -225,6 +231,32 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 bits
             };
             unpack_guess(&data, w, h, bits, make)?
+        }
+        LOSSLESS_JPEG
+            if hasselblad::pairs_scan(
+                tiff.bytes
+                    .get(tiff.uint(raw, STRIP_OFFSETS)? as usize..)
+                    .unwrap_or_default(),
+            )
+            .is_some() =>
+        {
+            let stream = strips(tiff, raw)?;
+            let scan = hasselblad::pairs_scan(&stream).ok_or("Hasselblad RAW scan is missing")?;
+            let mut data = hasselblad::decode(&scan, w, h)?;
+            // A stream with its own table (the H4D's 3FR, the only one in the corpus) holds
+            // samples signed about black: lifted by 256, as LibRaw has them, the noise below
+            // black stays positive.
+            if scan.has_table() {
+                data.iter_mut()
+                    .for_each(|v| *v = v.wrapping_add(SIGNED_PEDESTAL));
+                pedestal = f32::from(SIGNED_PEDESTAL);
+            }
+            data
+        }
+        LOSSLESS_JPEG if ycc => {
+            let layout = Layout::of(tiff, raw, w, h, max_pixels)?;
+            let (mcus, luma) = ycc_tiles(tiff, &layout, w, h)?;
+            ycc_rgb(&mcus, w / 2, h / (luma / 2), luma).0
         }
         LOSSLESS_JPEG => {
             let layout = Layout::of(tiff, raw, w, h, max_pixels)?;
@@ -299,11 +331,19 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .into_iter()
         .find_map(|ifd| four(tiff.get(ifd, SONY_BLACK_LEVEL).ok()??))
         .or_else(|| four(tiff.get(raw, BLACK_LEVEL).ok()??))
-        .or_else(|| nikon_black(tiff, ifd0, bits));
+        .or_else(|| nikon_black(tiff, ifd0, bits))
+        .map(|b| b.map(|v| v + pedestal))
+        // Sony's YCbCr keeps the sensor's black, given at 14 bits, as a luma pedestal at
+        // the samples' depth (1024 at 15 bits, measured on 10 files): an offset in R, G and B.
+        .map(|b| match ycc {
+            true => b.map(|v| v * (bits as f32 - 14.0).exp2()),
+            false => b,
+        });
     let white = [raw, ifd0]
         .into_iter()
         .find_map(|ifd| Some(*tiff.get(ifd, SONY_WHITE_LEVEL).ok()??.first()? as f32))
-        .or_else(|| Some(*tiff.get(raw, WHITE_LEVEL).ok()??.first()? as f32));
+        .or_else(|| Some(*tiff.get(raw, WHITE_LEVEL).ok()??.first()? as f32 + pedestal))
+        .filter(|_| !ycc); // the sensor's, not that of YCbCr developed from it
     Ok(Image {
         width: w,
         height: h,
@@ -348,6 +388,48 @@ fn quad_tiles(tiff: &Tiff, layout: &Layout, w: usize, h: usize) -> Result<Option
         }
     }
     Ok(Some(data))
+}
+
+/// Lossless tiles of chroma-subsampled YCbCr (Sony's M and S sizes, 2x1 or 2x2 luma per
+/// MCU), as the MCUs of the whole image, `w / 2` across: each its luma then Cb and Cr.
+/// Returned with the luma samples per MCU.
+fn ycc_tiles(tiff: &Tiff, layout: &Layout, w: usize, h: usize) -> Result<(Vec<u16>, usize)> {
+    let tile = |t: usize| -> Result<&[u8]> {
+        let (start, len) = (layout.offsets[t] as usize, layout.counts[t] as usize);
+        start
+            .checked_add(len)
+            .and_then(|end| tiff.bytes.get(start..end))
+            .ok_or_else(|| "RAW tile lies outside the file".into())
+    };
+    let frame = lossless_frame(tile(0)?);
+    let luma = match frame {
+        Some((th, tw, n, luma @ (2 | 4)))
+            if n == luma + 2 && tw * 2 == layout.tile_w && th * luma / 2 == layout.tile_h =>
+        {
+            luma
+        }
+        _ => return Err("YCbCr RAW tile is not subsampled lossless JPEG".into()),
+    };
+    let (n, sv) = (luma + 2, luma / 2);
+    let (tw, th) = (layout.tile_w / 2, layout.tile_h / sv); // in MCUs
+    let (cols, rows) = (w / 2, h / sv);
+    let mut mcus = vec![0u16; cols * rows * n];
+    for t in 0..layout.across * layout.down {
+        if lossless_frame(tile(t)?) != frame {
+            return Err("YCbCr RAW tiles differ in their sampling".into());
+        }
+        let total = tw * th * n;
+        let samples = jpeg::decode_subsampled(tile(t)?, total..=total, jpeg::Luma::Sony)?;
+        let (x0, y0) = (t % layout.across * tw, t / layout.across * th);
+        let across = tw.min(cols.saturating_sub(x0));
+        for (r, row) in samples.chunks_exact(tw * n).enumerate() {
+            if y0 + r < rows && across > 0 {
+                mcus[((y0 + r) * cols + x0) * n..][..across * n]
+                    .copy_from_slice(&row[..across * n]);
+            }
+        }
+    }
+    Ok((mcus, luma))
 }
 
 /// One value repeated, or four, as black levels per filter position.
@@ -740,7 +822,7 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
         x0 += sw;
     }
     if luma > 1 {
-        let (data, w, h) = canon_sraw(&data, width / comps, height, luma);
+        let (data, w, h) = ycc_rgb(&data, width / comps, height, luma);
         return Ok(Image {
             width: w,
             height: h,
@@ -785,13 +867,15 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
 }
 
 /// Canon's sRAW chroma is stored at about a quarter to the full scale of JPEG's, by camera
-/// generation: 2 fits all 16 corpus cameras' previews within a few tenths of their best.
+/// generation: 2 fits all 16 corpus cameras' previews within a few tenths of their best,
+/// and Sony's as well.
 const CHROMA_GAIN: f32 = 2.0;
 
-/// Canon's sRAW (2x1 luma per MCU) and mRAW (2x2), each MCU's luma then Cb and Cr centred
-/// on 16384, as interleaved RGB the size of the luma plane, chroma repeated over its MCU.
+/// Subsampled YCbCr MCUs (Canon's sRAW 2x1 luma per MCU, its mRAW and Sony's 2x2), each
+/// MCU's luma then Cb and Cr centred on 16384, as interleaved RGB the size of the luma
+/// plane, chroma repeated over its MCU.
 /// The coefficients are JPEG's with chroma doubled; the preview fit takes up the rest.
-fn canon_sraw(mcus: &[u16], cols: usize, rows: usize, luma: usize) -> (Vec<u16>, usize, usize) {
+fn ycc_rgb(mcus: &[u16], cols: usize, rows: usize, luma: usize) -> (Vec<u16>, usize, usize) {
     let (sv, n) = (luma / 2, luma + 2);
     let (w, h) = (cols * 2, rows * sv);
     let mut rgb = vec![0u16; w * h * 3];
@@ -1359,7 +1443,7 @@ mod tests {
         let stream = crate::jpeg::tests::encode(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 2, 12, 1);
         expect_that!(lossless_frame(&stream), some(eq((2, 2, 2, 1))));
         // Canon's mRAW: 2x2 luma per MCU, so 3 rows x 1 column of MCUs of 6 samples.
-        let mraw = crate::jpeg::tests::encode_sampled(&[9; 18], 1, 4, 15);
+        let mraw = crate::jpeg::tests::encode_sampled(&[9; 18], 1, 4, 15, crate::jpeg::Luma::Canon);
         expect_that!(lossless_frame(&mraw), some(eq((3, 1, 6, 4))));
     }
 
@@ -1367,7 +1451,7 @@ mod tests {
     fn sraw_luma_lands_in_raster_order_with_chroma_shared() {
         // Two 2x2 MCUs side by side: grey, then one with Cr above neutral by 100.
         let mcus = [10, 20, 30, 40, 16384, 16384, 50, 60, 70, 80, 16384, 16484];
-        let (rgb, w, h) = canon_sraw(&mcus, 2, 1, 4);
+        let (rgb, w, h) = ycc_rgb(&mcus, 2, 1, 4);
         expect_that!((w, h), eq((4, 2)));
         let red: Vec<u16> = rgb.iter().step_by(3).copied().collect();
         let green: Vec<u16> = rgb.iter().skip(1).step_by(3).copied().collect();
@@ -1376,6 +1460,42 @@ mod tests {
         expect_that!(
             red,
             eq(&[10, 20, 50 + lift, 60 + lift, 30, 40, 70 + lift, 80 + lift])
+        );
+    }
+
+    #[gtest]
+    fn ycc_tiles_are_placed_and_cut_at_the_image_edge() {
+        use crate::jpeg::{Luma, tests::encode_sampled};
+        // Tiles of 4x4 luma (2x2 MCUs of 2x2) for an image 6 wide: the second tile's right
+        // column of MCUs lies past the edge.
+        let first: Vec<u16> = (0..24).map(|v| 100 + v).collect();
+        let second: Vec<u16> = (0..24).map(|v| 200 + v).collect();
+        let mut bytes = encode_sampled(&first, 2, 4, 15, Luma::Sony);
+        let at = bytes.len();
+        bytes.extend(encode_sampled(&second, 2, 4, 15, Luma::Sony));
+        let tiff = Tiff {
+            bytes: &bytes,
+            little: true,
+            first_ifd: 0,
+        };
+        let layout = Layout {
+            tile_w: 4,
+            tile_h: 4,
+            across: 2,
+            down: 1,
+            offsets: vec![0.0, at as f64],
+            counts: vec![at as f64, (bytes.len() - at) as f64],
+        };
+        let (mcus, luma) = ycc_tiles(&tiff, &layout, 6, 4).unwrap();
+        expect_that!(luma, eq(4));
+        // MCU rows of three: two from the first tile, one from the second.
+        expect_that!(
+            mcus[..18],
+            eq(&[first[..12].to_vec(), second[..6].to_vec()].concat()[..])
+        );
+        expect_that!(
+            mcus[18..],
+            eq(&[first[12..].to_vec(), second[12..18].to_vec()].concat()[..])
         );
     }
 
