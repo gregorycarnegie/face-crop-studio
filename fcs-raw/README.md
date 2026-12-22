@@ -74,9 +74,11 @@ picture survives, decoding fails.
   (`radc_lines.rs`), VC-5's codebook and band decoders (`vc5_lines.rs`), the word reader
   Phase One, Hasselblad and Samsung share (`words.rs`), Samsung's three compressed line
   loops (`samsung_lines.rs`), lossless JPEG's difference decoding and line loops,
-  subsampled scans included (`jpeg_lines.rs`), and compressed RAF's entropy coder and
-  stripe loop (`raf_lines.rs`). Every read stays in bounds and every output
-  equals its specification.
+  subsampled scans included (`jpeg_lines.rs`), compressed RAF's entropy coder and
+  stripe loop (`raf_lines.rs`), and Panasonic's 2007-2017 compressor, packed words and format 6 (`pana_lines.rs`).
+  Every read
+  stays in bounds, nothing overflows, and where a file states a specification (the
+  readers, Huffman decode, tile placement), every output equals it.
   For each file, deliberately broken copies must fail verification.
 - **Lean** proves the geometry (`geometry.rs`): an accepted active area or default crop
   lies inside the image, one is refused only when it doesn't fit, and a packed row's byte
@@ -136,7 +138,8 @@ and Sony's SRF decryption (`src/srf.rs`) are ported from FlashRaw
 contributors, MIT OR Apache-2.0, its MIT notice kept in both files). FlashRaw states no
 provenance for them, and the same schemes appear in dcraw's lineage, so these two are the
 exception to the clean-room rule; the SRF generator's recurrence was confirmed here
-independently by black-box analysis. Panasonic's RW2 format 8 and Phase One's IIQ Sv2 and
+independently by black-box analysis.
+Panasonic's RW2 format 8 and Phase One's IIQ Sv2 and
 format 8 were worked out from LibRaw's decoded output alone. LibRaw, rawloader and rawler
 (all LGPL) are consulted for facts about file formats, never copied, and no camera tables
 are taken from them. rawler is a dev-dependency used

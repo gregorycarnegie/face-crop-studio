@@ -33,6 +33,7 @@ $files = @{
     samsung_lines = @('fcs-raw/src/samsung_lines.rs', 'raw', 'samsung_lines', @('words'))
     jpeg_lines = @('fcs-raw/src/jpeg_lines.rs', 'raw', 'jpeg_lines', @('huffman', 'tiles'))
     raf_lines = @('fcs-raw/src/raf_lines.rs', 'raw', 'raf_lines')
+    pana_lines = @('fcs-raw/src/pana_lines.rs', 'raw', 'pana_lines')
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -160,6 +161,11 @@ try {
         @('raf_lines', 'let row = 2 + if colour == 1 { y } else { y / 2 };', 'let row = 2 + y;', 'RAF sample past its colour rows'),
         @('raf_lines', '(16 * stride, 13 * stride)', '(17 * stride, 13 * stride)', 'RAF row copy past the buffer'),
         @('raf_lines', 'if self.count == 64 {', 'if self.count == 65 {', 'RAF state count past 64'),
+        @('pana_lines', 'let byte = ((at >> 3u32) ^ 0x3ff0) as usize;', 'let byte = ((at >> 3u32) ^ 0x7ff0) as usize;', 'Panasonic byte past its block'),
+        @('pana_lines', '            if i == 0 {', '            if i == 1 {', 'Panasonic predictor never reset'),
+        @('pana_lines', 'let per_word = (128 / bits.max(1)) as usize;', 'let per_word = (129 / bits.max(1)) as usize;', 'Panasonic samples past their word'),
+        @('pana_lines', 'if bits == 12 { (8, 4) } else { (10, 3) };', 'if bits == 12 { (8, 5) } else { (10, 3) };', 'Panasonic format 6 block past 128 bits'),
+        @('pana_lines', 'word |= (data[b * 16 + i] as u128)', 'word |= (data[b * 16 + i + 1] as u128)', 'Panasonic format 6 byte past the data'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

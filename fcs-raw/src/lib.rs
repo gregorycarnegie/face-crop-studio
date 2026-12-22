@@ -50,6 +50,7 @@ mod nikon_lines;
 mod olympus;
 mod opcodes;
 mod packed;
+mod pana_lines;
 mod panasonic;
 mod pentax;
 mod phaseone;
