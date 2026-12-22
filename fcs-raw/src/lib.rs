@@ -55,6 +55,7 @@ mod pentax;
 mod phaseone;
 mod radc;
 mod radc_lines;
+mod raf_lines;
 mod rafc;
 mod rendered;
 mod samsung;

@@ -32,6 +32,7 @@ $files = @{
     words = @('fcs-raw/src/words.rs', 'raw', 'words')
     samsung_lines = @('fcs-raw/src/samsung_lines.rs', 'raw', 'samsung_lines', @('words'))
     jpeg_lines = @('fcs-raw/src/jpeg_lines.rs', 'raw', 'jpeg_lines', @('huffman', 'tiles'))
+    raf_lines = @('fcs-raw/src/raf_lines.rs', 'raw', 'raf_lines')
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -152,6 +153,13 @@ try {
         @('jpeg_lines', 'if n == 0 || stride < n {', 'if n == 0 {', 'lossless JPEG rows narrower than a pixel'),
         @('jpeg_lines', 'out[i - stride]', 'out[i + stride]', 'subsampled JPEG prediction from below'),
         @('jpeg_lines', 'let k = col % n;', 'let k = col % (n + 1);', 'subsampled JPEG component past its tables'),
+        @('raf_lines', 'if code > range {', 'if code > 2 * range {', 'RAF residual past the sample range'),
+        @('raf_lines', 'while self.available <= 56', 'while self.available <= 57', 'RAF accumulator past 64 bits'),
+        @('raf_lines', 'limit: 4 * sample_bits - bits - 1,', 'limit: 4 * sample_bits - bits + 1,', 'RAF escape past 63 zeros'),
+        @('raf_lines', 'odd) * 41 +', 'odd) * 42 +', 'RAF context past its state table'),
+        @('raf_lines', 'let row = 2 + if colour == 1 { y } else { y / 2 };', 'let row = 2 + y;', 'RAF sample past its colour rows'),
+        @('raf_lines', '(16 * stride, 13 * stride)', '(17 * stride, 13 * stride)', 'RAF row copy past the buffer'),
+        @('raf_lines', 'if self.count == 64 {', 'if self.count == 65 {', 'RAF state count past 64'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

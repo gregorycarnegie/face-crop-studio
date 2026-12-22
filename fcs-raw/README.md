@@ -73,8 +73,9 @@ picture survives, decoding fails.
   codes and line loops (`x3f_lines.rs`), Kodak RADC's reader and band loop
   (`radc_lines.rs`), VC-5's codebook and band decoders (`vc5_lines.rs`), the word reader
   Phase One, Hasselblad and Samsung share (`words.rs`), Samsung's three compressed line
-  loops (`samsung_lines.rs`), and lossless JPEG's difference decoding and line loops,
-  subsampled scans included (`jpeg_lines.rs`). Every read stays in bounds and every output
+  loops (`samsung_lines.rs`), lossless JPEG's difference decoding and line loops,
+  subsampled scans included (`jpeg_lines.rs`), and compressed RAF's entropy coder and
+  stripe loop (`raf_lines.rs`). Every read stays in bounds and every output
   equals its specification.
   For each file, deliberately broken copies must fail verification.
 - **Lean** proves the geometry (`geometry.rs`): an accepted active area or default crop
