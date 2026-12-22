@@ -95,7 +95,12 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     let preview = section(84).filter(|j| j.starts_with(&[0xFF, 0xD8]));
     let table = tags(section(92).ok_or_else(bad)?);
-    let raw = section(100).ok_or_else(bad)?;
+    // A file cut short keeps what it has of its raw section: the decoders read the rest as
+    // damage (compressed stripes come back partial).
+    let raw = be32(bytes, 100)
+        .zip(be32(bytes, 104))
+        .and_then(|(off, len)| bytes.get(off..off.saturating_add(len).min(bytes.len())))
+        .ok_or_else(bad)?;
     let previews: Vec<&[u8]> = preview.into_iter().collect();
     let orientation = preview.map_or(1, jpeg_orientation);
     if !matches!(raw.get(..2), Some(b"II" | b"MM")) {
@@ -625,6 +630,59 @@ mod tests {
         assert_that!((image.width, image.height), eq((wo, ho)));
         assert_that!(image.data.iter().all(|&v| v == 1000), eq(true));
         assert_that!(image.white, some(eq(2047.0 - 100.0)));
+    }
+
+    /// A RAF holding rafc's two-stripe, 780x18 compressed test stream.
+    fn compressed_raf() -> Vec<u8> {
+        let stream = rafc::tests::compressed(14, false, None);
+        let entry = |tag: u16, value: u32| {
+            [
+                tag.to_le_bytes().as_slice(),
+                &4u16.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &value.to_le_bytes(),
+            ]
+            .concat()
+        };
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend([1, 0]);
+        tiff.extend(entry(RAF_DIRECTORY, 26));
+        tiff.extend([0; 4]);
+        tiff.extend([5, 0]);
+        for (tag, v) in [
+            (RAF_WIDTH, 780),
+            (RAF_HEIGHT, 18),
+            (RAF_BITS, 14),
+            (RAF_OFFSET, 92),
+        ] {
+            tiff.extend(entry(tag, v));
+        }
+        tiff.extend(entry(RAF_LENGTH, stream.len() as u32));
+        tiff.extend([0; 4]);
+        tiff.extend(&stream);
+        let mut file = MAGIC.to_vec();
+        file.resize(84, b'0');
+        // No preview; an empty tag table at 108; the raw section after it.
+        for v in [0u32, 0, 108, 4, 112, tiff.len() as u32] {
+            file.extend(v.to_be_bytes());
+        }
+        file.extend([0; 4]);
+        file.extend(tiff);
+        file
+    }
+
+    #[gtest]
+    fn a_compressed_raf_cut_short_comes_back_partial() {
+        let file = compressed_raf();
+        let whole = decode_within(&file, 1 << 20).unwrap();
+        expect_that!(
+            (whole.width, whole.height, whole.partial),
+            eq((780, 18, false))
+        );
+        // Cut inside the second stripe: the first is kept, the image flagged.
+        let cut = decode_within(&file[..file.len() - 40], 1 << 20).unwrap();
+        expect_that!(cut.partial, eq(true));
+        expect_that!(cut.data[..768], eq(&whole.data[..768]));
     }
 
     #[gtest]
