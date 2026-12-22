@@ -107,8 +107,12 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         };
         // The F700 stores twice the samples its section's length claims, to the file's end.
         let rest = be32(bytes, 100).and_then(|o| bytes.get(o..)).unwrap_or(raw);
-        return bare(raw, rest, &table, tiles, max_pixels)
-            .map(|image| camera::finish(image, &previews, orientation));
+        let (image, wide) = bare(raw, rest, &table, tiles, max_pixels)?;
+        let mut raw = camera::finish(image, &previews, orientation);
+        if let Some(wide) = wide {
+            widen(&mut raw, wide);
+        }
+        return Ok(raw);
     }
     let tiff = Tiff::new(raw).ok_or_else(bad)?;
     let ifd0 = tiff.ifd(tiff.first_ifd)?;
@@ -240,7 +244,7 @@ fn bare(
     table: &[(u16, &[u8])],
     tiles: usize,
     max_pixels: usize,
-) -> Result<Image> {
+) -> Result<(Image, Option<Image>)> {
     let (h, w) = pair(table, RAW_SIZE).ok_or("Fujifilm RAF gives no raw size")?;
     let (w, h) = (w as usize, h as usize);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
@@ -268,25 +272,27 @@ fn bare(
         .is_some_and(|b| b & 8 == 0);
     if !turned {
         let crop = crop_of(table, w, h);
-        return Ok(Image {
-            width: w,
-            height: h,
-            black,
-            data,
-            // RGGB from the corner, as LibRaw reads both in the corpus (S5500, S200EXR, whose
-            // samples mislead the guess).
-            cfa: Some(Cfa::bayer([0, 1, 1, 2])),
-            hint: None,
-            area: (0, 0, w as u32, h as u32),
-            crop,
-            white: None,
-        });
+        return Ok((
+            Image {
+                width: w,
+                height: h,
+                black,
+                data,
+                // RGGB from the corner, as LibRaw reads both in the corpus (S5500, S200EXR, whose
+                // samples mislead the guess).
+                cfa: Some(Cfa::bayer([0, 1, 1, 2])),
+                hint: None,
+                area: (0, 0, w as u32, h as u32),
+                crop,
+                white: None,
+            },
+            None,
+        ));
     }
     let (lh, lw) = pair(table, SENSOR_SIZE).ok_or("Fujifilm SuperCCD RAF gives no sensor size")?;
     // SuperCCD SR (F700): each site's second, less sensitive photodiode fills alternate rows.
-    // The file holds both (twice the rows the table gives, little-endian); as LibRaw does,
-    // keep the main photodiodes and drop the second.
-    // shortcut: the second photodiode's extra highlight range is unused; merge it if wanted.
+    // The file holds both (twice the rows the table gives, little-endian). LibRaw keeps only
+    // the main photodiodes; we merge in the second for highlights the main one clipped.
     let level = |parity: usize| -> u64 {
         (parity..h)
             .step_by(2 * 7)
@@ -294,19 +300,34 @@ fn bare(
             .map(|&v| u64::from(v))
             .sum()
     };
-    let data = if 4 * level(1) < level(0) {
-        main_photodiodes(rest, w, h).ok_or("Fujifilm SuperCCD SR RAF data ends early")?
-    } else {
-        data
-    };
     let black = black.map_or(0.0, |b| b.iter().sum::<f32>() / 4.0);
-    upright(&data, w, h, lw as usize / 2, lh as usize, black)
-        .ok_or_else(|| "Fujifilm SuperCCD RAF's sizes do not fit its samples".into())
+    let fit = || "Fujifilm SuperCCD RAF's sizes do not fit its samples";
+    let turn = |data: &[u16]| upright(data, w, h, lw as usize / 2, lh as usize, black);
+    if 4 * level(1) < level(0) {
+        let (main, second) =
+            photodiodes(rest, w, h).ok_or("Fujifilm SuperCCD SR RAF data ends early")?;
+        let wide = turn(&merged(&main, &second, w, black)).ok_or_else(fit)?;
+        return Ok((turn(&main).ok_or_else(fit)?, Some(wide)));
+    }
+    Ok((turn(&data).ok_or_else(fit)?, None))
 }
 
-/// SuperCCD SR's `w x h` main photodiodes: the even rows of `2h` little-endian rows, the odd
-/// ones holding each site's second photodiode.
-fn main_photodiodes(rest: &[u8], w: usize, h: usize) -> Option<Vec<u16>> {
+/// `raw`, fitted to the preview from the main photodiodes alone, given `wide`'s samples with
+/// the second's highlights: exposed so its mid-tones land where they did, the highlights the
+/// main ones clipped rolling off above the knee instead. (Fitting `wide` itself would set
+/// the recovered highlights against the preview's tone-compressed ones and darken it all.)
+fn widen(raw: &mut Raw, wide: Image) {
+    let (Some(white), true) = (wide.white, wide.data.len() == raw.data.len()) else {
+        return;
+    };
+    raw.exposure += (white / raw.white[0]).log2();
+    raw.white = [white; 3];
+    raw.data = wide.data;
+}
+
+/// SuperCCD SR's `w x h` main and second photodiodes: the even and odd rows of `2h`
+/// little-endian rows.
+fn photodiodes(rest: &[u8], w: usize, h: usize) -> Option<(Vec<u16>, Vec<u16>)> {
     let both = rest.get(..w.checked_mul(h)?.checked_mul(4)?)?;
     let words: Vec<u16> = both
         .as_chunks::<2>()
@@ -314,14 +335,59 @@ fn main_photodiodes(rest: &[u8], w: usize, h: usize) -> Option<Vec<u16>> {
         .iter()
         .map(|b| u16::from_le_bytes(*b))
         .collect();
-    Some(
+    let rows = |parity: usize| -> Vec<u16> {
         words
             .chunks_exact(w)
+            .skip(parity)
             .step_by(2)
             .flatten()
             .copied()
-            .collect(),
-    )
+            .collect()
+    };
+    Some((rows(0), rows(1)))
+}
+
+/// The main photodiodes, with highlights from the second, `k` times less sensitive.
+///
+/// Measured on the F700: the second sits at the same site and is linear, but `k` depends on
+/// the site's colour (12.9, 15.3 and 17.2), which repeats every four rows and two columns, so
+/// it is measured per class from the main photodiode's mid-tones. The main one compresses
+/// above about 82% of its clip, so the second takes over between 50% and 75%. Fujifilm sold
+/// the sensor as four times the range: values are held to four times the main clip, which
+/// keeps them in 16 bits and the main photodiode's precision whole.
+fn merged(main: &[u16], second: &[u16], w: usize, black: f32) -> Vec<u16> {
+    let clip = f32::from(main.iter().copied().max().unwrap_or(0)) - black;
+    let class = |i: usize| (i / w % 4) * 2 + i % w % 2;
+    let mut ratios: [Vec<f32>; 8] = Default::default();
+    for (i, (&m, &s)) in main.iter().zip(second).enumerate() {
+        let (m, s) = (f32::from(m) - black, f32::from(s) - black);
+        if (0.1 * clip..0.5 * clip).contains(&m) && s > 0.0 {
+            ratios[class(i)].push(m / s);
+        }
+    }
+    // A class with too few mid-tones to measure keeps its main photodiode alone.
+    let k = ratios.map(|mut r| {
+        (r.len() >= 256).then(|| {
+            let mid = r.len() / 2;
+            *r.select_nth_unstable_by(mid, f32::total_cmp).1
+        })
+    });
+    let (from, to, top) = (0.5 * clip, 0.75 * clip, 4.0 * clip + black);
+    main.iter()
+        .zip(second)
+        .enumerate()
+        .map(|(i, (&m, &s))| {
+            let mf = f32::from(m) - black;
+            let Some(k) = k[class(i)].filter(|_| mf > from) else {
+                return m;
+            };
+            let t = ((mf - from) / (to - from)).min(1.0);
+            let wide = (f32::from(s) - black) * k;
+            ((1.0 - t) * mf + t * wide + black)
+                .clamp(0.0, top.min(65535.0))
+                .round() as u16
+        })
+        .collect()
 }
 
 /// The site under a cell of the turned grid: the sensor's row and column, or with two
@@ -604,18 +670,45 @@ mod tests {
     }
 
     #[gtest]
-    fn superccd_sr_keeps_each_sites_main_photodiode() {
-        // 3 x 2 sites: main rows 1..=3 and 4..=6, second-photodiode rows of 90s between.
+    fn superccd_sr_rows_alternate_main_and_second_photodiodes() {
         let rows: [[u16; 3]; 4] = [[1, 2, 3], [91, 92, 93], [4, 5, 6], [94, 95, 96]];
         let bytes: Vec<u8> = rows
             .iter()
             .flatten()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        expect_that!(
-            main_photodiodes(&bytes, 3, 2),
-            some(eq(&vec![1, 2, 3, 4, 5, 6]))
-        );
-        expect_that!(main_photodiodes(&bytes[..bytes.len() - 1], 3, 2), none());
+        let want = (vec![1, 2, 3, 4, 5, 6], vec![91, 92, 93, 94, 95, 96]);
+        expect_that!(photodiodes(&bytes, 3, 2), some(eq(&want)));
+        expect_that!(photodiodes(&bytes[..bytes.len() - 1], 3, 2), none());
+    }
+
+    #[gtest]
+    fn superccd_sr_highlights_come_from_the_second_photodiode() {
+        // 16 x 4096 sites over black 100 (enough mid-tones in every class to measure): the second photodiode at 1/12 on even columns and
+        // 1/16 on odd, the main one clipping at 4100 (4000 above black).
+        let (w, h, black) = (16usize, 4096usize, 100.0);
+        let k = |i: usize| if i.is_multiple_of(2) { 12.0 } else { 16.0 };
+        // Multiples of 48, so both second photodiodes read them exactly.
+        let light: Vec<f32> = (0..w * h).map(|i| (i * 37 % 400) as f32 * 48.0).collect();
+        let main: Vec<u16> = light
+            .iter()
+            .map(|&l| (l.min(4000.0) + black) as u16)
+            .collect();
+        let second: Vec<u16> = light
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (l / k(i) + black).round() as u16)
+            .collect();
+        let out = merged(&main, &second, w, black);
+        for (i, &l) in light.iter().enumerate() {
+            let want = l.min(16000.0) + black;
+            if l < 2000.0 {
+                // Mid-tones are the main photodiode's, untouched.
+                assert_that!(out[i], eq(main[i]));
+            } else {
+                // Highlights follow the light past the main clip, to four times it.
+                assert_that!((f32::from(out[i]) - want).abs(), le(k(i)));
+            }
+        }
     }
 }
