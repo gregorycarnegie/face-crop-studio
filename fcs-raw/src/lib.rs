@@ -48,6 +48,7 @@ mod pentax;
 mod phaseone;
 mod radc;
 mod rafc;
+mod rendered;
 mod samsung;
 mod sony;
 mod srf;
@@ -70,7 +71,8 @@ pub fn decode(bytes: &[u8]) -> Result<Raw> {
 }
 
 /// Decode a RAW file's full-resolution image, refusing images over `max_pixels`: a DNG, or
-/// a camera maker's own format.
+/// a camera maker's own format. A JPEG, a Casio CAM file, or a RAW file compressed with bzip2,
+/// opens too.
 pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     if dng::is_dng(bytes) {
         dng::decode_within(bytes, max_pixels)
@@ -88,6 +90,10 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         x3f::decode_within(bytes, max_pixels)
     } else if cr3::is_cr3(bytes) {
         cr3::decode_within(bytes, max_pixels)
+    } else if rendered::is_jpeg(bytes) {
+        rendered::jpeg(bytes, max_pixels)
+    } else if rendered::is_cam(bytes) {
+        rendered::cam(bytes, max_pixels)
     } else if bzip2::is_bzip2(bytes) {
         // A RAW file someone compressed; one level only, so streams cannot nest.
         let inner = bzip2::decompress(bytes, max_pixels.saturating_mul(4))?;
