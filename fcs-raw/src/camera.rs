@@ -51,6 +51,8 @@ const KODAK_CURVE: u16 = 0x90d;
 /// Where Samsung's compressed rows start, as offsets from the strip.
 const SAMSUNG_ROWS: u16 = 0xa010;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
+/// Where the EOS-1D and 1Ds TIF keep their lossless JPEG, in the maker note.
+const CANON_RAW_DATA: u16 = 0x0081;
 const NIKON_BLACK_LEVEL: u16 = 0x003d;
 const NIKON_COMPRESSION_HEADER: u16 = 0x0096;
 
@@ -259,6 +261,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     let Some(raw) = raw else {
         return match make {
             "Nikon" => scan_image(tiff, ifds, max_pixels),
+            "Canon" => canon_tif(tiff, &ifds[0], max_pixels),
             _ => Err(format!("{make} file has no raw image fcs-raw can find").into()),
         };
     };
@@ -975,11 +978,34 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
         return Err("CR2 raw image is not lossless JPEG".into());
     }
     let stream = strips(tiff, raw)?;
-    let (jh, jw, comps, luma) =
-        lossless_frame(&stream).ok_or("CR2 raw image has no lossless JPEG frame")?;
     let slices = tiff.get(raw, CR2_SLICES)?.unwrap_or_default();
+    canon_lossless(tiff, &chain[0], &stream, &slices, max_pixels)
+}
+
+/// The EOS-1D and 1Ds write TIF: the maker note points at a lossless JPEG whose rows are
+/// each two sensor rows, as one CR2 slice the width of a JPEG row's samples a component.
+fn canon_tif(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
+    let none = "Canon file has no raw image fcs-raw can find";
+    let at = maker_note_ifd(tiff, ifd0)
+        .and_then(|note| tiff.uint(&note, CANON_RAW_DATA).ok())
+        .ok_or(none)? as usize;
+    let stream = tiff.bytes.get(at..).ok_or(none)?;
+    let (_, jw, _, _) = lossless_frame(stream).ok_or(none)?;
+    canon_lossless(tiff, ifd0, stream, &[0.0, 0.0, jw as f64], max_pixels)
+}
+
+/// A Canon lossless JPEG cut into `slices` (count, width, last width), whole if none.
+fn canon_lossless(
+    tiff: &Tiff,
+    ifd0: &Ifd,
+    stream: &[u8],
+    slices: &[f64],
+    max_pixels: usize,
+) -> Result<Image> {
+    let (jh, jw, comps, luma) =
+        lossless_frame(stream).ok_or("CR2 raw image has no lossless JPEG frame")?;
     let widths: Vec<usize> = match slices[..] {
-        [n, w, last] if (0.0..64.0).contains(&n) && w > 0.0 => {
+        [n, w, last] if (0.0..64.0).contains(&n) && (w > 0.0 || n == 0.0) => {
             let mut v = vec![w as usize; n as usize];
             v.push(last as usize);
             v
@@ -994,7 +1020,7 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
         );
     }
     let height = total / width;
-    let samples = jpeg::decode_lossless(&stream, total..=total, false)?;
+    let samples = jpeg::decode_lossless(stream, total..=total, false)?;
     let mut data = vec![0u16; total];
     let mut at = 0;
     let mut x0 = 0;
@@ -1019,7 +1045,7 @@ fn cr2(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
             white: None,
         });
     }
-    let (area, black) = match maker_note_ifd(tiff, &chain[0])
+    let (area, black) = match maker_note_ifd(tiff, ifd0)
         .and_then(|note| tiff.get(&note, CANON_SENSOR_INFO).ok()?)
     {
         Some(info) if info.len() > 8 => {
