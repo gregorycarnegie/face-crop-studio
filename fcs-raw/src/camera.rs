@@ -51,6 +51,8 @@ const KODAK_CURVE: u16 = 0x90d;
 /// Where Samsung's compressed rows start, as offsets from the strip.
 const SAMSUNG_ROWS: u16 = 0xa010;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
+/// TIFF's table of the level each 8-bit sample stands for.
+const GRAY_RESPONSE_CURVE: u16 = 0x123;
 /// Kodak's KDC directory and in it the sensor's width, height and filter as letters.
 const KDC_IFD: u16 = 0xfe00;
 const KDC_WIDTH: u16 = 0xfa13;
@@ -268,6 +270,12 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             "Nikon" => scan_image(tiff, ifds, max_pixels),
             "Canon" => canon_tif(tiff, &ifds[0], max_pixels),
             _ if tiff.uint(&ifds[0], KDC_IFD).is_ok() => kdc_packed(tiff, &ifds[0], max_pixels),
+            _ if tiff
+                .get(&ifds[0], GRAY_RESPONSE_CURVE)?
+                .is_some_and(|c| c.len() == 256) =>
+            {
+                companded_image(tiff, ifds, max_pixels)
+            }
             _ => Err(format!("{make} file has no raw image fcs-raw can find").into()),
         };
     };
@@ -1000,6 +1008,51 @@ fn canon_tif(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
     canon_lossless(tiff, ifd0, stream, &[0.0, 0.0, jw as f64], max_pixels)
 }
 
+/// Kodak's DCS 460 and EOS DCS write companded 8-bit samples: the largest uncompressed
+/// greyscale image, each sample the level IFD0's 256-entry GrayResponseCurve gives it.
+fn companded_image(tiff: &Tiff, ifds: &[Ifd], max_pixels: usize) -> Result<Image> {
+    let field = |ifd: &Ifd, tag, default| tiff.uint_or(ifd, tag, default).unwrap_or(0) as usize;
+    let raw = ifds
+        .iter()
+        .filter(|ifd| {
+            field(ifd, COMPRESSION, UNCOMPRESSED) == UNCOMPRESSED as usize
+                && field(ifd, PHOTOMETRIC, 0) == 1
+                && field(ifd, SAMPLES_PER_PIXEL, 1) == 1
+                && field(ifd, BITS_PER_SAMPLE, 0) == 8
+        })
+        .max_by_key(|ifd| field(ifd, IMAGE_WIDTH, 0).saturating_mul(field(ifd, IMAGE_LENGTH, 0)))
+        .ok_or("companded TIFF has no greyscale image")?;
+    let (w, h) = (field(raw, IMAGE_WIDTH, 0), field(raw, IMAGE_LENGTH, 0));
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+        return Err(format!("companded TIFF has unsupported size {w}x{h}").into());
+    }
+    let curve: Vec<u16> = tiff
+        .need(&ifds[0], GRAY_RESPONSE_CURVE)?
+        .iter()
+        .map(|&v| v.clamp(0.0, 65535.0) as u16)
+        .collect();
+    let bytes = strips(tiff, raw)?;
+    let data: Vec<u16> = bytes
+        .get(..w * h)
+        .ok_or("companded TIFF is shorter than its pixels")?
+        .iter()
+        .map(|&b| curve[usize::from(b)])
+        .collect();
+    // The outer columns are masked (two a side on the DCS 460 and EOS DCS 3).
+    let area = crate::headerless::dark_edges(&data, w, h);
+    Ok(Image {
+        width: w,
+        height: h,
+        data,
+        cfa: None,
+        hint: None,
+        area,
+        crop: (0, 0, area.2, area.3),
+        black: None,
+        white: curve.last().map(|&v| f32::from(v)),
+    })
+}
+
 /// Kodak's later KDCs (P712 to Z1015) hold 12-bit samples, most significant bits first, in
 /// no directory: they follow the last of the header's directories and the values they
 /// point at, and 16 bytes nothing points at after the first sub-directory's, then any 0xFF
@@ -1449,7 +1502,18 @@ fn filter_of(image: &Image) -> [u8; 4] {
             .sqrt()
             .max(f64::MIN_POSITIVE)
     };
-    let guess = if corr(main) >= corr(anti) {
+    // Greens share a level where red and blue rarely do: a clear split of the diagonals'
+    // levels decides first (Kodak's companded DCS 460, whose correlations tie).
+    let close = |s: [f64; 5]| (s[0] - s[1]).abs() <= 0.03 * s[0].max(s[1]);
+    let apart = |s: [f64; 5]| s[0].max(s[1]) > 1.25 * s[0].min(s[1]);
+    let main_green = if close(main) && apart(anti) {
+        true
+    } else if close(anti) && apart(main) {
+        false
+    } else {
+        corr(main) >= corr(anti)
+    };
+    let guess = if main_green {
         [1, 0, 2, 1]
     } else {
         [0, 1, 1, 2]
@@ -1795,6 +1859,42 @@ mod tests {
             };
             expect_that!(filter_of(&image), eq(want));
         }
+    }
+
+    #[rstest]
+    fn greens_are_told_by_their_shared_level(#[values(false, true)] transposed: bool) {
+        // Red and blue follow the scene exactly, each green has noise of its own: the
+        // correlations point at red and blue, the levels at the greens.
+        let (w, h) = (16, 16);
+        let data = (0..w * h)
+            .map(|i| {
+                let (y, x) = (i / w, i % w);
+                let scene = ((y / 2 * 3 + x / 2 * 5) % 17) as u16 * 10;
+                let site = (y & 1) * 2 + ((x + usize::from(transposed)) & 1);
+                match site {
+                    0 | 3 => 700 + (i * 7 % 13) as u16,
+                    1 => 200 + scene,
+                    _ => 450 + scene * 2,
+                }
+            })
+            .collect();
+        let image = Image {
+            width: w,
+            height: h,
+            data,
+            cfa: None,
+            hint: None,
+            area: (0, 0, w as u32, h as u32),
+            crop: (0, 0, w as u32, h as u32),
+            black: None,
+            white: None,
+        };
+        let want = if transposed {
+            [0, 1, 1, 2]
+        } else {
+            [1, 0, 2, 1]
+        };
+        assert_that!(filter_of(&image), eq(want));
     }
 
     #[gtest]

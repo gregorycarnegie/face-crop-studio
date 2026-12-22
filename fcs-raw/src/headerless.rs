@@ -280,7 +280,7 @@ fn floor(data: &[u16]) -> f32 {
 /// The area inside the masked borders: from each edge, the run of columns (or rows) that
 /// stay at the darkest level, and one more where the sensor bleeds; at most a sixteenth of
 /// the width and a twenty-fourth of the height a side, so a dark scene loses little.
-fn dark_edges(data: &[u16], w: usize, h: usize) -> Rect {
+pub(crate) fn dark_edges(data: &[u16], w: usize, h: usize) -> Rect {
     let mean = |it: &mut dyn Iterator<Item = u16>| {
         let (s, n) = it.fold((0u64, 0u64), |(s, n), v| (s + u64::from(v), n + 1));
         s as f64 / n.max(1) as f64
