@@ -9,6 +9,7 @@
 //! alone, bit for bit on the corpus's eight IIQ Sv2 files.
 
 use crate::camera::{self, Image};
+use crate::words::Words;
 use crate::{Raw, Result};
 
 const BASE: usize = 8;
@@ -72,51 +73,6 @@ impl<'a> Directory<'a> {
         let &(_, size, at) = self.entries.iter().find(|e| e.0 == tag)?;
         let at = BASE.checked_add(at as usize)?;
         self.bytes.get(at..at.checked_add(size as usize)?)
-    }
-}
-
-/// MSB-first bits in little-endian 32-bit words, reading zeros past the end.
-pub(crate) struct Words<'a> {
-    data: &'a [u8],
-    at: usize,
-    buf: u64,
-    count: u32,
-}
-
-impl<'a> Words<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Words {
-            data,
-            at: 0,
-            buf: 0,
-            count: 0,
-        }
-    }
-
-    /// The next `n` bits (1 to 32), not consumed; zeros past the end.
-    pub(crate) fn peek(&mut self, n: u32) -> u32 {
-        if self.count < n {
-            let word = le32(self.data, self.at).unwrap_or(0);
-            self.at += 4;
-            self.buf |= u64::from(word) << (32 - self.count);
-            self.count += 32;
-        }
-        (self.buf >> (64 - n)) as u32
-    }
-
-    /// Bytes read so far, past the end once the data has run out.
-    pub(crate) fn read(&self) -> usize {
-        self.at
-    }
-
-    pub(crate) fn take(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        let v = self.peek(n);
-        self.buf <<= n;
-        self.count -= n;
-        v
     }
 }
 

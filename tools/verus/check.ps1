@@ -29,6 +29,8 @@ $files = @{
     x3f_lines = @('fcs-raw/src/x3f_lines.rs', 'raw', 'x3f_lines')
     radc_lines = @('fcs-raw/src/radc_lines.rs', 'raw', 'radc_lines')
     vc5_lines = @('fcs-raw/src/vc5_lines.rs', 'raw', 'vc5_lines', @('x3f_lines'))
+    words = @('fcs-raw/src/words.rs', 'raw', 'words')
+    samsung_lines = @('fcs-raw/src/samsung_lines.rs', 'raw', 'samsung_lines', @('words'))
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -139,6 +141,12 @@ try {
         @('vc5_lines', 'if count > band.len() - filled {', 'if count > band.len() {', 'VC-5 run that passes the end of its band'),
         @('vc5_lines', '} else if size <= 32 {', '} else if size <= 33 {', 'VC-5 codebook that takes a 33-bit codeword'),
         @('vc5_lines', 'while i < band.len()', 'while i <= band.len()', 'VC-5 lowpass band that writes one past its end'),
+        @('words', 'self.at = if self.at + 4 <= len + SLACK { self.at + 4 } else { len + SLACK };', 'self.at = self.at + 4;', 'word reader that runs on past its slack'),
+        @('words', 'if self.at <= len && len - self.at >= 4 {', 'if self.at <= len {', 'word reader that reads a partial word past the end'),
+        @('samsung_lines', 'let i = row * w + col + c;', 'let i = row * w + col + c + 16;', 'Samsung 32770 sample past the slack'),
+        @('samsung_lines', 'if c >> l != 0 {', 'if false {', 'Samsung 32772 code that fills past its table'),
+        @('samsung_lines', 'while tab + 16 <= w', 'while tab + 15 <= w', 'Samsung 32773 block past the row'),
+        @('samsung_lines', 'if i < out.len() { out[i] as i64 } else { 0 }', 'if i <= out.len() { out[i] as i64 } else { 0 }', 'Samsung 32773 predictor past the image'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

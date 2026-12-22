@@ -57,6 +57,7 @@ mod radc_lines;
 mod rafc;
 mod rendered;
 mod samsung;
+mod samsung_lines;
 mod sony;
 mod srf;
 mod tiff;
@@ -64,6 +65,7 @@ mod tiff_reads;
 mod tiles;
 mod vc5;
 mod vc5_lines;
+mod words;
 mod x3f;
 mod x3f_lines;
 

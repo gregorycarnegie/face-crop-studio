@@ -5,7 +5,7 @@
 //! The code was measured against LibRaw's output on three models (H5D-40, CFV-50, X2D).
 
 use crate::Result;
-use crate::phaseone::Words;
+use crate::words::Words;
 
 /// The code when the stream has no table (most files): codes per length, 1 to 16 bits,
 /// and the difference lengths they stand for, in order.
