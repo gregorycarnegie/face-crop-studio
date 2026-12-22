@@ -8,6 +8,8 @@
 //! first, as the camera's own fusion of all ten is not something it reproduces. Another
 //! block's field 16 characterises the sensor: its field 2 holds black (1) and white (2)
 //! levels as 32-bit floats.
+//! Another holds each module's colour calibrations under three illuminants; the module
+//! returned takes its daylight one and the shot's white balance gains.
 
 use crate::camera::{self, Image, Packing};
 use crate::{Raw, Result};
@@ -44,14 +46,46 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         let levels = message_of(message_of(message, 16)?, 2)?;
         Some((float(levels, 1)?, float(levels, 2)?))
     });
-    let (block, sensor) = blocks
+    let (block, id, sensor) = blocks
         .iter()
         .find_map(|&(block, message)| {
-            let sensor = messages(message, 12).find_map(|module| message_of(module, 9))?;
-            Some((block, sensor))
+            messages(message, 12)
+                .find_map(|module| Some((block, int(module, 2), message_of(module, 9)?)))
         })
         .ok_or("Light LRI file holds no sensor image")?;
-    module(block, sensor, levels, max_pixels)
+    let mut raw = module(block, sensor, levels, max_pixels)?;
+    // Each module's calibrations are a field 13 of one message: the module's id (1) and, in a
+    // field 2, an illuminant (1; 2 for daylight, 0 for tungsten), the neutral's red and blue
+    // (4, 5) and XYZ to camera (3, nine floats). Daylight's matches D65 best: its matrix takes
+    // D65 to within 3% of its neutral, D55 and D75 further.
+    let daylight = blocks.iter().find_map(|(_, message)| {
+        messages(message, 13)
+            .filter(|c| id.is_some() && int(c, 1) == id)
+            .flat_map(|c| messages(c, 2))
+            .find(|c| int(c, 1) == Some(2))
+    });
+    if let Some(c) = daylight
+        && let Some(m) = message_of(c, 3).and_then(|m| {
+            let v: Vec<f32> = (1..=9).map_while(|n| float(m, n)).collect();
+            (v.len() == 9 && v.iter().all(|x| x.is_finite()))
+                .then(|| [[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]]])
+        })
+    {
+        raw.xyz_to_cam = Some(m);
+        // The shot's gains (field 15: red, two greens, blue), else daylight's neutral.
+        let gains = blocks.iter().find_map(|(_, message)| {
+            let g = message_of(message, 15)?;
+            Some([float(g, 1)?, float(g, 2)?, float(g, 4)?])
+        });
+        raw.neutral = match (gains, float(c, 4), float(c, 5)) {
+            (Some(g), _, _) if g.iter().all(|&g| g > 0.0 && g.is_finite()) => g.map(|g| g.recip()),
+            (_, Some(r), Some(b)) if [r, b].iter().all(|&v| v > 0.0 && v.is_finite()) => {
+                [r, 1.0, b]
+            }
+            _ => [1.0; 3],
+        };
+    }
+    Ok(raw)
 }
 
 /// A module's mosaic from its sensor description, `block` being where its offset counts from,
@@ -255,6 +289,65 @@ mod tests {
         expect_that!(raw.data, eq(&samples));
         expect_that!(raw.white, eq([1000.0; 3]));
         expect_that!(raw.black.levels, eq(&[42.0; 4]));
+    }
+
+    /// A block appended to an LRI file, holding `message`.
+    fn with_block(mut file: Vec<u8>, message: &[u8]) -> Vec<u8> {
+        file.extend(MAGIC);
+        file.extend(((32 + message.len()) as u64).to_le_bytes());
+        file.extend(32u64.to_le_bytes());
+        file.extend((message.len() as u32).to_le_bytes());
+        file.resize(file.len() + 8, 0);
+        file.extend(message);
+        file
+    }
+
+    #[gtest]
+    fn the_module_takes_its_own_daylight_calibration_and_the_shots_gains() {
+        let float = |n: u64, v: f32| [varint_bytes(n << 3 | 5), v.to_le_bytes().to_vec()].concat();
+        let matrix =
+            |base: f32| -> Vec<u8> { (1..=9).flat_map(|n| float(n, base + n as f32)).collect() };
+        // Module `id` under `illuminant`, its neutral's red and blue, and XYZ to camera.
+        let calibration = |id: u64, illuminant: u64, base: f32| {
+            let c = [
+                int_field(1, illuminant),
+                bytes_field(3, &matrix(base)),
+                float(4, 0.5),
+                float(5, 0.7),
+            ]
+            .concat();
+            bytes_field(13, &[int_field(1, id), bytes_field(2, &c)].concat())
+        };
+        let colours = [
+            calibration(5, 2, 10.0),
+            calibration(0, 0, 20.0),
+            calibration(0, 2, 30.0),
+        ]
+        .concat();
+        let file = with_block(lri(8, 4, &[1; 32]), &colours);
+        let raw = decode_within(&file, 1 << 20).unwrap();
+        expect_that!(
+            raw.xyz_to_cam,
+            some(eq([
+                [31.0, 32.0, 33.0],
+                [34.0, 35.0, 36.0],
+                [37.0, 38.0, 39.0]
+            ]))
+        );
+        expect_that!(raw.neutral, eq([0.5, 1.0, 0.7]));
+        let gains = bytes_field(
+            15,
+            &[float(1, 2.0), float(2, 1.0), float(3, 1.0), float(4, 4.0)].concat(),
+        );
+        let raw = decode_within(&with_block(file, &gains), 1 << 20).unwrap();
+        expect_that!(raw.neutral, eq([0.5, 1.0, 0.25]));
+        // Without calibrations there is no matrix.
+        expect_that!(
+            decode_within(&lri(8, 4, &[1; 32]), 1 << 20)
+                .unwrap()
+                .xyz_to_cam,
+            none()
+        );
     }
 
     #[gtest]
