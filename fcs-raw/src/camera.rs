@@ -5,7 +5,7 @@
 
 use crate::dng::{self, DEFAULT_TONE_CURVE, Layout};
 use crate::tiff::{Ifd, Tiff};
-use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, packed, panasonic};
+use crate::{Black, Raw, Rect, Result, fit, geometry, jpeg, nikon, packed, panasonic};
 
 const IMAGE_WIDTH: u16 = 256;
 const IMAGE_LENGTH: u16 = 257;
@@ -33,11 +33,13 @@ const SONY_BLACK_LEVEL: u16 = 0x7310;
 const SONY_WHITE_LEVEL: u16 = 0x787f;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
 const NIKON_BLACK_LEVEL: u16 = 0x003d;
+const NIKON_COMPRESSION_HEADER: u16 = 0x0096;
 
 const CFA: u32 = 32803;
 const UNCOMPRESSED: u32 = 1;
 const OLD_JPEG: u32 = 6;
 const LOSSLESS_JPEG: u32 = 7;
+const NIKON: u32 = 34713;
 
 /// The raw image before colour: what each format's reader finds.
 struct Image {
@@ -162,6 +164,20 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
                 None => dng::read_tiles(tiff, &layout, w, h, 1, LOSSLESS_JPEG, bits, CFA, false)?,
             }
         }
+        NIKON => match nikon_note(tiff, &ifds[0]) {
+            Some((note, ifd)) if ifd.has(NIKON_COMPRESSION_HEADER) => {
+                let meta = note
+                    .bytes_of(&ifd, NIKON_COMPRESSION_HEADER)?
+                    .unwrap_or_default();
+                nikon::decode(&strips(tiff, raw)?, w, h, bits, meta, note.little)?
+            }
+            // High Efficiency raws are a JPEG XS codestream (its SOC and CAP markers).
+            _ if strips(tiff, raw)?.starts_with(&[0xFF, 0x10, 0xFF, 0x50]) => {
+                return Err("Nikon High Efficiency (JPEG XS) RAW is not supported yet".into());
+            }
+            // Without the header Nikon's 34713 holds plain packed samples.
+            _ => unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?,
+        },
         c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
     };
     let area = (0, 0, w as u32, h as u32);
@@ -185,7 +201,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         .into_iter()
         .find_map(|ifd| four(tiff.get(ifd, SONY_BLACK_LEVEL).ok()??))
         .or_else(|| four(tiff.get(raw, BLACK_LEVEL).ok()??))
-        .or_else(|| nikon_black(tiff, ifd0));
+        .or_else(|| nikon_black(tiff, ifd0, bits));
     let white = [raw, ifd0]
         .into_iter()
         .find_map(|ifd| Some(*tiff.get(ifd, SONY_WHITE_LEVEL).ok()??.first()? as f32))
@@ -245,7 +261,15 @@ fn four(v: Vec<f64>) -> Option<[f32; 4]> {
 
 /// Nikon's black levels: maker-note tag 0x3d, in a maker note that is a TIFF of its own
 /// after the "Nikon" header.
-fn nikon_black(tiff: &Tiff, ifd0: &Ifd) -> Option<[f32; 4]> {
+/// Nikon's black level, which the maker note gives at 14 bits whatever the file's depth.
+fn nikon_black(tiff: &Tiff, ifd0: &Ifd, bits: u32) -> Option<[f32; 4]> {
+    let (note, ifd) = nikon_note(tiff, ifd0)?;
+    let scale = (14f32 - bits as f32).max(0.0).exp2();
+    Some(four(note.get(&ifd, NIKON_BLACK_LEVEL).ok()??)?.map(|v| v / scale))
+}
+
+/// Nikon's maker note: a TIFF of its own after "Nikon\0" and a version.
+fn nikon_note<'a>(tiff: &Tiff<'a>, ifd0: &Ifd) -> Option<(Tiff<'a>, Ifd)> {
     let exif = tiff.ifd(tiff.uint(ifd0, EXIF_IFD).ok()? as usize).ok()?;
     let note = tiff.bytes_of(&exif, MAKER_NOTE).ok()??;
     if !note.starts_with(b"Nikon\0") {
@@ -253,7 +277,7 @@ fn nikon_black(tiff: &Tiff, ifd0: &Ifd) -> Option<[f32; 4]> {
     }
     let inner = Tiff::new(note.get(10..)?)?;
     let ifd = inner.ifd(inner.first_ifd).ok()?;
-    four(inner.get(&ifd, NIKON_BLACK_LEVEL).ok()??)
+    Some((inner, ifd))
 }
 
 /// A directory's strips, joined.
@@ -285,8 +309,8 @@ enum Packing {
     Be16,
     /// Bits packed most significant first.
     Msb,
-    /// Two 12-bit samples in three bytes, least significant first.
-    Lsb12,
+    /// Bits packed least significant first (two 12-bit samples in three bytes).
+    Lsb,
     /// Bits packed most significant first in little-endian 32-bit words (Olympus).
     Msb32,
 }
@@ -296,8 +320,7 @@ impl Packing {
     fn row_bytes(self, w: usize, bits: u32) -> Option<usize> {
         match self {
             Packing::Le16 | Packing::Be16 => w.checked_mul(2),
-            Packing::Lsb12 => (bits == 12 && w.is_multiple_of(2)).then(|| w / 2 * 3),
-            Packing::Msb => geometry::row_bytes(w, bits as usize),
+            Packing::Msb | Packing::Lsb => geometry::row_bytes(w, bits as usize),
             Packing::Msb32 => geometry::row_bytes(w, bits as usize).map(|n| n.next_multiple_of(4)),
         }
     }
@@ -318,16 +341,20 @@ impl Packing {
                 .iter()
                 .map(|&b| u16::from_be_bytes(b))
                 .collect(),
-            Packing::Lsb12 => row
-                .get(..w / 2 * 3)?
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .flat_map(|b| {
-                    let (b0, b1, b2) = (u16::from(b[0]), u16::from(b[1]), u16::from(b[2]));
-                    [b0 | (b1 & 15) << 8, b1 >> 4 | b2 << 4]
-                })
-                .collect(),
+            Packing::Lsb => {
+                let mut bytes = row.get(..self.row_bytes(w, bits)?)?.iter();
+                let (mut acc, mut have, mut out) = (0u64, 0, Vec::with_capacity(w));
+                while out.len() < w {
+                    while have < bits {
+                        acc |= u64::from(*bytes.next()?) << have;
+                        have += 8;
+                    }
+                    out.push((acc & ((1 << bits) - 1)) as u16);
+                    acc >>= bits;
+                    have -= bits;
+                }
+                out
+            }
             Packing::Msb => {
                 let n = geometry::row_bytes(w, bits as usize)?;
                 packed::unpack(row.get(..n)?, n, 1, w, bits)?
@@ -359,7 +386,7 @@ fn unpack_guess(bytes: &[u8], w: usize, h: usize, bits: u32, make: &str) -> Resu
         Packing::Le16,
         Packing::Be16,
         Packing::Msb,
-        Packing::Lsb12,
+        Packing::Lsb,
         Packing::Msb32,
     ] {
         if bits >= 16 && !matches!(packing, Packing::Le16 | Packing::Be16) {
@@ -872,6 +899,32 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use rstest::rstest;
+
+    proptest::proptest! {
+        #[test]
+        fn lsb_first_rows_round_trip(
+            bits in 10u32..=16,
+            raw in proptest::collection::vec(proptest::num::u16::ANY, 1..40),
+        ) {
+            let samples: Vec<u16> = raw.iter().map(|&s| s & ((1 << bits) - 1) as u16).collect();
+            let mut bytes = Vec::new();
+            let (mut acc, mut have) = (0u64, 0);
+            for &s in &samples {
+                acc |= u64::from(s) << have;
+                have += bits;
+                while have >= 8 {
+                    bytes.push(acc as u8);
+                    acc >>= 8;
+                    have -= 8;
+                }
+            }
+            if have > 0 {
+                bytes.push(acc as u8);
+            }
+            let got = Packing::Lsb.unpack_row(&bytes, samples.len(), bits);
+            proptest::prop_assert_eq!(got, Some(samples));
+        }
+    }
 
     #[rstest]
     fn words_are_read_in_whichever_order_keeps_them_smooth(#[values(true, false)] le: bool) {

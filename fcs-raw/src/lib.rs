@@ -23,6 +23,7 @@ mod fit;
 mod geometry;
 mod huffman;
 mod jpeg;
+mod nikon;
 mod packed;
 mod panasonic;
 mod tiff;
