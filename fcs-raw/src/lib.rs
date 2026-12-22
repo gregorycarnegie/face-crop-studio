@@ -18,6 +18,7 @@ mod arri;
 mod camera;
 mod cmyg;
 mod color;
+mod cr3;
 mod crw;
 mod demosaic;
 mod develop;
@@ -76,6 +77,8 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         crw::decode_within(bytes, max_pixels)
     } else if x3f::is_x3f(bytes) {
         x3f::decode_within(bytes, max_pixels)
+    } else if cr3::is_cr3(bytes) {
+        cr3::decode_within(bytes, max_pixels)
     } else if tiff::Tiff::new(bytes).is_none() {
         headerless::decode_within(bytes, max_pixels)
     } else {

@@ -1640,7 +1640,7 @@ fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Re
 }
 
 /// A 2x2 filter given at the sensor's corner, as seen from `(x, y)`.
-fn shifted(cfa: [u8; 4], x: u32, y: u32) -> [u8; 4] {
+pub(crate) fn shifted(cfa: [u8; 4], x: u32, y: u32) -> [u8; 4] {
     let (dx, dy) = ((x & 1) as usize, (y & 1) as usize);
     [0, 1, 2, 3].map(|p| cfa[(((p >> 1) + dy) & 1) * 2 + (((p & 1) + dx) & 1)])
 }
