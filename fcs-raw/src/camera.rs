@@ -283,6 +283,7 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         return match make {
             "Nikon" => scan_image(tiff, ifds, max_pixels),
             "Canon" => canon_tif(tiff, &ifds[0], max_pixels),
+            "SONY" => sony_a100(tiff, &ifds[0], max_pixels),
             _ if tiff.uint(&ifds[0], KDC_IFD).is_ok() => kdc_packed(tiff, &ifds[0], max_pixels),
             _ if tiff
                 .get(&ifds[0], GRAY_RESPONSE_CURVE)?
@@ -1053,6 +1054,60 @@ fn canon_tif(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
     let stream = tiff.bytes.get(at..).ok_or(none)?;
     let (_, jw, _, _) = lossless_frame(stream).ok_or(none)?;
     canon_lossless(tiff, ifd0, stream, &[0.0, jw as f64, jw as f64], max_pixels)
+}
+
+/// Where the DSLR-A100 keeps Minolta's MRW blocks.
+const DNG_PRIVATE_DATA: u16 = 0xc634;
+
+/// Sony's DSLR-A100: its SubIFDs tag points at the column-scanned samples themselves, and
+/// DNGPrivateData at Minolta's blocks ("\0MRI", then named blocks, little-endian lengths),
+/// whose "\0PRD" holds an 8-byte version and then the sensor's height and width.
+fn sony_a100(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> {
+    let none = "SONY file has no raw image fcs-raw can find";
+    // Four BYTEs holding a pointer in the file's byte order.
+    let at = match tiff.bytes_of(ifd0, DNG_PRIVATE_DATA)? {
+        Some(&[a, b, c, d]) if tiff.little => u32::from_le_bytes([a, b, c, d]),
+        Some(&[a, b, c, d]) => u32::from_be_bytes([a, b, c, d]),
+        _ => return Err(none.into()),
+    } as usize;
+    let blocks = tiff
+        .bytes
+        .get(at..)
+        .filter(|b| b.starts_with(b"\0MRI"))
+        .ok_or(none)?;
+    let mut p = 8;
+    let prd = loop {
+        let name = blocks.get(p..p + 4).ok_or(none)?;
+        let len = blocks.get(p + 4..p + 8).ok_or(none)?;
+        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]);
+        if name == b"\0PRD" {
+            break blocks.get(p + 8..p + 8 + len as usize).ok_or(none)?;
+        }
+        p += 8 + len as usize;
+    };
+    let word = |i: usize| {
+        prd.get(i..i + 2)
+            .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    let (rows, w) = (word(8).ok_or(none)?, word(10).ok_or(none)?);
+    if w == 0 || rows == 0 || w.saturating_mul(rows) > max_pixels {
+        return Err(format!("SONY RAW has unsupported size {w}x{rows}").into());
+    }
+    let data = tiff
+        .bytes
+        .get(tiff.uint(ifd0, SUB_IFDS)? as usize..)
+        .ok_or(none)?;
+    Ok(Image {
+        width: w,
+        height: rows,
+        data: sony::decode_columns(data, w, rows)?,
+        cfa: None,
+        hint: None,
+        area: (0, 0, w as u32, rows as u32),
+        crop: (0, 0, w as u32, rows as u32),
+        black: None,
+        white: Some(4095.0),
+    })
 }
 
 /// Leaf's private data, named entries ("PKTS"), one of which marks rows stored folded.
@@ -1967,6 +2022,46 @@ mod tests {
             };
             expect_that!(filter_of(&image), eq(want));
         }
+    }
+
+    #[gtest]
+    fn the_a100s_size_comes_from_minoltas_prd_block() {
+        let block = |name: &[u8; 4], data: &[u8]| {
+            let mut b = name.to_vec();
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend(data);
+            b
+        };
+        let mut prd = b"21870002".to_vec();
+        for v in [6u16, 10, 4, 8] {
+            prd.extend(v.to_le_bytes());
+        }
+        let inner = [block(b"\0TTW", &[7; 5]), block(b"\0PRD", &prd)].concat();
+        let blocks = block(b"\0MRI", &inner);
+        // IFD0: SubIFDs pointing at the samples, DNGPrivateData pointing at the blocks.
+        let (blocks_at, data_at) = (8 + 2 + 2 * 12 + 4, 8 + 2 + 2 * 12 + 4 + blocks.len());
+        let mut file = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        for (tag, kind, value) in [
+            (SUB_IFDS, 4u16, data_at as u32),
+            (DNG_PRIVATE_DATA, 1, blocks_at as u32),
+        ] {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(if kind == 1 { 4u32 } else { 1 }.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 4]);
+        file.extend(&blocks);
+        // All-zero codes read as no change: a flat frame.
+        file.extend([0xff; 64]);
+        let tiff = Tiff::new(&file).unwrap();
+        let ifd0 = tiff.ifd(8).unwrap();
+        let image = sony_a100(&tiff, &ifd0, 1 << 20).unwrap();
+        expect_that!(
+            (image.width, image.height, image.data.len()),
+            eq((10, 6, 60))
+        );
+        expect_that!(sony_a100(&tiff, &ifd0, 59).is_err(), eq(true));
     }
 
     #[gtest]
