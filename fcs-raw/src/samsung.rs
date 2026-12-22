@@ -68,6 +68,75 @@ pub(crate) fn decode_v1(data: &[u8], starts: &[u32], w: usize, h: usize) -> Resu
     Ok(out)
 }
 
+/// Compression 32772's code for each difference's bit length 0..=12: no table is stored in
+/// the file, so these were measured, by fitting codes to LibRaw's output for the NX mini
+/// until every sample of the image decoded. As (code, its length in bits).
+const V2_CODES: [(u16, u8); 13] = [
+    (0b11_0100, 6),
+    (0b1_1011, 5),
+    (0b1111, 4),
+    (0b1100, 4),
+    (0b000, 3),
+    (0b10, 2),
+    (0b01, 2),
+    (0b001, 3),
+    (0b1110, 4),
+    (0b110_1010, 7),
+    (0b1101_0110, 8),
+    (0b1_1010_1110, 9),
+    (0b11_0101_1110, 10),
+];
+
+/// Compression 32772: every sample a Huffman-coded difference ([`V2_CODES`], then the
+/// difference's bits as lossless JPEG has them), most significant bit first. Each adds to
+/// the sample two columns back; a row's first two to the first two of the row two above,
+/// zero at the top.
+pub(crate) fn decode_v2(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
+    let mut lut = [(0u8, 0u8); 1024];
+    for (cat, &(code, len)) in V2_CODES.iter().enumerate() {
+        let first = usize::from(code) << (10 - len);
+        lut[first..first + (1 << (10 - len))].fill((len, cat as u8));
+    }
+    // The `n` (at most 24) bits from bit `at` on, zeros past the end.
+    let peek = |at: usize, n: u32| -> u32 {
+        let window = (0..4).fold(0u32, |v, i| {
+            v << 8 | u32::from(data.get(at / 8 + i).copied().unwrap_or(0))
+        });
+        ((u64::from(window) << (at % 8)) >> (32 - n)) as u32 & ((1 << n) - 1)
+    };
+    let mut at = 0usize;
+    let mut out = Vec::with_capacity(w * h);
+    let mut first = [[0i32; 2]; 2];
+    let mut last = [0i32; 2];
+    for row in 0..h {
+        for col in 0..w {
+            let (len, cat) = lut[peek(at, 10) as usize];
+            if len == 0 {
+                return Err("Samsung RAW has an invalid code".into());
+            }
+            let cat = u32::from(cat);
+            let v = peek(at + usize::from(len), cat) as i32;
+            at += usize::from(len) + cat as usize;
+            let diff = if cat > 0 && v < 1 << (cat - 1) {
+                v - (1 << cat) + 1
+            } else {
+                v
+            };
+            if col < 2 {
+                first[row & 1][col] += diff;
+                last[col] = first[row & 1][col];
+            } else {
+                last[col & 1] += diff;
+            }
+            out.push(last[col & 1] as u16);
+        }
+        if at > data.len() * 8 + 64 {
+            return Err("Samsung RAW data ends early".into());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +262,67 @@ mod tests {
             }
             prop_assert_eq!(decode_v1(&data, &starts, w, h).unwrap(), want);
         }
+    }
+
+    /// Code samples as compression 32772 does, most significant bit first.
+    fn encode_v2(samples: &[u16], w: usize) -> Vec<u8> {
+        let mut bits = Vec::new();
+        let mut put = |n: u32, v: u32| bits.extend((0..n).rev().map(|i| v >> i & 1 == 1));
+        for (i, &v) in samples.iter().enumerate() {
+            let (row, col) = (i / w, i % w);
+            let pred = match (row < 2, col < 2) {
+                (true, true) => 0,
+                (false, true) => samples[i - 2 * w],
+                _ => samples[i - 2],
+            };
+            let diff = i32::from(v) - i32::from(pred);
+            let cat = 32 - diff.unsigned_abs().leading_zeros();
+            let (code, len) = V2_CODES[cat as usize];
+            put(u32::from(len), u32::from(code));
+            put(
+                cat,
+                if diff < 0 {
+                    (diff + (1 << cat) - 1) as u32
+                } else {
+                    diff as u32
+                },
+            );
+        }
+        bits.chunks(8)
+            .map(|b| {
+                b.iter()
+                    .enumerate()
+                    .fold(0u8, |a, (k, &x)| a | u8::from(x) << (7 - k))
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn coded_samples_round_trip(
+            w in 2usize..12,
+            h in 1usize..5,
+            seed in proptest::collection::vec(0u16..4096, 1..30),
+        ) {
+            let samples: Vec<u16> = (0..w * h).map(|i| seed[i % seed.len()]).collect();
+            prop_assert_eq!(decode_v2(&encode_v2(&samples, w), w, h).unwrap(), samples);
+        }
+    }
+
+    #[gtest]
+    fn unused_codes_and_short_data_are_refused() {
+        // 1101011111 is the one 10-bit code no category has.
+        expect_that!(
+            decode_v2(&[0b1101_0111, 0b1100_0000], 2, 1)
+                .unwrap_err()
+                .to_string(),
+            contains_substring("invalid code")
+        );
+        let data = encode_v2(&[3000; 400], 20);
+        expect_that!(
+            decode_v2(&data[..2], 20, 20).unwrap_err().to_string(),
+            contains_substring("ends early")
+        );
     }
 
     #[gtest]

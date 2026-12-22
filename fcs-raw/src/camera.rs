@@ -43,6 +43,7 @@ const PENTAX_HUFFMAN: u16 = 0x220;
 const PACKBITS: u32 = 32773;
 const SAMSUNG_WORDS: u32 = 32769;
 const SAMSUNG_PACKED: u32 = 32770;
+const SAMSUNG_CODED: u32 = 32772;
 /// Where Samsung's compressed rows start, as offsets from the strip.
 const SAMSUNG_ROWS: u16 = 0xa010;
 const CANON_SENSOR_INFO: u16 = 0x00e0;
@@ -327,6 +328,13 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
         SAMSUNG_PACKED if !raw.has(SAMSUNG_ROWS) => {
             unpack_guess(&strips(tiff, raw)?, w, h, bits, make)?
         }
+        SAMSUNG_CODED => samsung::decode_v2(
+            tiff.bytes
+                .get(tiff.uint(raw, STRIP_OFFSETS)? as usize..)
+                .ok_or("Samsung RAW data lies outside the file")?,
+            w,
+            h,
+        )?,
         SAMSUNG_PACKED => {
             // Little-endian, as the coded rows are, even in a big-endian file.
             let table = tiff.uint(raw, SAMSUNG_ROWS)? as usize;
