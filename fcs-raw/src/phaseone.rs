@@ -1,10 +1,12 @@
 //! Phase One (and Leaf) IIQ: a TIFF holding a thumbnail, and at byte 8 Phase One's own
 //! block, "IIII" and "CwaR", whose directory gives sizes, margins and the samples. Format
 //! 0 stores them as 16-bit words; formats 3 ("IIQ L") and 5 ("IIQ S") as rows of
-//! variable-length differences, 5 square-root companded.
+//! variable-length differences, 5 square-root companded; format 6 ("IIQ Sv2") as rows of
+//! quantised differences.
 //!
 //! Format semantics from public descriptions, checked bit for bit against LibRaw's output;
-//! no code is taken from another decoder.
+//! no code is taken from another decoder. Format 6 was worked out from LibRaw's output
+//! alone, bit for bit on the corpus's eight IIQ Sv2 files.
 
 use crate::camera::{self, Image};
 use crate::{Raw, Result};
@@ -28,6 +30,9 @@ const BLACK: u32 = 0x21d;
 const LENGTHS: [u32; 10] = [8, 7, 6, 9, 11, 10, 5, 12, 14, 13];
 /// The length that means a whole 16-bit sample follows.
 const LITERAL: u32 = 14;
+/// IIQ Sv2's ranges for a prefix of 2 to 6 zeros, by the bit after it; 12 means literal.
+const SV2_RANGES: [[u32; 2]; 5] = [[6, 5], [4, 7], [9, 8], [3, 10], [12, 11]];
+const SV2_LITERAL: u32 = 12;
 
 pub(crate) fn is_iiq(bytes: &[u8]) -> bool {
     bytes.get(BASE..BASE + MAGIC.len()) == Some(MAGIC)
@@ -150,12 +155,63 @@ fn row(data: &[u8], w: usize) -> Vec<u16> {
     out
 }
 
+/// An IIQ Sv2 range code: "1" then a bit keeps the last range or adds one, "01" takes one
+/// away, and two to six zeros then a bit (the sixth zero needing no closing one) name it.
+fn sv2_range(bits: &mut Words, last: u32) -> u32 {
+    if bits.take(1) == 1 {
+        return (last + bits.take(1)).min(SV2_LITERAL);
+    }
+    let mut zeros = 1;
+    while zeros < 6 && bits.take(1) == 0 {
+        zeros += 1;
+    }
+    if zeros == 1 {
+        // A range of nothing is damage; keep reading one-bit ranges.
+        return last.saturating_sub(1).max(1);
+    }
+    SV2_RANGES[zeros - 2][bits.take(1) as usize]
+}
+
+/// One IIQ Sv2 row of `w` (at least 8) samples, 14 bits each: a 33-bit header, eight
+/// literals, then eight columns at a time a range per column parity and a field width for
+/// both. Each sample adds to the last of its parity a difference in that range, its field
+/// scaled to it (the low bits dropped, and a one added); the literal range replaces it.
+/// The columns past the last multiple of eight are literal.
+fn sv2_row(data: &[u8], w: usize) -> Vec<u16> {
+    let mut bits = Words::new(data);
+    bits.take(32);
+    bits.take(1);
+    let mut out: Vec<i32> = (0..8).map(|_| bits.take(14) as i32).collect();
+    let mut last = [out[6], out[7]];
+    let mut range = [SV2_LITERAL; 2];
+    for _ in (8..w & !7).step_by(8) {
+        range = range.map(|r| sv2_range(&mut bits, r));
+        let width = if bits.take(1) == 1 {
+            3
+        } else {
+            4 + bits.take(2)
+        };
+        for i in 0..8 {
+            let (p, n) = (i & 1, range[i & 1]);
+            last[p] = if n >= SV2_LITERAL {
+                bits.take(14) as i32
+            } else {
+                let field = (i64::from(bits.take(width)) << n >> width) as i32;
+                last[p] + field + 1 - (1 << (n - 1))
+            };
+            out.push(last[p]);
+        }
+    }
+    out.extend((out.len()..w).map(|_| bits.take(14) as i32));
+    out.iter().map(|&v| v.clamp(0, 0x3fff) as u16).collect()
+}
+
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let bad = || "Phase One RAW directory is damaged";
     let dir = Directory::read(bytes).ok_or_else(bad)?;
     let need = |tag| dir.value(tag).ok_or_else(bad);
     let (w, h) = (need(RAW_WIDTH)? as usize, need(RAW_HEIGHT)? as usize);
-    if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
+    if w < 8 || h == 0 || w.saturating_mul(h) > max_pixels {
         return Err(format!("Phase One RAW has unsupported size {w}x{h}").into());
     }
     let samples = dir
@@ -164,12 +220,17 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let format = need(FORMAT)?;
     let data = match format {
         0 => camera::unpack_as(samples, w, h, 16, camera::Packing::Le16, w * 2, "Phase One")?,
-        3 | 5 => {
+        3 | 5 | 6 => {
             let offsets = dir.data(ROWS).ok_or_else(bad)?;
             let mut out = Vec::with_capacity(w * h);
             for y in 0..h {
                 let at = le32(offsets, y * 4).ok_or_else(bad)? as usize;
-                out.extend(row(samples.get(at..).ok_or_else(bad)?, w));
+                let data = samples.get(at..).ok_or_else(bad)?;
+                out.extend(if format == 6 {
+                    sv2_row(data, w)
+                } else {
+                    row(data, w)
+                });
             }
             // 14-bit samples, which LibRaw and the black level count in 16; format 5's
             // under 256 are square roots, the rest (literals) as they are.
@@ -267,6 +328,49 @@ mod tests {
         }
         let got = row(&words(&t), 16);
         expect_that!(got[8..], eq([13, 21, 14, 22, 15, 23, 16, 24]));
+    }
+
+    #[gtest]
+    fn sv2_rows_scale_each_parity_s_field_and_end_literal() {
+        // Header, flag, eight literals (the last two seed the parities), then 12 columns:
+        // one coded block and four literal ones past the multiple of eight.
+        let mut s = format!("{:032b}1", 0x0003_0001);
+        for v in [10, 20, 30, 40, 50, 60, 1000, 2000] {
+            s += &format!("{v:014b}");
+        }
+        // Even: range 8 ("000011"), odd: range 4 ("00010"); width 5 ("001").
+        s += "00001100010001";
+        for _ in 0..4 {
+            // Even: field 17 scaled by 8 / 5 bits = x8 → 136 + 1 - 128 = +9.
+            s += &format!("{:05b}", 17);
+            // Odd: field 20 scaled by 4 / 5 bits = /2 → 10 + 1 - 8 = +3.
+            s += &format!("{:05b}", 20);
+        }
+        for v in [7, 8, 9, 16383] {
+            s += &format!("{v:014b}");
+        }
+        let got = sv2_row(&words(&s), 20);
+        expect_that!(got[..8], eq([10, 20, 30, 40, 50, 60, 1000, 2000]));
+        expect_that!(
+            got[8..16],
+            eq([1009, 2003, 1018, 2006, 1027, 2009, 1036, 2012])
+        );
+        expect_that!(got[16..], eq([7, 8, 9, 16383]));
+    }
+
+    #[gtest]
+    fn sv2_ranges_step_name_and_turn_literal() {
+        let range = |code: &str, last: u32| sv2_range(&mut Words::new(&words(code)), last);
+        expect_that!(range("10", 7), eq(7));
+        expect_that!(range("11", 7), eq(8));
+        expect_that!(range("11", 11), eq(SV2_LITERAL));
+        expect_that!(range("01", 7), eq(6));
+        expect_that!(range("01", 1), eq(1));
+        expect_that!(range("0010", 9), eq(6));
+        expect_that!(range("0000011", 3), eq(10));
+        // Six zeros need no closing one: the next bit picks.
+        expect_that!(range("0000000", 3), eq(SV2_LITERAL));
+        expect_that!(range("0000001", 3), eq(11));
     }
 
     #[gtest]
