@@ -182,7 +182,55 @@ pub(crate) fn decode(
                 .copy_from_slice(samples);
         }
     }
+    let complete = |j: usize| decoded.get(j).is_some_and(|(_, rows)| *rows == height);
+    for (i, (stripe, (_, rows))) in stripes.iter().zip(&decoded).enumerate() {
+        if *rows == height {
+            continue;
+        }
+        let (x0, x1) = (i * BLOCK, i * BLOCK + stripe.width);
+        let seam = if i > 0 && complete(i - 1) {
+            x0
+        } else if complete(i + 1) {
+            x1
+        } else {
+            continue;
+        };
+        let cut = trusted_rows(&output, width, seam, if xtrans { 6 } else { 2 }, *rows);
+        for row in output.chunks_exact_mut(width).take(*rows).skip(cut) {
+            row[x0..x1].fill(0);
+        }
+    }
     Ok((output, partial))
+}
+
+/// How many of a damaged stripe's `rows` to keep: corrupt bytes can decode for hundreds of
+/// rows before a code breaks (a GFX100S II file: 150 groups of vertical streaks), so walk
+/// back while the stripe's edge breaks from a complete neighbour's, 24 rows at a time.
+/// `seam` is the first column right of the edge; `d` the distance between same-colour columns.
+fn trusted_rows(image: &[u16], width: usize, seam: usize, d: usize, rows: usize) -> usize {
+    if seam < 3 * d || seam + 3 * d > width {
+        return rows;
+    }
+    let step =
+        |x: usize, y: usize| u64::from(image[y * width + x].abs_diff(image[y * width + x + d]));
+    let mut cut = rows;
+    while cut >= 24 {
+        let (mut across, mut beside) = (0, 0);
+        for y in cut - 24..cut {
+            across += (seam - d..seam).map(|x| step(x, y)).sum::<u64>();
+            beside += (seam - 3 * d..seam - d)
+                .chain(seam..seam + 2 * d)
+                .map(|x| step(x, y))
+                .sum::<u64>();
+        }
+        // beside has four times the pairs; in that file an intact edge measured at most 2.9
+        // times their mean, the streaks 3.3 within 48 rows of their start and up to 9 later
+        if across * 4 <= beside * 3 {
+            break;
+        }
+        cut -= 6;
+    }
+    cut
 }
 
 /// A stripe's samples and how many of its rows they are: on damage, the rows decoded
@@ -339,6 +387,25 @@ mod tests {
         assert!(decode(&valid, usize::MAX, usize::MAX, 14, true).is_err());
         let mut reader = Bits::new(&[0; 64]);
         assert!(reader.residual(0, 14, 16384, 41).is_err());
+    }
+
+    /// Bright streaks from row 60 of a stripe right of column 8, over a smooth ramp: kept up to the
+    /// last 24 rows that still meet their neighbour, the window that first sees streaks dropped.
+    #[test]
+    fn rows_whose_edge_breaks_from_the_neighbour_are_not_trusted() {
+        let (width, rows) = (16, 120);
+        let mut image: Vec<u16> = (0..width * rows)
+            .map(|i| 1000 + (i % width) as u16 * 3)
+            .collect();
+        for (y, row) in image.chunks_exact_mut(width).enumerate().skip(60) {
+            for (x, v) in row.iter_mut().enumerate().skip(8) {
+                *v = 3000 + ((x + y / 7) % 3) as u16 * 40;
+            }
+        }
+        assert_eq!(trusted_rows(&image, width, 8, 2, rows), 60);
+        assert_eq!(trusted_rows(&image, width, 8, 2, 54), 54);
+        // too narrow a neighbour to judge by
+        assert_eq!(trusted_rows(&image, width, 4, 2, rows), rows);
     }
 
     #[test]
