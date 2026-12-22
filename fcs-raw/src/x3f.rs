@@ -39,6 +39,7 @@
 use crate::camera::{self, Image};
 use crate::color::{self, Matrix};
 use crate::dng::{Black, DEFAULT_TONE_CURVE};
+use crate::x3f_lines::{self, Codes, Fault};
 use crate::{Raw, Result};
 
 const MAGIC: &[u8] = b"FOVb";
@@ -115,102 +116,36 @@ fn image_type(section: &[u8]) -> Option<u32> {
     (section.get(..4)? == IMAGE).then(|| Some((le32(section, 8)? << 16) + le32(section, 12)?))?
 }
 
-/// The bitstream every X3F code is read from: most significant bit first.
-struct Bits<'a> {
-    bytes: &'a [u8],
-    at: usize,
+/// What a line fault means in an X3F file.
+fn fault(f: Fault) -> crate::Error {
+    match f {
+        Fault::Short => "X3F image data ends early",
+        Fault::Code => "X3F image holds a code outside its Huffman table",
+        Fault::Long => "X3F difference is too long",
+        Fault::Size => "X3F plane is larger than its image",
+        Fault::Bad => "X3F Huffman image is damaged",
+    }
+    .into()
 }
 
-impl<'a> Bits<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
-    }
-
-    /// The next 32 bits, zeros past the end.
-    fn peek(&self) -> u32 {
-        let mut word = [0u8; 8];
-        let tail = self.bytes.get(self.at / 8..).unwrap_or_default();
-        let n = tail.len().min(8);
-        word[..n].copy_from_slice(&tail[..n]);
-        (u64::from_be_bytes(word) << (self.at % 8) >> 32) as u32
-    }
-
-    fn skip(&mut self, n: usize) -> Result<()> {
-        self.at += n;
-        if self.at > self.bytes.len() * 8 {
-            return Err("X3F image data ends early".into());
-        }
-        Ok(())
-    }
-
-    fn get(&mut self, n: u32) -> Result<u32> {
-        let v = if n == 0 { 0 } else { self.peek() >> (32 - n) };
-        self.skip(n as usize)?;
-        Ok(v)
-    }
+/// A prefix code from (length, code, value).
+fn codes(entries: &[(u8, u32, u16)]) -> Result<Codes> {
+    Codes::new(entries).ok_or_else(|| "X3F Huffman table holds a code longer than 32 bits".into())
 }
 
-/// A prefix code: the codes of up to 12 bits looked up at once, longer ones searched.
-struct Codes {
-    short: Vec<(u8, u16)>,
-    long: Vec<(u8, u32, u16)>,
-}
-
-impl Codes {
-    const SHORT: u8 = 12;
-
-    /// From (length, code, value); a code given twice keeps its last value, as the tools'
-    /// tree does.
-    fn new(entries: impl IntoIterator<Item = (u8, u32, u16)>) -> Result<Self> {
-        let mut short = vec![(0, 0); 1 << Self::SHORT];
-        let mut long = Vec::new();
-        for (len, code, value) in entries {
-            match len {
-                1..=12 => {
-                    let spare = Self::SHORT - len;
-                    let first = ((code & ((1 << len) - 1)) << spare) as usize;
-                    short[first..first + (1 << spare)].fill((len, value));
-                }
-                13..=32 => long.insert(0, (len, code, value)),
-                _ => return Err("X3F Huffman table holds a code longer than 32 bits".into()),
-            }
-        }
-        Ok(Self { short, long })
-    }
-
-    fn get(&self, bits: &mut Bits) -> Result<u16> {
-        let next = bits.peek();
-        let (len, value) = self.short[(next >> (32 - Self::SHORT)) as usize];
-        if len != 0 {
-            bits.skip(len.into())?;
-            return Ok(value);
-        }
-        for &(len, code, value) in &self.long {
-            if next >> (32 - len) == code {
-                bits.skip(len.into())?;
-                return Ok(value);
-            }
-        }
-        Err("X3F image holds a code outside its Huffman table".into())
-    }
-}
-
-/// The TRUE engine's difference: a code for its length in bits, then the bits, a leading 0
-/// marking a negative difference (as JPEG codes them).
-fn true_diff(codes: &Codes, bits: &mut Bits) -> Result<i32> {
-    let n = u32::from(codes.get(bits)?);
-    if n == 0 {
-        return Ok(0);
-    }
-    if n > 31 {
-        return Err("X3F difference is too long".into());
-    }
-    let v = bits.get(n)? as i32;
-    Ok(if v >> (n - 1) == 0 {
-        v - ((1 << n) - 1)
-    } else {
-        v
-    })
+/// One TRUE plane (see [`x3f_lines::plane`]).
+#[allow(clippy::too_many_arguments)]
+fn true_plane(
+    codes: &Codes,
+    data: &[u8],
+    seed: i32,
+    (rows, cols): (usize, usize),
+    out: &mut Vec<u16>,
+    first: usize,
+    width: usize,
+    step: usize,
+) -> Result<()> {
+    x3f_lines::plane(codes, data, seed, rows, cols, out, first, width, step).map_err(fault)
 }
 
 /// The TRUE engine's table: (code length, code in the byte's top bits) pairs up to a zero
@@ -230,47 +165,7 @@ fn true_codes(b: &[u8]) -> Result<(Codes, usize)> {
         }
         entries.push((len, u32::from(code >> (8 - len)), (at / 2 - 1) as u16));
     }
-    Ok((Codes::new(entries)?, at))
-}
-
-/// One TRUE plane, `rows` x `cols` differences, each against the value two columns back,
-/// or at the row's start against the same colour two rows up. Written every `step`th
-/// sample of `out`, the columns past `width` dropped.
-#[allow(clippy::too_many_arguments)]
-fn true_plane(
-    codes: &Codes,
-    data: &[u8],
-    seed: i32,
-    (rows, cols): (usize, usize),
-    out: &mut [u16],
-    width: usize,
-    step: usize,
-) -> Result<()> {
-    let mut bits = Bits::new(data);
-    let mut row_start = [[seed; 2]; 2];
-    let mut at = 0;
-    for row in 0..rows {
-        let mut acc = [0i32; 2];
-        for col in 0..cols {
-            let diff = true_diff(codes, &mut bits)?;
-            let prev = if col < 2 {
-                row_start[row & 1][col & 1]
-            } else {
-                acc[col & 1]
-            };
-            let value = prev.wrapping_add(diff);
-            acc[col & 1] = value;
-            if col < 2 {
-                row_start[row & 1][col & 1] = value;
-            }
-            if col < width {
-                *out.get_mut(at)
-                    .ok_or("X3F plane is larger than its image")? = value as u16;
-                at += step;
-            }
-        }
-    }
-    Ok(())
+    Ok((codes(&entries)?, at))
 }
 
 /// Decoded layers: `width` x `height` pixels of three samples. Quattro's two lower layers
@@ -340,11 +235,11 @@ fn decode_true(
         size_ok(w, h, max_pixels)?;
         size_ok(tw, th, max_pixels)?;
         let mut low = vec![0u16; w * h * 3];
-        for c in 0..2 {
-            true_plane(&codes, plane(c)?, seeds[c], (h, w), &mut low[c..], w, 3)?;
+        for (c, &seed) in seeds.iter().enumerate().take(2) {
+            true_plane(&codes, plane(c)?, seed, (h, w), &mut low, c, w, 3)?;
         }
         let mut top = vec![0u16; tw * th];
-        true_plane(&codes, plane(2)?, seeds[2], (th, tw), &mut top, tw, 1)?;
+        true_plane(&codes, plane(2)?, seeds[2], (th, tw), &mut top, 0, tw, 1)?;
         return Ok(Layers {
             width: w,
             height: h,
@@ -358,15 +253,7 @@ fn decode_true(
         if pr != rows || pc < cols {
             return Err("X3F plane does not cover its image".into());
         }
-        true_plane(
-            &codes,
-            plane(c)?,
-            seeds[c],
-            (pr, pc),
-            &mut out[c..],
-            cols,
-            3,
-        )?;
+        true_plane(&codes, plane(c)?, seeds[c], (pr, pc), &mut out, c, cols, 3)?;
     }
     Ok(Layers {
         width: cols,
@@ -393,19 +280,7 @@ fn decode_huffman(
     let bad = || "X3F Huffman image is damaged";
     const ENTRIES: usize = 1 << 10;
     if stride != 0 {
-        let stride = stride as usize;
-        let map = |i: u32| le16(b, 2 * i as usize).map(|v| v as i16).ok_or_else(bad);
-        let mut sums = vec![0i16; cols * rows * 3];
-        for (row, out) in sums.chunks_exact_mut(cols * 3).enumerate() {
-            let mut c = [0i16; 3];
-            for (col, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let word = le32(b, ENTRIES * 2 + row * stride + 4 * col).ok_or_else(bad)?;
-                for (colour, (s, v)) in c.iter_mut().zip(px).enumerate() {
-                    *s = s.wrapping_add(map(word >> (10 * colour) & 0x3ff)?);
-                    *v = *s;
-                }
-            }
-        }
+        let sums = x3f_lines::simple_rows(b, cols, rows, stride as usize).map_err(fault)?;
         return Ok(lifted(sums, cols, rows));
     }
     let start = ENTRIES * 2 + ENTRIES * 4;
@@ -422,20 +297,9 @@ fn decode_huffman(
             entries.push(((e >> 27) as u8, e & 0x07ff_ffff, value));
         }
     }
-    let codes = Codes::new(entries)?;
-    let data = &b[start..footer];
-    let mut sums = vec![0i16; cols * rows * 3];
-    for (row, out) in sums.chunks_exact_mut(cols * 3).enumerate() {
-        let offset = le32(b, footer + 4 * row).ok_or_else(bad)? as usize;
-        let mut bits = Bits::new(data.get(offset..).ok_or_else(bad)?);
-        let mut c = [0i16; 3];
-        for px in out.as_chunks_mut::<3>().0 {
-            for (s, v) in c.iter_mut().zip(px) {
-                *s = s.wrapping_add(codes.get(&mut bits)? as i16);
-                *v = *s;
-            }
-        }
-    }
+    let codes = codes(&entries)?;
+    let sums = x3f_lines::huffman_rows(&b[start..footer], &b[footer..], cols, rows, &codes)
+        .map_err(fault)?;
     Ok(lifted(sums, cols, rows))
 }
 
@@ -492,59 +356,14 @@ impl Camf {
             }
             4 => {
                 let (codes, _) = true_codes(data)?;
-                let mut bits = Bits::new(data.get(32..).ok_or_else(bad)?);
+                let coded = data.get(32..).ok_or_else(bad)?;
                 let (bias, cols, rows) = (v[1] as i32, v[2] as usize, v[3] as usize);
-                let mut out = vec![0u8; size];
-                let mut row_start = [[bias; 2]; 2];
-                let (mut dst, mut odd) = (0, false);
-                'rows: for row in 0..rows {
-                    let mut acc = [0i32; 2];
-                    for col in 0..cols {
-                        let diff = true_diff(&codes, &mut bits)?;
-                        let prev = if col < 2 {
-                            row_start[row & 1][col & 1]
-                        } else {
-                            acc[col & 1]
-                        };
-                        let value = prev.wrapping_add(diff);
-                        acc[col & 1] = value;
-                        if col < 2 {
-                            row_start[row & 1][col & 1] = value;
-                        }
-                        // Twelve bits a value, packed.
-                        if odd {
-                            out[dst] |= (value >> 8 & 0x0f) as u8;
-                            dst += 1;
-                            if dst >= size {
-                                break 'rows;
-                            }
-                            out[dst] = value as u8;
-                            dst += 1;
-                        } else {
-                            out[dst] = (value >> 4) as u8;
-                            dst += 1;
-                            if dst < size {
-                                out[dst] = (value << 4 & 0xf0) as u8;
-                            }
-                        }
-                        if dst >= size {
-                            break 'rows;
-                        }
-                        odd = !odd;
-                    }
-                }
-                out
+                x3f_lines::camf_packed(&codes, coded, bias, rows, cols, size).map_err(fault)?
             }
             5 => {
                 let (codes, _) = true_codes(data)?;
-                let mut bits = Bits::new(data.get(32..).ok_or_else(bad)?);
-                let mut acc = v[1] as i32;
-                (0..size)
-                    .map(|_| {
-                        acc = acc.wrapping_add(true_diff(&codes, &mut bits)?);
-                        Ok(acc as u8)
-                    })
-                    .collect::<Result<_>>()?
+                let coded = data.get(32..).ok_or_else(bad)?;
+                x3f_lines::camf_bytes(&codes, coded, v[1] as i32, size).map_err(fault)?
             }
             k => return Err(format!("X3F CAMF type {k} is not supported").into()),
         };
@@ -1051,6 +870,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::x3f_lines::Bits;
     use googletest::prelude::*;
     use proptest::prelude::*;
     use rstest::rstest;
@@ -1490,17 +1310,17 @@ mod tests {
     #[gtest]
     fn codes_refuse_overlong_codes_and_codes_not_in_the_table() {
         expect_that!(
-            Codes::new([(33, 0, 0)]).err().unwrap().to_string(),
+            codes(&[(33, 0, 0)]).err().unwrap().to_string(),
             contains_substring("longer than 32")
         );
-        let codes = Codes::new([(2, 0b01, 7), (14, 0b11_0000_0000_0000, 9)]).unwrap();
+        let codes = codes(&[(2, 0b01, 7), (14, 0b11_0000_0000_0000, 9)]).unwrap();
         let bytes = [0b0111_0000, 0, 0, 0];
         let mut bits = Bits::new(&bytes);
         expect_that!(codes.get(&mut bits).unwrap(), eq(7));
         expect_that!(codes.get(&mut bits).unwrap(), eq(9));
         let mut zeros = Bits::new(&[0; 4]);
         expect_that!(
-            codes.get(&mut zeros).err().unwrap().to_string(),
+            fault(codes.get(&mut zeros).err().unwrap()).to_string(),
             contains_substring("outside")
         );
     }

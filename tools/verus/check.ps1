@@ -26,6 +26,7 @@ $files = @{
     msb_bits = @('fcs-raw/src/msb_bits.rs', 'raw', 'msb_bits')
     nikon_lines = @('fcs-raw/src/nikon_lines.rs', 'raw', 'nikon_lines', @('huffman', 'msb_bits'))
     msb_lines = @('fcs-raw/src/msb_lines.rs', 'raw', 'msb_lines', @('huffman', 'msb_bits'))
+    x3f_lines = @('fcs-raw/src/x3f_lines.rs', 'raw', 'x3f_lines')
     cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
@@ -119,6 +120,12 @@ try {
         @('msb_lines', 'out.set(row * w + col, sum as u16);', 'out.set(row * w + col + 1, sum as u16);', 'Sony column decoder that writes past its column'),
         @('msb_lines', 'if sw < 2 || sw % 2 != 0 || sw > width - sum {', 'if sw < 2 || sw % 2 != 0 {', 'Panasonic strips that overrun the image width'),
         @('msb_lines', 'if l == len && code >> len == 0 {', 'if l == len {', 'Panasonic code that fills past its table'),
+        @('x3f_lines', 'let first = ((code & ((1u32 << l) - 1)) << spare) as usize;', 'let first = (code << spare) as usize;', 'X3F short code that fills past its table'),
+        @('x3f_lines', 'if n > self.data.len() * 8 - self.at {', 'if n > self.data.len() * 8 {', 'X3F reader that skips past its data'),
+        @('x3f_lines', 'let (len, value) = self.short[(next >> 20u32) as usize];', 'let (len, value) = self.short[(next >> 19u32) as usize];', 'X3F lookup on a 13-bit prefix'),
+        @('x3f_lines', 'if first >= out.len() || at >= out.len() - first {', 'if first >= out.len() {', 'X3F plane that writes past its image'),
+        @('x3f_lines', 'if dst < size {', 'if dst <= size {', 'X3F CAMF packer that writes past its block'),
+        @('x3f_lines', 'if b.len() < 2 || m > b.len() - 2 {', 'if b.len() < 2 {', 'X3F mapping that reads past its table'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

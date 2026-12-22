@@ -63,6 +63,7 @@ mod tiff_reads;
 mod tiles;
 mod vc5;
 mod x3f;
+mod x3f_lines;
 
 pub use color::HueSatMap;
 pub use demosaic::Cfa;
