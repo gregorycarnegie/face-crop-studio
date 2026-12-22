@@ -1475,6 +1475,7 @@ dependencies = [
 name = "fcs-raw"
 version = "0.1.0"
 dependencies = [
+ "jxl-oxide",
  "vstd",
  "zune-jpeg",
 ]

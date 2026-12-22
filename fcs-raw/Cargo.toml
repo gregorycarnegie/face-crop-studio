@@ -24,6 +24,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 all = { level = "warn", priority = -1 }
 
 [dependencies]
+jxl-oxide = { version = "0.12.6", default-features = false }
 # Erased in normal builds; tools/verus checks the `verus!` blocks against it.
 vstd = "=0.0.0-2026-12-13-1030"
 # Pure-Rust baseline JPEG for lossy DNG tiles, so the whole decoder fuzzes without C stubs.

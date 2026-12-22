@@ -338,6 +338,7 @@ name = "fcs-raw"
 version = "0.1.0"
 dependencies = [
  "googletest",
+ "jxl-oxide",
  "miniz_oxide",
  "proptest",
  "rawler",

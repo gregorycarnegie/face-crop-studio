@@ -64,6 +64,8 @@ const LINEAR_RAW: u32 = 34892;
 const UNCOMPRESSED: u32 = 1;
 const LOSSLESS_JPEG: u32 = 7;
 const LOSSY_JPEG: u32 = 34892;
+/// DNG 1.7's JPEG XL.
+const JPEG_XL: u32 = 52546;
 const DEFLATE: u32 = 8;
 const PREDICTOR: u16 = 317;
 /// Floating-point byte-plane differencing (TIFF Technote 3), of neighbouring pixels or,
@@ -785,6 +787,34 @@ impl Layout {
     }
 }
 
+/// A JPEG XL tile of up to `w` x `h` pixels of `cpp` samples: the integers its samples code,
+/// `w * cpp` to a row. Its own size is checked before anything is decoded.
+fn jpeg_xl(tile: &[u8], w: usize, h: usize, cpp: usize) -> Result<Vec<u16>> {
+    use jxl_oxide::{JxlImage, image::BitDepth};
+    let failed = |e: Box<dyn std::error::Error + Send + Sync>| {
+        format!("DNG JPEG XL tile does not decode: {e}")
+    };
+    let image = JxlImage::builder().read(tile).map_err(failed)?;
+    let (tw, th) = (image.width() as usize, image.height() as usize);
+    if tw != w || th > h || image.pixel_format().channels() != cpp {
+        return Err(format!("DNG JPEG XL tile of {tw}x{th} does not fit its {w}x{h} place").into());
+    }
+    let BitDepth::IntegerSample { bits_per_sample } = image.image_header().metadata.bit_depth
+    else {
+        return Err("DNG JPEG XL tile of float samples is not supported".into());
+    };
+    let pixels = image.render_frame(0).map_err(failed)?.image_all_channels();
+    if pixels.channels() != cpp {
+        return Err("DNG JPEG XL tile has extra channels".into());
+    }
+    let top = ((1u64 << bits_per_sample.min(16)) - 1) as f32;
+    Ok(pixels
+        .buf()
+        .iter()
+        .map(|&v| (v * top).round().clamp(0.0, 65535.0) as u16)
+        .collect())
+}
+
 /// Decode every tile (or strip) into one interleaved buffer of stored sample values.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_tiles(
@@ -848,6 +878,7 @@ pub(crate) fn read_tiles(
             LOSSY_JPEG if photometric == LINEAR_RAW && cpp == 3 && bits == 8 => {
                 jpeg::decode_baseline(tile, layout.tile_w, layout.tile_h)?
             }
+            JPEG_XL => (jpeg_xl(tile, layout.tile_w, layout.tile_h, cpp)?, row_len),
             c => return Err(format!("DNG compression {c} is not supported").into()),
         };
         let offset = (y0 * width + x0) * cpp;
@@ -1952,6 +1983,33 @@ mod tests {
                 assert_that!(e.to_string(), contains_substring("not a Bayer"));
             }
         }
+    }
+
+    /// A 4x3 RGB image of 16-bit samples `(i * 997 + 123) % 65536`, lossless JPEG XL
+    /// (made by ffmpeg's libjxl).
+    const SMALL_JXL: [u8; 112] = [
+        0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a, 0x00, 0x00, 0x00,
+        0x14, 0x66, 0x74, 0x79, 0x70, 0x6a, 0x78, 0x6c, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x78,
+        0x6c, 0x20, 0x00, 0x00, 0x00, 0x09, 0x6a, 0x78, 0x6c, 0x6c, 0x0a, 0x00, 0x00, 0x00, 0x47,
+        0x6a, 0x78, 0x6c, 0x63, 0xff, 0x0a, 0x10, 0x30, 0xfc, 0x40, 0x02, 0x08, 0x00, 0x01, 0x00,
+        0xc8, 0x00, 0x4b, 0x38, 0x69, 0x98, 0xca, 0x83, 0xf7, 0x4b, 0x28, 0x04, 0x48, 0x78, 0x64,
+        0x50, 0xdd, 0xb6, 0x1e, 0x41, 0xd2, 0xa0, 0x8c, 0x01, 0x2e, 0x10, 0x0c, 0xc0, 0xb6, 0x1f,
+        0xaf, 0x7b, 0x57, 0xe5, 0x3f, 0x2a, 0x86, 0x2a, 0xaf, 0xf2, 0x2a, 0x9f, 0xab, 0x2a, 0xaf,
+        0xf2, 0x01, 0xb0, 0x00, 0x60, 0x0c, 0x00,
+    ];
+
+    #[gtest]
+    fn a_jpeg_xl_tile_gives_back_its_integers() {
+        let want: Vec<u16> = (0..36u32)
+            .map(|i| ((i * 997 + 123) % 65536) as u16)
+            .collect();
+        expect_that!(jpeg_xl(&SMALL_JXL, 4, 3, 3), ok(eq(&want)));
+        // Taller places take it; another width, channel count, or damage is refused.
+        expect_that!(jpeg_xl(&SMALL_JXL, 4, 8, 3), ok(eq(&want)));
+        expect_that!(jpeg_xl(&SMALL_JXL, 5, 3, 3), err(anything()));
+        expect_that!(jpeg_xl(&SMALL_JXL, 4, 2, 3), err(anything()));
+        expect_that!(jpeg_xl(&SMALL_JXL, 4, 3, 1), err(anything()));
+        expect_that!(jpeg_xl(&SMALL_JXL[..60], 4, 3, 3), err(anything()));
     }
 
     #[test]
