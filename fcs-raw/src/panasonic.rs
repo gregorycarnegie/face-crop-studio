@@ -142,6 +142,49 @@ pub(crate) fn decode_packed(
     out
 }
 
+/// RawFormat 6: 16-byte blocks read from their top bit down, of 11 samples at 14 bits or
+/// 14 at 12. Two whole samples open a block, one per filter colour of the row; then come
+/// groups of a 2-bit scale and three values. Scale 3 marks values that are whole samples
+/// over 16; otherwise a value is shifted up by the scale, and when the last sample of its
+/// colour lies above the scale's midpoint, the value is a step from that sample. Samples
+/// are stored 15 above zero. (Measured against LibRaw's output on the corpus.)
+pub(crate) fn decode_v6(data: &[u8], width: usize, height: usize, bits: u32) -> Vec<u16> {
+    let (value_bits, groups) = if bits == 12 { (8, 4) } else { (10, 3) };
+    let mut out = Vec::with_capacity(width * height + 13);
+    for block in data.as_chunks::<16>().0 {
+        if out.len() >= width * height {
+            break;
+        }
+        let word = u128::from_le_bytes(*block);
+        let mut at = 128;
+        let mut take = |n: u32| {
+            at -= n;
+            (word >> at) as u32 & ((1 << n) - 1)
+        };
+        let mut last = [take(bits), take(bits)];
+        out.extend(last);
+        for g in 0..groups {
+            let code = take(2);
+            let shift = if code == 3 { 4 } else { code };
+            let mid = 1 << (value_bits - 1 + shift);
+            for j in 0..3 {
+                let c = (g * 3 + j) % 2;
+                let mut v = take(value_bits) << shift;
+                if code != 3 && last[c] > mid {
+                    v += last[c] - mid;
+                }
+                last[c] = v;
+                out.push(v);
+            }
+        }
+    }
+    out.truncate(width * height);
+    out.resize(width * height, 15);
+    out.iter()
+        .map(|&v| v.saturating_sub(15).min(0xffff) as u16)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +282,72 @@ mod tests {
         }
         let data = w.finish();
         assert_that!(decode_v4(&data, 14, 1, 0x2008), eq(&want));
+    }
+
+    /// Fields packed from a 16-byte block's top bit down, as RawFormat 6 stores them.
+    fn v6_block(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut at = 128;
+        let mut word = 0u128;
+        for &(n, v) in fields {
+            at -= n;
+            word |= u128::from(v) << at;
+        }
+        word.to_le_bytes().to_vec()
+    }
+
+    #[gtest]
+    fn v6_blocks_decode_as_libraw_reads_them() {
+        // Blocks seen in DC-GH5M2 and DC-S1H files, with LibRaw's samples for them: steps
+        // from samples above the midpoint, values taken whole below it and at scale 3.
+        let v12 = |b: [u32; 2], g: [(u32, [u32; 3]); 4]| {
+            let mut f = vec![(12, b[0]), (12, b[1])];
+            for (s, vs) in g {
+                f.push((2, s));
+                f.extend(vs.map(|v| (8, v)));
+            }
+            v6_block(&f)
+        };
+        let data = [
+            v12(
+                [448, 934],
+                [
+                    (1, [110, 45, 93]),
+                    (2, [61, 66, 118]),
+                    (0, [160, 227, 168]),
+                    (1, [201, 138, 142]),
+                ],
+            ),
+            v12(
+                [1440, 3502],
+                [
+                    (0, [233, 117, 78]),
+                    (2, [95, 110, 45]),
+                    (3, [76, 152, 56]),
+                    (3, [108, 42, 61]),
+                ],
+            ),
+        ]
+        .concat();
+        expect_that!(
+            decode_v6(&data, 14, 2, 12),
+            eq(&[
+                433, 919, 397, 753, 327, 485, 249, 457, 281, 556, 321, 702, 341, 730, //
+                1425, 3487, 1530, 3476, 1480, 3344, 1408, 3012, 1201, 2417, 881, 1713, 657, 961,
+            ])
+        );
+        let mut f = vec![(14, 1121), (14, 1760)];
+        for vs in [[509, 512, 511], [505, 507, 511], [525, 507, 516]] {
+            f.push((2, 0));
+            f.extend(vs.map(|v| (10, v)));
+        }
+        expect_that!(
+            decode_v6(&v6_block(&f), 11, 1, 14),
+            eq(&[
+                1106, 1745, 1103, 1745, 1102, 1738, 1097, 1737, 1110, 1732, 1114
+            ])
+        );
+        // Short data leaves the rest at zero rather than failing.
+        expect_that!(decode_v6(&[], 3, 1, 14), eq(&[0, 0, 0]));
     }
 
     #[rstest::rstest]

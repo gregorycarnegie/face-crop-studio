@@ -987,6 +987,20 @@ fn panasonic_image(tiff: &Tiff, ifd0: &Ifd, make: &str, max_pixels: usize) -> Re
             }
             best(h)
         }
+        (6, _) if matches!(bits, 12 | 14) => {
+            let per_block = if bits == 12 { 14 } else { 11 };
+            if data.len() < (w * h).div_ceil(per_block) * 16 {
+                return Err("Panasonic raw data ends early".into());
+            }
+            panasonic::decode_v6(data, w, h, bits)
+        }
+        // Nine 14-bit samples to a 128-bit word, run on from row to row.
+        (7, _) if bits == 14 => {
+            if data.len() < (w * h).div_ceil(9) * 16 {
+                return Err("Panasonic raw data ends early".into());
+            }
+            panasonic::decode_packed(data, w, h, bits, 0, false)
+        }
         (f, _) => return Err(format!("Panasonic raw format {f} is not supported yet").into()),
     };
     let [top, left, bottom, right] = PANA_BORDERS.map(|t| tiff.uint_or(ifd0, t, 0).unwrap_or(0));
