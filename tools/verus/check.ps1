@@ -21,6 +21,7 @@ $files = @{
     tiff_reads = @('fcs-raw/src/tiff_reads.rs', 'raw', 'tiff_reads')
     huffman = @('fcs-raw/src/huffman.rs', 'raw', 'huffman')
     packed = @('fcs-raw/src/packed.rs', 'raw', 'packed')
+    bwt = @('fcs-raw/src/bwt.rs', 'raw', 'bwt')
     avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
     turn = @('fcs-video/src/turn.rs', 'video', 'turn')
 }
@@ -87,6 +88,10 @@ try {
         @('packed', 'let b1: u32 = if end - i > 1 {', 'let b1: u32 = if src.len() - i > 1 {', 'bit unpacker that reads into the next row'),
         @('packed', 'let i = start + bit / 8;', 'let i = bit / 8;', 'bit unpacker that ignores the row start'),
         @('packed', 'if row_bits > row_capacity {', 'if false {', 'bit unpacker that accepts rows too short for their samples'),
+        @('bwt', 'start.set(b, at + 1);', 'start.set(b, at);', 'counting sort that puts equal bytes on one row'),
+        @('bwt', 'sum += count[b];', 'sum += count[b] / 2;', 'counting sort whose byte values overlap'),
+        @('bwt', '        p = next[p] as usize;', '        p = next[origin] as usize;', 'walk that restarts at every step'),
+        @('bwt', 'if origin >= last.len() ||', 'if origin > last.len() ||', 'transform that starts on a row past the column'),
         @('avif_boxes', 'if size < header || size > to - at {', 'if size > to - at {', 'box parser that accepts a size smaller than its header'),
         @('avif_boxes', 'if te - at < id_len + 1 {', 'if te - at < id_len {', 'association reader that reads past the ipma box'),
         @('avif_boxes', 'if n * entry_len > te - start {', 'if n * entry_len > len - start {', 'association sort that writes past the ipma box'),

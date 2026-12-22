@@ -262,29 +262,11 @@ fn block(bits: &mut Bits, max_block: usize, limit: usize, out: &mut Vec<u8>) -> 
         front.insert(0, b);
         last.push(b);
     }
-    if origin >= last.len() {
-        return Err(corrupt());
-    }
-    // The inverse transform: where each byte of the last column came from.
-    let mut start = [0usize; 256];
-    for &b in &last {
-        start[usize::from(b)] += 1;
-    }
-    let mut sum = 0;
-    for s in &mut start {
-        (*s, sum) = (sum, sum + *s);
-    }
-    let mut next = vec![0u32; last.len()];
-    for (i, &b) in last.iter().enumerate() {
-        next[start[usize::from(b)]] = i as u32;
-        start[usize::from(b)] += 1;
-    }
+    // The inverse transform, proved in bwt.rs.
+    let (ordered, _) = crate::bwt::inverse(&last, origin).ok_or_else(corrupt)?;
     // Then the first run-length stage: four equal bytes are followed by a repeat count.
-    let mut p = next[origin] as usize;
     let (mut previous, mut same) = (None, 0);
-    for _ in 0..last.len() {
-        let b = last[p];
-        p = next[p] as usize;
+    for b in ordered {
         if same == 4 {
             let repeat = previous.unwrap_or(0);
             if out.len() + usize::from(b) > limit {

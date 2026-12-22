@@ -64,8 +64,8 @@ picture survives, decoding fails.
 
 - **Verus** proves the readers, inline in the source: TIFF integer reads
   (`tiff_reads.rs`), the JPEG bit reader and canonical Huffman decode (`huffman.rs`),
-  tile placement and lossless-JPEG reconstruction (`tiles.rs`), and the bit unpacker
-  (`packed.rs`). Every read stays in bounds and every output equals its specification.
+  tile placement and lossless-JPEG reconstruction (`tiles.rs`), the bit unpacker
+  (`packed.rs`), and bzip2's inverse Burrows-Wheeler transform (`bwt.rs`). Every read stays in bounds and every output equals its specification.
   For each file, deliberately broken copies must fail verification.
 - **Lean** proves the geometry (`geometry.rs`): an accepted active area or default crop
   lies inside the image, one is refused only when it doesn't fit, and a packed row's byte

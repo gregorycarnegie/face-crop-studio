@@ -19,6 +19,7 @@ mod arw6;
 mod arw6_curve;
 #[cfg(test)]
 mod arw6_testenc;
+mod bwt;
 mod bzip2;
 mod camera;
 mod cmyg;
