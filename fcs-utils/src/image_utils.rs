@@ -10,55 +10,70 @@ use std::path::Path;
 /// Filename extensions recognized as decodable raster images across CLI and GUI.
 /// Kept in lower-case; callers should normalize input before comparison.
 ///
-/// Camera RAW extensions are only present when the `raw` feature is enabled, so file
-/// dialogs and batch enqueue logic stay in sync with what [`load_image`] can decode.
-pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg",
-    "jpeg",
-    "png",
-    "webp",
-    "bmp",
-    "tif",
-    "tiff",
-    // Unconditional, unlike raw/heic below: the `avif` and `avif-native` features
-    // of the `image` dependency are always on, and dav1d is installed on all
-    // three CI/release platforms for exactly this.
-    "avif",
-    #[cfg(feature = "raw")]
-    "dng",
-    #[cfg(feature = "raw")]
-    "cr2",
-    #[cfg(feature = "raw")]
-    "cr3",
-    #[cfg(feature = "raw")]
-    "nef",
-    #[cfg(feature = "raw")]
-    "arw",
-    #[cfg(feature = "raw")]
-    "rw2",
-    #[cfg(feature = "raw")]
-    "orf",
-    #[cfg(feature = "raw")]
-    "raf",
-    #[cfg(feature = "raw")]
-    "srw",
-    #[cfg(feature = "raw")]
-    "pef",
-    #[cfg(feature = "heic")]
-    "heic",
-    #[cfg(feature = "heic")]
-    "heif",
-    #[cfg(feature = "heic")]
-    "hif",
-];
+/// Camera RAW and HEIC extensions are only present when the `raw` and `heic` features are
+/// enabled, so file dialogs and batch enqueue logic stay in sync with what [`load_image`]
+/// can decode.
+pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] =
+    &concat::<{ STANDARD_EXTENSIONS.len() + RAW_EXTENSIONS.len() + HEIC_EXTENSIONS.len() }>([
+        STANDARD_EXTENSIONS,
+        RAW_EXTENSIONS,
+        HEIC_EXTENSIONS,
+    ]);
+
+/// AVIF is unconditional: the `avif` and `avif-native` features of the `image` dependency
+/// are always on, and dav1d is installed on all three CI/release platforms for exactly this.
+const STANDARD_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "avif"];
+
+/// Every camera file [`fcs_raw`] opens, by maker. The TIF-named RAWs of early Canon and Kodak
+/// cameras are left out, because `tif` belongs to the `image` crate.
+#[rustfmt::skip]
+const RAW_EXTENSIONS: &[&str] = if cfg!(feature = "raw") {
+    &[
+        "dng", "gpr", // Adobe and phones, GoPro
+        "cr2", "cr3", "crw", // Canon
+        "nef", "nrw", // Nikon
+        "arw", "arq", "sr2", "srf", // Sony
+        "raf", // Fujifilm
+        "rw2", "raw", "rwl", // Panasonic and Leica
+        "orf", "ori", // Olympus and OM System
+        "pef", // Pentax
+        "srw", // Samsung
+        "3fr", "fff", // Hasselblad
+        "iiq", "mos", "sti", // Phase One, Leaf, Sinar
+        "dcr", "kdc", // Kodak
+        "mrw", "mdc", // Minolta
+        "erf", "mef", "x3f", "ari", "lri", "cam", // Epson, Mamiya, Sigma, ARRI, Light, Casio
+    ]
+} else {
+    &[]
+};
+
+const HEIC_EXTENSIONS: &[&str] = if cfg!(feature = "heic") {
+    &["heic", "heif", "hif"]
+} else {
+    &[]
+};
+
+/// The `N` names of `lists`, in order.
+const fn concat<const N: usize>(lists: [&[&'static str]; 3]) -> [&'static str; N] {
+    let mut all = [""; N];
+    let (mut list, mut at) = (0, 0);
+    while list < lists.len() {
+        let mut i = 0;
+        while i < lists[list].len() {
+            all[at] = lists[list][i];
+            at += 1;
+            i += 1;
+        }
+        list += 1;
+    }
+    all
+}
 
 /// Returns `true` if `ext` (case-insensitive) is one of the camera RAW formats routed
 /// through [`fcs_raw`] rather than the `image` crate.
 #[cfg(feature = "raw")]
 fn is_raw_extension(ext: &str) -> bool {
-    const RAW_EXTENSIONS: &[&str] = &[
-        "dng", "cr2", "cr3", "nef", "arw", "rw2", "orf", "raf", "srw", "pef",
-    ];
     RAW_EXTENSIONS
         .iter()
         .any(|raw| ext.eq_ignore_ascii_case(raw))
@@ -106,7 +121,6 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
 /// the native `libheif` decoder rather than the `image` crate.
 #[cfg(feature = "heic")]
 fn is_heic_extension(ext: &str) -> bool {
-    const HEIC_EXTENSIONS: &[&str] = &["heic", "heif", "hif"];
     HEIC_EXTENSIONS.iter().any(|h| ext.eq_ignore_ascii_case(h))
 }
 
@@ -563,8 +577,11 @@ mod tests {
     fn raw_extensions_are_supported_and_classified() {
         assert!(is_supported_image_path(Path::new("photo.DNG")));
         assert!(is_supported_image_path(Path::new("shot.cr2")));
+        assert!(is_supported_image_path(Path::new("shot.3FR")));
         assert!(is_raw_extension("NeF"));
         assert!(!is_raw_extension("png"));
+        // The `image` crate opens these, so one listed as RAW too would change decoder.
+        assert!(!STANDARD_EXTENSIONS.iter().any(|e| is_raw_extension(e)));
     }
 
     /// A 64x48 PEF, then the same one saying it was shot upright (EXIF orientation 6).

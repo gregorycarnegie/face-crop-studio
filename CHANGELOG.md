@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 24 more camera RAW extensions open in the CLI and the desktop app: GPR, CRW, NRW, ARQ, SR2,
+  SRF, RAW, RWL, ORI, 3FR, FFF, IIQ, MOS, STI, DCR, KDC, MRW, MDC, ERF, MEF, X3F, ARI and LRI,
+  and Casio's CAM.
+
 ### Changed
 
 - Camera RAW files now decode with fcs-raw, Face Crop Studio's own RAW decoder, instead of
