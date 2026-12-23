@@ -2050,8 +2050,7 @@ pub(crate) mod tests {
         (vec![(EXIF_IFD, 4, 1, at)], bytes)
     }
 
-    /// One file per maker codec, for the fuzzer's seeds. Not Kodak's RADC: it always codes
-    /// the whole 768x512 sensor, three times the fuzzer's 16 KiB input cap.
+    /// One file per maker codec, for the fuzzer's seeds.
     pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
         let (nikon, header) = crate::nikon::tests::fuzz_strip();
         // Big-endian, as its compression header is: one entry, the header at 26.
@@ -2160,6 +2159,19 @@ pub(crate) mod tests {
             ),
             ("panasonic.rw2", rw2),
             ("canon.cr2", cr2_file()),
+            (
+                "kodak_dc50.kdc",
+                camera_file(
+                    "Kodak",
+                    RADC,
+                    (756, 504, 8),
+                    &radc::flat_stream(768, 512),
+                    |at| {
+                        let rate = [152u32, 100].iter().flat_map(|v| v.to_le_bytes()).collect();
+                        (vec![(COMPRESSED_BITS_PER_PIXEL, 5, 1, at)], rate)
+                    },
+                ),
+            ),
         ]
     }
 

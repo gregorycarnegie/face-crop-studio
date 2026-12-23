@@ -2393,8 +2393,8 @@ mod seeds {
     #[test]
     fn every_seed_decodes_and_fits_the_fuzzers_input_cap() {
         for (name, bytes) in all_seeds() {
-            // safety.yml runs libFuzzer with -max_len=16384; a longer seed is cut short.
-            assert!(bytes.len() <= 16384, "{name}: {} bytes", bytes.len());
+            // safety.yml runs the raw target with -max_len=65536; a longer seed is cut short.
+            assert!(bytes.len() <= 65536, "{name}: {} bytes", bytes.len());
             crate::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
