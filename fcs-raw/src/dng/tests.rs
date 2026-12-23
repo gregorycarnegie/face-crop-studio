@@ -800,6 +800,32 @@ fn baseline_exposure_is_read_with_its_offset(#[case] extra: Vec<Field>, #[case] 
     );
 }
 
+/// Floats of 0..1, the usual range, whose white may be left out; and ones in a sensor's own
+/// units, which are kept as they are.
+#[rstest]
+#[case::no_white_level(None, 1.0, 65535.0)]
+#[case::white_of_one(Some(1), 1.0, 65535.0)]
+#[case::white_of_1024(Some(1024), 1024.0, 65535.0)]
+#[case::sensor_units(Some(8192), 8192.0, 8192.0)]
+fn low_float_samples_keep_their_detail(
+    #[case] tag: Option<u32>,
+    #[case] top: f32,
+    #[case] white: f32,
+) {
+    let stored = [0.0, 0.125, 0.25, 0.5, 0.75, 1.0].map(|v| v * top);
+    let tile = stored.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut fields = image_fields(3, 2, 32, UNCOMPRESSED, LINEAR_RAW, 1);
+    fields.push(Field(SAMPLE_FORMAT, 3, vec![3]));
+    // Black at an eighth of white.
+    fields.push(Field(BLACK_LEVEL, 5, vec![top as u32, 8]));
+    fields.extend(tag.map(|v| Field(WHITE_LEVEL, 4, vec![v])));
+    let raw = decode(&build(fields, &[tile], false, true)).unwrap();
+    assert_that!(raw.white, eq([white; 3]));
+    assert_that!(raw.black.levels, elements_are![eq(white / 8.0)]);
+    let want = [0.0, 0.125, 0.25, 0.5, 0.75, 1.0].map(|v| (v * white).round() as u16);
+    assert_that!(raw.data, eq(&want.to_vec()));
+}
+
 #[test]
 fn monochrome_images_take_baseline_exposure_too() {
     let mut fields = image_fields(2, 2, 8, UNCOMPRESSED, LINEAR_RAW, 1);
@@ -1348,6 +1374,7 @@ fn stored_floats_become_samples(#[case] bytes: usize, #[case] v: u32, #[case] wa
     let tile = FloatTile {
         deflated: false,
         predictor: 1,
+        scale: 1.0,
         bytes,
         cpp: 1,
         little: true,
@@ -1405,6 +1432,7 @@ fn deflated_float_rows_decode(#[case] bytes: usize, #[case] cpp: usize, #[case] 
     let tile = FloatTile {
         deflated: true,
         predictor,
+        scale: 1.0,
         bytes,
         cpp,
         little: true,

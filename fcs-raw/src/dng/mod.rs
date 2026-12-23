@@ -63,9 +63,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         }
     }
     let bits = tiff.uint_or(&raw, BITS_PER_SAMPLE, 1)?;
-    // shortcut: floats are taken in stored units (the corpus's are, white 15488); a DNG
-    // normalised to 0..1 would round to two levels: scale by its WhiteLevel if one turns up.
-    let float = match (tiff.uint_or(&raw, SAMPLE_FORMAT, 1)?, bits) {
+    let float_predictor = match (tiff.uint_or(&raw, SAMPLE_FORMAT, 1)?, bits) {
         (1, _) => None,
         (3, 16 | 24 | 32) => match tiff.uint_or(&raw, PREDICTOR, 1)? {
             p @ 1 => Some(p),
@@ -79,7 +77,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     if cpp > 1 && tiff.uint_or(&raw, PLANAR_CONFIGURATION, 1)? != 1 {
         return Err("planar DNG is not supported".into());
     }
-    if float.is_none() && !(1..=16).contains(&bits) {
+    if float_predictor.is_none() && !(1..=16).contains(&bits) {
         return Err(format!("DNG with {bits}-bit samples is not supported").into());
     }
     let width = tiff.uint(&raw, IMAGE_WIDTH)?;
@@ -87,6 +85,19 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
         return Err(format!("DNG has unsupported size {width}x{height}").into());
+    }
+
+    let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
+    // A float's white is 1 unless the file says otherwise. Samples are kept as integers, so
+    // a white too low to keep the detail is raised to 65535, the samples and black with it.
+    let float_white = float_predictor.is_some() && table.is_empty();
+    let mut scale = 1.0;
+    if float_white {
+        let white = per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, 1.0)?;
+        let top = white.into_iter().fold(1e-6, f32::max);
+        if top < 8192.0 {
+            scale = 65535.0 / top;
+        }
     }
 
     let compression = tiff.uint_or(&raw, COMPRESSION, UNCOMPRESSED)?;
@@ -106,7 +117,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         bits,
         photometric,
         dng_1_0,
-        float,
+        float_predictor.map(|predictor| (predictor, scale)),
         // VC-5 lays its channels out by the filter; a bad filter is refused further on.
         (photometric == CFA)
             .then(|| cfa_pattern(&tiff, &raw).ok())
@@ -125,8 +136,11 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         },
     )?;
 
-    let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
-    let mut white_default = ((1u64 << bits.min(16)) - 1) as f32;
+    let mut white_default = if float_white {
+        1.0
+    } else {
+        ((1u64 << bits.min(16)) - 1) as f32
+    };
     if let Some(&last) = table.last() {
         let lut: Vec<u16> = table
             .iter()
@@ -154,8 +168,11 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     } else {
         None
     };
-    let black = black_levels(&tiff, &raw, cpp, area)?;
-    let white = per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, white_default)?;
+    let mut black = black_levels(&tiff, &raw, cpp, area)?;
+    for levels in [&mut black.levels, &mut black.rows, &mut black.cols] {
+        levels.iter_mut().for_each(|v| *v *= scale);
+    }
+    let white = per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, white_default)?.map(|v| v * scale);
     // Lists 2 and 3 work on the active area mapped to 0..1; list 3 per colour plane.
     let mut warp = None;
     for (list, planes) in [(&list2, None), (&list3, cfa)] {

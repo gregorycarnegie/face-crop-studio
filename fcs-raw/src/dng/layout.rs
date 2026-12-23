@@ -175,7 +175,8 @@ pub(crate) fn read_tiles(
     bits: u32,
     photometric: u32,
     dng_1_0: bool,
-    float: Option<u32>,
+    // The predictor of floating-point samples, and what to multiply them by.
+    float: Option<(u32, f32)>,
     cfa: Option<Cfa>,
 ) -> Result<Vec<u16>> {
     let total = width
@@ -224,10 +225,11 @@ pub(crate) fn read_tiles(
         let (_, tile) = stored(t)?;
         let (x0, y0, rows, cols) = layout.place(t, width, height, cpp);
         let (samples, src_stride) = match compression {
-            UNCOMPRESSED | DEFLATE if let Some(predictor) = float => {
+            UNCOMPRESSED | DEFLATE if let Some((predictor, scale)) = float => {
                 let floats = FloatTile {
                     deflated: compression == DEFLATE,
                     predictor,
+                    scale,
                     bytes: bits as usize / 8,
                     cpp,
                     little: tiff.little,
@@ -326,6 +328,7 @@ pub(crate) struct FloatTile {
     pub(super) deflated: bool,
     /// 1, or one of [`FLOAT_PREDICTORS`].
     pub(super) predictor: u32,
+    pub(super) scale: f32,
     /// 2, 3 or 4: half, DNG's 24-bit and single floats.
     pub(super) bytes: usize,
     /// Samples per pixel, the step of the differencing.
@@ -378,7 +381,7 @@ impl FloatTile {
         Ok(out)
     }
 
-    /// A stored float's bits as a sample: rounded, held to 0..=65535, NaN as 0.
+    /// A stored float's bits as a sample: scaled, rounded, held to 0..=65535, NaN as 0.
     pub(super) fn to_u16(&self, v: u32) -> u16 {
         let f = match self.bytes {
             4 => f32::from_bits(v),
@@ -400,7 +403,7 @@ impl FloatTile {
                 }
             }
         };
-        f.round().clamp(0.0, 65535.0) as u16
+        (f * self.scale).round().clamp(0.0, 65535.0) as u16
     }
 }
 
