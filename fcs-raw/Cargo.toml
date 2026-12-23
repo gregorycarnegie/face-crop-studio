@@ -36,7 +36,7 @@ wide = "1.8.0"
 zune-jpeg = "0.5.15"
 
 [dev-dependencies]
-googletest = "0.14.4"
+googletest = "0.15.0"
 # Test only: compresses the streams the inflate tests read back.
 miniz_oxide = "0.9.1"
 proptest = "1.12.0"

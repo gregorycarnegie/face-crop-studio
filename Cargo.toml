@@ -69,7 +69,7 @@ fcs-video = { path = "fcs-video" }
 anyhow = "1.0.105"
 env_logger = "0.11.13"
 log = "0.4.35"
-thiserror = "2.0.21"
+thiserror = "2.0.23"
 
 # CLI
 clap = { version = "4.6.10", features = ["derive"] }
@@ -172,7 +172,7 @@ serde_json = "1.0.157"
 # the Windows system heap those large blocks are decommitted on free and re-fault on the next
 # run, which profiling put at ~25% of a detection. tract is gone, but `scrfd::plan` allocates
 # per step the same way, so the reason should still hold — unmeasured since the swap.
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 # Portable f32x8 for the CPU graph's blocked kernels: AVX2 on x86-64-v3, NEON on Apple silicon.
 # Already in the tree through nalgebra.
 wide = "1.8.0"
@@ -182,7 +182,7 @@ walkdir = "3.1.1"
 # Testing and benchmarking
 assert_cmd = "2.2.2"
 criterion = "0.8.2"
-googletest = "0.14.4"
+googletest = "0.15.0"
 insta = { version = "1.49.0", default-features = false, features = ["json"] }
 proptest = "1.12.0"
 # Table-driven tests: one named test per `#[case]`, so a failing row is reported on its own and
@@ -191,4 +191,4 @@ rstest = { version = "0.29.1", default-features = false }
 tempfile = "3.27.0"
 # Builds .xlsx fixtures in tests. Already present via calamine, so keep default features
 # off — they would add aes, bzip2, lzma and friends for compression the fixtures never use.
-zip = { version = "9.10.0", default-features = false }
+zip = { version = "9.10.1", default-features = false }
