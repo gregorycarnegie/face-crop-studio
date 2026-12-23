@@ -60,9 +60,10 @@ if ($Only) {
     foreach ($name in @($files.Keys)) { if ($wanted -notcontains $name) { $files.Remove($name) } }
 }
 
-# The files a source's `crate::` paths name outside its tests, and those they name in turn.
+# The files a source's `crate::` paths name outside its tests and comments, and those they
+# name in turn.
 function Add-Used([string] $src, [string] $file, [Collections.Specialized.OrderedDictionary] $modules) {
-    $source = ([IO.File]::ReadAllText($file) -split '#\[cfg\(test\)\]')[0]
+    $source = ([IO.File]::ReadAllText($file) -split '#\[cfg\(test\)\]')[0] -replace '//.*'
     foreach ($use in [regex]::Matches($source, '\bcrate::([\w:]+)')) {
         $parts = @($use.Groups[1].Value -split '::' | Where-Object { $_ })
         for ($n = $parts.Count; $n -gt 0; $n--) {
