@@ -428,6 +428,7 @@ mod tests {
             "model.onnx",
             "settings.json",
             "README",
+            "photo.",
             "archive.tar.gz"
         )]
         name: &str,
