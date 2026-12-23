@@ -34,22 +34,11 @@
 //! verification.
 
 pub(crate) use crate::raf_lines::XTRANS;
-use crate::raf_lines::{self, BLOCK, Fault};
+use crate::raf_lines::{BLOCK, Groups, place};
 use crate::{Error, Result};
-use rayon::prelude::*;
 
 fn corrupt(why: &str) -> Error {
     Error::from(format!("Fujifilm compressed RAF: {why}"))
-}
-
-fn fault(f: Fault) -> Error {
-    corrupt(match f {
-        Fault::Short => "truncated entropy stream",
-        Fault::Escape => "invalid residual escape",
-        Fault::Range => "residual outside sample range",
-        Fault::Large => "image too large",
-        Fault::Quantizer => "truncated quantizer table",
-    })
 }
 
 fn be16(src: &[u8], at: usize) -> Result<usize> {
@@ -158,37 +147,32 @@ pub(crate) fn decode(
         });
         offset = end;
     }
+    // Each stripe's own part of every row.
+    let mut output = vec![0; n];
+    let mut parts: Vec<Vec<&mut [u16]>> =
+        stripes.iter().map(|_| Vec::with_capacity(height)).collect();
+    for row in output.chunks_exact_mut(width) {
+        for (part, rows) in row.chunks_mut(BLOCK).zip(&mut parts) {
+            rows.push(part);
+        }
+    }
     // The stripes are independent: a thread each (a few to a dozen).
-    let decoded: Vec<(Vec<u16>, usize)> = std::thread::scope(|scope| {
+    let decoded: Vec<usize> = std::thread::scope(|scope| {
         let jobs: Vec<_> = stripes
             .iter()
-            .map(|s| scope.spawn(move || decode_stripe(s, height, bits, xtrans)))
+            .zip(parts)
+            .map(|(s, rows)| scope.spawn(move || decode_stripe(s, rows, bits, xtrans)))
             .collect();
         jobs.into_iter()
             .map(|j| j.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-            .collect::<Result<_>>()
-    })?;
-    if decoded.iter().all(|(_, rows)| *rows == 0) {
+            .collect()
+    });
+    if decoded.iter().all(|rows| *rows == 0) {
         return Err(corrupt("no stripe decodes"));
     }
-    let partial = decoded.iter().any(|(_, rows)| *rows < height);
-    let mut output = vec![0; n];
-    output
-        .par_chunks_exact_mut(width)
-        .enumerate()
-        .try_for_each(|(y, row)| {
-            for (i, (stripe, (data, _))) in stripes.iter().zip(&decoded).enumerate() {
-                let Some(samples) = data.get(y * stripe.width..(y + 1) * stripe.width) else {
-                    continue;
-                };
-                row.get_mut(i * BLOCK..i * BLOCK + stripe.width)
-                    .ok_or_else(|| corrupt("invalid stripe placement"))?
-                    .copy_from_slice(samples);
-            }
-            Ok::<(), Error>(())
-        })?;
-    let complete = |j: usize| decoded.get(j).is_some_and(|(_, rows)| *rows == height);
-    for (i, (stripe, (_, rows))) in stripes.iter().zip(&decoded).enumerate() {
+    let partial = decoded.iter().any(|rows| *rows < height);
+    let complete = |j: usize| decoded.get(j).is_some_and(|rows| *rows == height);
+    for (i, (stripe, rows)) in stripes.iter().zip(&decoded).enumerate() {
         if *rows == height {
             continue;
         }
@@ -255,29 +239,34 @@ fn trusted_rows(image: &[u16], width: usize, seams: &[usize], d: usize, rows: us
     cut
 }
 
-/// A stripe's samples and how many of its rows they are: on damage, the rows decoded
-/// before it (each six-row group is checked only as a whole).
-fn decode_stripe(
-    stripe: &Stripe<'_>,
-    height: usize,
-    bits: u32,
-    xtrans: bool,
-) -> Result<(Vec<u16>, usize)> {
-    raf_lines::stripe(
-        stripe.bytes,
-        stripe.quantizers,
-        stripe.width,
-        height,
-        bits,
-        xtrans,
-    )
-    .map_err(fault)
+/// Decodes a stripe into its part of the image's rows, and returns how many of them it filled:
+/// on damage, those before it (each six-row group is checked only as a whole).
+fn decode_stripe(stripe: &Stripe<'_>, mut rows: Vec<&mut [u16]>, bits: u32, xtrans: bool) -> usize {
+    let mut groups = Groups::new(stripe.bytes, bits, xtrans);
+    // Six columns of the image are this many of each colour line.
+    let (stride, step) = (groups.size + 2, if xtrans { 4 } else { 3 });
+    for (i, group) in rows.as_chunks_mut::<6>().0.iter_mut().enumerate() {
+        let near = stripe.quantizers.map_or(0, |q| q[i]);
+        if !groups.next(u32::from(near)) {
+            return 6 * i;
+        }
+        for (y, row) in group.iter_mut().enumerate() {
+            let lines: [&[u16]; 6] =
+                std::array::from_fn(|x| &groups.buf[place(xtrans, y, x, stride)..]);
+            for (k, six) in row.chunks_mut(6).enumerate() {
+                for (out, line) in six.iter_mut().zip(lines) {
+                    *out = line[k * step];
+                }
+            }
+        }
+    }
+    rows.len()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::raf_lines::{Bits, MASKS, even_prediction};
+    use crate::raf_lines::{Bits, Fault, MASKS, even_prediction};
     use proptest::prelude::*;
 
     /// A one-byte stripe declaring the tallest height the header can carry fails as corrupt (its capacity hint is
@@ -290,8 +279,12 @@ pub(crate) mod tests {
             width: BLOCK,
         };
         for xtrans in [false, true] {
-            let (samples, rows) = decode_stripe(&stripe, 65532, 14, xtrans).unwrap();
-            assert_eq!((samples.len(), rows), (0, 0), "xtrans {xtrans}");
+            let rows = std::iter::repeat_with(|| &mut [][..]).take(65532).collect();
+            assert_eq!(
+                decode_stripe(&stripe, rows, 14, xtrans),
+                0,
+                "xtrans {xtrans}"
+            );
         }
     }
 
@@ -408,7 +401,7 @@ pub(crate) mod tests {
         assert!(decode(&src, 780, 18, 14, true).unwrap().1);
         assert!(decode(&valid, usize::MAX, usize::MAX, 14, true).is_err());
         let mut reader = Bits::new(&[0; 64]);
-        assert!(reader.residual(0, 14, 16384, 41).is_err());
+        assert_eq!(reader.code(0, 14, 41), u32::MAX);
     }
 
     /// Bright streaks from row 60 of a stripe right of column 8, over a smooth ramp: kept up to the
@@ -511,8 +504,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn residual_sign_wrap_and_escape() {
-        // Ordinary codes 0, 1, 2, 3 with k=2; then the escape for -8192.
+    fn residual_codes_and_escape() {
+        // Ordinary codes 0, 1, 2, 3 with k=2; then the escape for 16383.
         let mut stream = vec![
             true, false, false, true, false, true, true, true, false, true, true, true,
         ];
@@ -530,8 +523,8 @@ pub(crate) mod tests {
             })
             .collect();
         let mut reader = Bits::new(&bytes);
-        for delta in [0, -1, 1, -2, -8192] {
-            assert_eq!(reader.residual(2, 14, 16384, 41).unwrap(), delta);
+        for code in [0, 1, 2, 3, 16383] {
+            assert_eq!(reader.code(2, 14, 41), code);
         }
         assert_eq!(even_prediction(1112, 858, 1104, 1152), 983);
     }
@@ -563,28 +556,28 @@ pub(crate) mod tests {
                 let expected = if prefix {
                     let mut zeros = 0;
                     loop {
-                        let Some(b) = bit(at) else { break Err("truncated") };
+                        let Some(b) = bit(at) else { break Err(Fault::Short) };
                         at += 1;
                         if b {
                             break Ok(zeros);
                         }
                         zeros += 1;
                         if zeros > limit {
-                            break Err("escape");
+                            break Err(Fault::Escape);
                         }
                     }
                 } else if at + n as usize > data.len() * 8 {
-                    Err("truncated")
+                    Err(Fault::Short)
                 } else {
                     let value = (0..n as usize).fold(0, |v, i| (v << 1) | u32::from(bit(at + i) == Some(true)));
                     at += n as usize;
                     Ok(value)
                 };
-                let actual = if prefix { reader.zeros(limit) } else { reader.get(n) }.map_err(fault);
+                let actual = if prefix { reader.zeros(limit) } else { reader.get(n) };
                 match (expected, actual) {
                     (Ok(want), Ok(got)) => prop_assert_eq!(want, got),
                     (Err(want), Err(got)) => {
-                        prop_assert!(got.to_string().contains(want), "{got}");
+                        prop_assert_eq!(want, got);
                         break;
                     }
                     (want, got) => prop_assert!(false, "expected {want:?}, got {got:?}"),

@@ -2,14 +2,57 @@
 //! image is described by Panasonic's tags in IFD0, and coded by one of several generations
 //! of Panasonic's compressor (tag 0x2d).
 
-use crate::msb_lines::{Fault, panasonic_codes, panasonic_strips};
+use crate::chain_runs::{Far, Steps};
+use crate::chains::{self, Stored};
+use crate::msb_bits::steps;
+use crate::msb_lines::{
+    Fault, panasonic_codes, panasonic_pair, panasonic_prefixes, panasonic_strips,
+};
 use crate::{Error, Result};
 
 // Proved in pana_lines.rs.
 #[cfg(test)]
-use crate::pana_lines::{BLOCK, Bits};
-pub(crate) use crate::pana_lines::{decode_packed, decode_v4};
+use crate::pana_lines::Bits;
+use crate::pana_lines::{self, BLOCK};
 use rayon::prelude::*;
+
+/// The 2007-2017 compressor, as [`crate::pana_lines::decode_v4`] decodes it. A group of 14
+/// pixels takes 128 bits whatever it holds, so when rows are whole groups runs of them decode
+/// apart.
+pub(crate) fn decode_v4(data: &[u8], width: usize, height: usize, split: usize) -> Vec<u16> {
+    const GROUPS: usize = 8 * BLOCK / 16;
+    if !width.is_multiple_of(14) {
+        return pana_lines::decode_v4(data, width, height, split);
+    }
+    let mut out = vec![0u16; width * height];
+    out.par_chunks_mut(GROUPS * 14)
+        .enumerate()
+        .for_each(|(k, run)| pana_lines::groups_v4(data, k * GROUPS, split, run));
+    out
+}
+
+/// Samples packed whole into 128-bit words, as [`pana_lines::unpack_words`] reads them. With
+/// `row_aligned` every row starts a new word, otherwise samples run on from row to row.
+pub(crate) fn decode_packed(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    bits: u32,
+    split: usize,
+    row_aligned: bool,
+) -> Vec<u16> {
+    let stride = if row_aligned {
+        width.next_multiple_of(128 / bits as usize)
+    } else {
+        width
+    };
+    let mut out = vec![0u16; width * height];
+    out.par_chunks_mut(width)
+        .with_min_len(16)
+        .enumerate()
+        .for_each(|(y, row)| pana_lines::unpack_words(data, y * stride, bits, split, row));
+    out
+}
 
 /// RawFormat 6, as [`crate::pana_lines::decode_v6`] decodes it, in parallel: each 16-byte
 /// block stands alone, so runs of whole blocks decode apart.
@@ -22,7 +65,7 @@ pub(crate) fn decode_v6(data: &[u8], width: usize, height: usize, bits: u32) -> 
         .for_each(|(k, run)| {
             let (from, to) = (k * BLOCKS * 16, (k + 1) * BLOCKS * 16);
             let bytes = &data[from.min(data.len())..to.min(data.len())];
-            run.copy_from_slice(&crate::pana_lines::decode_v6(bytes, run.len(), 1, bits));
+            crate::pana_lines::decode_v6(bytes, bits, run);
         });
     out
 }
@@ -72,6 +115,9 @@ pub(crate) fn decode_v8<'a>(
     if offsets.iter().any(|&at| at > file.len()) {
         return Err("Panasonic raw data lies outside the file".into());
     }
+    if let Some(out) = on_every_core(file, &lut, &offsets, &lengths, &widths, width, height) {
+        return Ok((out, false));
+    }
     // Proved in msb_lines.rs.
     panasonic_strips(file, &lut, &offsets, &lengths, &widths, width, height).map_err(|f| match f {
         Fault::Code => "Panasonic raw format 8 data is corrupt".into(),
@@ -80,10 +126,89 @@ pub(crate) fn decode_v8<'a>(
     })
 }
 
+/// What [`panasonic_strips`] reads of undamaged strips, their differences read on every core
+/// and their rows rebuilt from them; `None` for any other.
+fn on_every_core(
+    file: &[u8],
+    lut: &Vec<(u32, u32)>,
+    offsets: &[usize],
+    lengths: &[usize],
+    widths: &[usize],
+    width: usize,
+    height: usize,
+) -> Option<Vec<u16>> {
+    let tiled = widths.iter().try_fold(0usize, |sum, &sw| {
+        (sw >= 2 && sw % 2 == 0).then(|| sum.checked_add(sw))?
+    });
+    if lengths.len() != offsets.len()
+        || widths.len() != offsets.len()
+        || tiled != Some(width)
+        || width == 0
+        || height == 0
+        || !height.is_multiple_of(2)
+    {
+        return None;
+    }
+    let total = width.checked_mul(height)?;
+    let steps = steps(&panasonic_prefixes(lut));
+    let codes = Steps {
+        steps: vec![&steps],
+        far: Far::Panasonic(lut),
+    };
+    let mut out = vec![0u16; total];
+    // Each strip's part of each pair of rows.
+    let mut parts: Vec<Vec<[&mut [u16]; 2]>> = Vec::new();
+    parts.resize_with(widths.len(), || Vec::with_capacity(height / 2));
+    for rows in out.chunks_exact_mut(2 * width) {
+        let (mut top, mut bottom) = rows.split_at_mut(width);
+        for (part, &sw) in parts.iter_mut().zip(widths) {
+            part.push([top.split_off_mut(..sw)?, bottom.split_off_mut(..sw)?]);
+        }
+    }
+    parts
+        .into_par_iter()
+        .enumerate()
+        .all(|(k, mut part)| {
+            let mut strip = || {
+                let data = file.get(offsets[k]..)?;
+                let data = Stored::Reversed(&data[..data.len().min(lengths[k].div_ceil(8))]);
+                let (sw, n) = (widths[k], widths[k].checked_mul(height)?);
+                // The first two samples of the top row before a pair, then of the bottom one.
+                let mut up = [0; 4];
+                let whole = chains::rows(&codes, data, n, 2 * sw, |count, diffs| {
+                    let mut starts = Vec::with_capacity(count);
+                    for y in 0..count {
+                        starts.push(up);
+                        let (mut first, mut top, mut bottom) = ([0; 4], [0; 2], [0; 2]);
+                        diffs.copy(y * 2 * sw, &mut first);
+                        let wide: Vec<i32> = diffs.wide(y * 2 * sw, 4).collect();
+                        up = panasonic_pair(&first, &wide, up, &mut top, &mut bottom);
+                    }
+                    let later = part.split_off(count.min(part.len()));
+                    std::mem::replace(&mut part, later)
+                        .into_par_iter()
+                        .zip(starts)
+                        .enumerate()
+                        .for_each_init(Vec::new, |pair, (y, ([top, bottom], up))| {
+                            pair.resize(2 * sw, 0);
+                            diffs.copy(y * 2 * sw, pair);
+                            let wide: Vec<i32> = diffs.wide(y * 2 * sw, 2 * sw).collect();
+                            panasonic_pair(pair, &wide, up, top, bottom);
+                        });
+                    Some(())
+                })?;
+                (whole == n).then_some(())
+            };
+            strip().is_some()
+        })
+        .then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use proptest::prelude::*;
 
     /// The inverse of [`Bits`] for one block: write values where the reader will read them.
     struct Writer {
@@ -177,6 +302,28 @@ mod tests {
         }
         let data = w.finish();
         assert_that!(decode_v4(&data, 14, 1, 0x2008), eq(&want));
+    }
+
+    proptest! {
+        /// Groups read as words are what the reader of a stream of bits makes of them, whatever
+        /// they hold, where the blocks' parts meet and past the end of the data.
+        #[test]
+        fn groups_apart_are_those_of_the_stream(
+            seed: u32,
+            zeros in 1u32..9,
+            len in 0usize..3 * BLOCK,
+            split in prop_oneof![Just(0usize), Just(0x2008), 0..BLOCK + 1],
+        ) {
+            let mut x = seed | 1;
+            let data: Vec<u8> = (0..len).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if (x >> 24).is_multiple_of(zeros) { (x >> 8) as u8 } else { 0 }
+            }).collect();
+            let rows = 2 * BLOCK / 16 + 9;
+            prop_assert!(decode_v4(&data, 14, rows, split) == pana_lines::decode_v4(&data, 14, rows, split));
+        }
     }
 
     /// Fields packed from a 16-byte block's top bit down, as RawFormat 6 stores them.

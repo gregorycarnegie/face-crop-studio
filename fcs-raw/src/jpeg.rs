@@ -2,9 +2,14 @@
 //! verified bit reader, Huffman tables and row reconstruction; and baseline (lossy DNG),
 //! handed to zune-jpeg after its size is checked.
 
+use crate::chain_runs::Steps;
+use crate::chains::{self, Stored};
 use crate::huffman::{Bits, Huffman};
 use crate::jpeg_lines::{self, Fault};
+use crate::{msb_bits, tiles};
+use rayon::prelude::*;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use crate::Result;
 
@@ -42,170 +47,374 @@ pub(crate) fn decode_subsampled(
     decode(data, expected, false, luma)
 }
 
+/// Buffers that one tile after another is decoded through.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    /// The tables of the tiles before and what they were built from: most tiles share theirs.
+    tables: Tables,
+    plain: Vec<u8>,
+    rows: Vec<u16>,
+    wide: Vec<i32>,
+}
+
+/// Huffman tables by the counts and symbols that define them.
+type Tables = Vec<(Vec<u8>, Arc<Huffman>)>;
+
+/// The table that `spec`, its counts then its symbols, defines; `None` when it is not one.
+fn table(built: &mut Tables, spec: &[u8]) -> Option<Arc<Huffman>> {
+    if let Some((_, table)) = built.iter().find(|(s, _)| s == spec) {
+        return Some(table.clone());
+    }
+    let (counts, symbols) = spec.split_first_chunk()?;
+    let table = Arc::new(Huffman::new(counts, symbols)?);
+    if built.len() >= 4 {
+        built.remove(0);
+    }
+    built.push((spec.to_vec(), table.clone()));
+    Some(table)
+}
+
+/// The most coded bytes of a stream that [`lossless_runs`] reads in one pass.
+const SMALL: usize = 1 << 19;
+
+/// [`decode_lossless`], its samples given to `put` in runs, in order, each after how many come
+/// before it. A small stream, as a tile's is, has no memory but `scratch`: tiles decode on
+/// every core, and there the heap is what they would wait for.
+pub(crate) fn lossless_runs(
+    data: &[u8],
+    expected: RangeInclusive<usize>,
+    dng_1_0: bool,
+    scratch: &mut Scratch,
+    mut put: impl FnMut(usize, &[u16]),
+) -> Result<()> {
+    let scan = Scan::read(data, expected, &mut scratch.tables)?;
+    // A damaged stream is left to the slower way, which says how it is.
+    if !scan.small_runs(dng_1_0, scratch, &mut put) {
+        put(0, &scan.samples(dng_1_0, Luma::Canon)?);
+    }
+    Ok(())
+}
+
+/// The `total` samples [`decode_lossless`] gives, put one after another into `parts`. `None`,
+/// the parts then holding anything, for a stream that is damaged or not the plain kind.
+pub(crate) fn lossless_into<'o>(
+    data: &[u8],
+    total: usize,
+    parts: impl Iterator<Item = &'o mut [u16]> + Send,
+) -> Option<()> {
+    let scan = Scan::read(data, total..=total, &mut Vec::new()).ok()?;
+    let plain = scan.luma == 1 && scan.interval == 0 && scan.point_transform == 0;
+    (plain && scan.predictor == 1 && total > 0).then_some(())?;
+    let (tables, stride) = (scan.tables(), scan.stride);
+    rows_into(
+        scan.entropy,
+        &tables,
+        total,
+        stride,
+        scan.initial,
+        false,
+        parts,
+    )
+}
+
 fn decode(
     data: &[u8],
     expected: RangeInclusive<usize>,
     dng_1_0: bool,
     order: Luma,
 ) -> Result<Vec<u16>> {
-    let short = || "lossless JPEG is truncated";
-    if data.get(0..2) != Some(&[0xFF, 0xD8][..]) {
-        return Err("lossless JPEG lacks its start marker".into());
-    }
-    let mut tables: [Option<Huffman>; 4] = Default::default();
-    // precision, height and width in MCUs, components, luma samples per MCU
-    let mut frame: Option<(u8, usize, usize, usize, usize)> = None;
-    let mut interval = 0; // pixels per restart interval, 0 for none
-    let mut pos = 2;
-    loop {
-        while data.get(pos) == Some(&0xFF) && data.get(pos + 1) == Some(&0xFF) {
-            pos += 1; // fill bytes
+    Scan::read(data, expected, &mut Vec::new())?.samples(dng_1_0, order)
+}
+
+/// A lossless JPEG's one scan and what its headers say of it.
+struct Scan<'a> {
+    tables: [Option<Arc<Huffman>>; 4],
+    /// The table each sample of a pixel takes its code from.
+    ids: Vec<usize>,
+    predictor: u8,
+    point_transform: u32,
+    /// What the first pixel is predicted from.
+    initial: u16,
+    /// Samples in a row, and in all.
+    stride: usize,
+    total: usize,
+    /// Luma samples to a pixel.
+    luma: usize,
+    /// Rows to a restart interval, or 0 for a scan without any.
+    interval: usize,
+    entropy: &'a [u8],
+}
+
+impl<'a> Scan<'a> {
+    fn read(data: &'a [u8], expected: RangeInclusive<usize>, built: &mut Tables) -> Result<Self> {
+        let short = || "lossless JPEG is truncated";
+        if data.get(0..2) != Some(&[0xFF, 0xD8][..]) {
+            return Err("lossless JPEG lacks its start marker".into());
         }
-        if data.get(pos) != Some(&0xFF) {
-            return Err("lossless JPEG marker expected".into());
-        }
-        let marker = *data.get(pos + 1).ok_or_else(short)?;
-        let len = data
-            .get(pos + 2..pos + 4)
-            .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
-            .ok_or_else(short)?;
-        let seg = data.get(pos + 4..pos + 2 + len.max(2)).ok_or_else(short)?;
-        pos += 2 + len;
-        match marker {
-            0xC4 => {
-                let mut s = seg;
-                while let [class_id, rest @ ..] = s {
-                    let counts: [u8; 16] = rest.get(..16).ok_or_else(short)?.try_into().unwrap();
-                    let n: usize = counts.iter().map(|&c| usize::from(c)).sum();
-                    let symbols = rest.get(16..16 + n).ok_or_else(short)?;
-                    if class_id >> 4 == 0 {
-                        let slot = tables
-                            .get_mut(usize::from(class_id & 15))
-                            .ok_or("lossless JPEG table id out of range")?;
-                        *slot = Some(
-                            Huffman::new(&counts, symbols)
-                                .ok_or("lossless JPEG Huffman table is invalid")?,
+        let mut tables: [Option<Arc<Huffman>>; 4] = Default::default();
+        // What each table was built from, to tell equal ones.
+        let mut specs: [&[u8]; 4] = [&[]; 4];
+        // precision, height and width in MCUs, components, luma samples per MCU
+        let mut frame: Option<(u8, usize, usize, usize, usize)> = None;
+        let mut interval = 0; // pixels per restart interval, 0 for none
+        let mut pos = 2;
+        loop {
+            while data.get(pos) == Some(&0xFF) && data.get(pos + 1) == Some(&0xFF) {
+                pos += 1; // fill bytes
+            }
+            if data.get(pos) != Some(&0xFF) {
+                return Err("lossless JPEG marker expected".into());
+            }
+            let marker = *data.get(pos + 1).ok_or_else(short)?;
+            let len = data
+                .get(pos + 2..pos + 4)
+                .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+                .ok_or_else(short)?;
+            let seg = data.get(pos + 4..pos + 2 + len.max(2)).ok_or_else(short)?;
+            pos += 2 + len;
+            match marker {
+                0xC4 => {
+                    let mut s = seg;
+                    while let [class_id, rest @ ..] = s {
+                        let counts = rest.get(..16).ok_or_else(short)?;
+                        let n: usize = counts.iter().map(|&c| usize::from(c)).sum();
+                        let spec = rest.get(..16 + n).ok_or_else(short)?;
+                        if class_id >> 4 == 0 {
+                            let id = usize::from(class_id & 15);
+                            let slot = tables
+                                .get_mut(id)
+                                .ok_or("lossless JPEG table id out of range")?;
+                            specs[id] = spec;
+                            *slot = Some(
+                                table(built, spec)
+                                    .ok_or("lossless JPEG Huffman table is invalid")?,
+                            );
+                        }
+                        s = &rest[16 + n..];
+                    }
+                }
+                0xC3 => {
+                    let &[precision, h1, h0, w1, w0, n, ref comps @ ..] = seg else {
+                        return Err(short().into());
+                    };
+                    let n = usize::from(n);
+                    if !(2..=16).contains(&precision) || !(1..=4).contains(&n) {
+                        return Err("lossless JPEG frame header is invalid".into());
+                    }
+                    let sampling = comps
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .take(n)
+                        .map(|c| c[1])
+                        .collect::<Vec<_>>();
+                    let (h, w) = (u16::from_be_bytes([h1, h0]), u16::from_be_bytes([w1, w0]));
+                    let (h, w) = (usize::from(h), usize::from(w));
+                    // Canon's sRAW subsamples chroma: an MCU of H x V luma samples then Cb and Cr,
+                    // decoded as one pixel of H*V + 2 samples.
+                    let (sh, sv) = match sampling[..] {
+                        _ if sampling.len() < n => (0, 0),
+                        [0x21 | 0x22, 0x11, 0x11] => (2, usize::from(sampling[0] & 15)),
+                        _ if sampling.iter().all(|&s| s == 0x11) => (1, 1),
+                        _ => (0, 0),
+                    };
+                    if sh == 0 || w % sh != 0 || h % sv != 0 {
+                        return Err(
+                            "lossless JPEG with subsampled components is not supported".into()
                         );
                     }
-                    s = &rest[16 + n..];
+                    frame = Some((precision, h / sv, w / sh, n, sh * sv));
                 }
-            }
-            0xC3 => {
-                let &[precision, h1, h0, w1, w0, n, ref comps @ ..] = seg else {
-                    return Err(short().into());
-                };
-                let n = usize::from(n);
-                if !(2..=16).contains(&precision) || !(1..=4).contains(&n) {
-                    return Err("lossless JPEG frame header is invalid".into());
+                0xC0..=0xCF if marker != 0xC8 && marker != 0xCC => {
+                    return Err(format!("JPEG frame type {marker:#X} is not lossless").into());
                 }
-                let sampling = comps
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .take(n)
-                    .map(|c| c[1])
-                    .collect::<Vec<_>>();
-                let (h, w) = (u16::from_be_bytes([h1, h0]), u16::from_be_bytes([w1, w0]));
-                let (h, w) = (usize::from(h), usize::from(w));
-                // Canon's sRAW subsamples chroma: an MCU of H x V luma samples then Cb and Cr,
-                // decoded as one pixel of H*V + 2 samples.
-                let (sh, sv) = match sampling[..] {
-                    _ if sampling.len() < n => (0, 0),
-                    [0x21 | 0x22, 0x11, 0x11] => (2, usize::from(sampling[0] & 15)),
-                    _ if sampling.iter().all(|&s| s == 0x11) => (1, 1),
-                    _ => (0, 0),
-                };
-                if sh == 0 || w % sh != 0 || h % sv != 0 {
-                    return Err("lossless JPEG with subsampled components is not supported".into());
+                0xDD => {
+                    let b = seg.get(..2).ok_or_else(short)?;
+                    interval = usize::from(u16::from_be_bytes([b[0], b[1]]));
                 }
-                frame = Some((precision, h / sv, w / sh, n, sh * sv));
-            }
-            0xC0..=0xCF if marker != 0xC8 && marker != 0xCC => {
-                return Err(format!("JPEG frame type {marker:#X} is not lossless").into());
-            }
-            0xDD => {
-                let b = seg.get(..2).ok_or_else(short)?;
-                interval = usize::from(u16::from_be_bytes([b[0], b[1]]));
-            }
-            0xDA => {
-                let (precision, height, width, n, luma) =
-                    frame.ok_or("lossless JPEG scan before its frame header")?;
-                if seg.first() != Some(&(n as u8)) || seg.len() < 1 + 2 * n + 3 {
-                    return Err("lossless JPEG must be a single interleaved scan".into());
-                }
-                let comp_tables = (0..n)
-                    .map(|c| {
-                        tables
-                            .get(usize::from(seg[2 + 2 * c] >> 4))
-                            .and_then(Option::as_ref)
-                            .ok_or("lossless JPEG scan names a missing table")
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let predictor = seg[1 + 2 * n];
-                let point_transform = u32::from(seg[3 + 2 * n] & 15);
-                // The luma table serves each of an MCU's luma samples.
-                let comp_tables: Vec<_> = (0..n + luma - 1)
-                    .map(|k| comp_tables[k.saturating_sub(luma - 1)])
-                    .collect();
-                let n = comp_tables.len();
-                if !(1..=7).contains(&predictor) || point_transform >= u32::from(precision) {
-                    return Err("lossless JPEG scan header is invalid".into());
-                }
-                let total = width * height * n;
-                if !expected.contains(&total) {
-                    return Err(format!(
-                        "lossless JPEG holds {total} samples where {expected:?} were expected"
-                    )
-                    .into());
-                }
-                // Every sample costs at least a one-bit Huffman code. Without this a crafted
-                // tile could claim billions of samples, and failing to allocate them aborts.
-                if total / 8 > data.len() {
-                    return Err("lossless JPEG claims more samples than its data can hold".into());
-                }
-                // Samsung phones restart every row or every 16; an interval that ends inside a
-                // row would need the predictors reset mid-row, which nothing writes.
-                let rows = match interval {
-                    0 => height,
-                    i if i % width.max(1) == 0 => i / width.max(1),
-                    _ => {
+                0xDA => {
+                    let (precision, height, width, n, luma) =
+                        frame.ok_or("lossless JPEG scan before its frame header")?;
+                    if seg.first() != Some(&(n as u8)) || seg.len() < 1 + 2 * n + 3 {
+                        return Err("lossless JPEG must be a single interleaved scan".into());
+                    }
+                    let ids = (0..n)
+                        .map(|c| {
+                            let id = usize::from(seg[2 + 2 * c] >> 4);
+                            let first = specs.iter().position(|s| Some(s) == specs.get(id));
+                            let id = first.unwrap_or(id);
+                            let table = tables.get(id).and_then(Option::as_ref);
+                            table
+                                .map(|_| id)
+                                .ok_or("lossless JPEG scan names a missing table")
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let predictor = seg[1 + 2 * n];
+                    let point_transform = u32::from(seg[3 + 2 * n] & 15);
+                    // The luma table serves each of an MCU's luma samples.
+                    let ids: Vec<_> = (0..n + luma - 1)
+                        .map(|k| ids[k.saturating_sub(luma - 1)])
+                        .collect();
+                    let n = ids.len();
+                    if !(1..=7).contains(&predictor) || point_transform >= u32::from(precision) {
+                        return Err("lossless JPEG scan header is invalid".into());
+                    }
+                    let total = width * height * n;
+                    if !expected.contains(&total) {
+                        return Err(format!(
+                            "lossless JPEG holds {total} samples where {expected:?} were expected"
+                        )
+                        .into());
+                    }
+                    // Every sample costs at least a one-bit Huffman code. Without this a crafted
+                    // tile could claim billions of samples, and failing to allocate them aborts.
+                    if total / 8 > data.len() {
                         return Err(
+                            "lossless JPEG claims more samples than its data can hold".into()
+                        );
+                    }
+                    // Samsung phones restart every row or every 16; an interval that ends inside a
+                    // row would need the predictors reset mid-row, which nothing writes.
+                    let rows = match interval {
+                        0 => 0,
+                        i if i % width.max(1) == 0 => i / width.max(1),
+                        _ => {
+                            return Err(
                             "lossless JPEG restart intervals that split a row are not supported"
                                 .into(),
                         );
-                    }
-                };
-                let initial = 1u16 << (u32::from(precision) - point_transform - 1);
-                let stride = width * n;
-                let mut out = vec![0u16; total];
-                let mut rest = Some(&data[pos.min(data.len())..]);
-                for chunk in out.chunks_mut((rows * stride).max(1)) {
-                    let entropy = rest.ok_or("lossless JPEG is missing a restart marker")?;
-                    // Each interval starts afresh after its RSTn marker, byte-aligned.
-                    let (coded, next) = match entropy
-                        .windows(2)
-                        .position(|w| w[0] == 0xFF && (0xD0..=0xD7).contains(&w[1]))
-                    {
-                        Some(at) if interval > 0 => (&entropy[..at], Some(&entropy[at + 2..])),
-                        _ => (entropy, None),
-                    };
-                    rest = next;
-                    if luma > 1 {
-                        if predictor != 1 || interval != 0 {
-                            return Err(
-                                "subsampled lossless JPEG must use predictor 1 and no restarts"
-                                    .into(),
-                            );
                         }
-                        let sony = order == Luma::Sony;
-                        let bits = &mut Bits::new(coded);
-                        jpeg_lines::sampled(bits, &comp_tables, chunk, stride, luma, sony, initial)
-                            .map_err(fault)?;
-                        continue;
+                    };
+                    if luma > 1 && (predictor != 1 || interval != 0) {
+                        return Err(
+                            "subsampled lossless JPEG must use predictor 1 and no restarts".into(),
+                        );
                     }
-                    let bits = &mut Bits::new(coded);
+                    return Ok(Self {
+                        tables,
+                        ids,
+                        predictor,
+                        point_transform,
+                        initial: 1u16 << (u32::from(precision) - point_transform - 1),
+                        stride: width * n,
+                        total,
+                        luma,
+                        interval: rows,
+                        entropy: &data[pos.min(data.len())..],
+                    });
+                }
+                0xD9 => return Err("lossless JPEG has no scan".into()),
+                _ => {} // APPn, COM, DQT and the like
+            }
+        }
+    }
+
+    /// The table of each sample of a pixel.
+    fn tables(&self) -> Vec<&Huffman> {
+        let tables = self.ids.iter();
+        tables
+            .filter_map(|&id| self.tables[id].as_deref())
+            .collect()
+    }
+
+    /// Give the samples to `put` row by row; false when the scan is not small and plain, or is
+    /// damaged.
+    fn small_runs(
+        &self,
+        dng_1_0: bool,
+        scratch: &mut Scratch,
+        put: &mut impl FnMut(usize, &[u16]),
+    ) -> bool {
+        let (n, stride) = (self.ids.len(), self.stride);
+        if self.total == 0
+            || self.luma > 1
+            || self.interval > 0
+            || self.point_transform > 0
+            || self.entropy.len() > SMALL
+            || stride > self.total
+        {
+            return false;
+        }
+        let Scratch {
+            plain, rows, wide, ..
+        } = scratch;
+        chains::unstuff(self.entropy, 0, self.entropy.len(), plain);
+        let codes = codes(&self.tables(), dng_1_0);
+        let bits = &mut msb_bits::Bits::new(plain);
+        let beyond = &mut Vec::new();
+        // The row above, then this one.
+        rows.clear();
+        rows.resize(2 * stride, 0);
+        rows[..n].fill(self.initial);
+        for y in 0..self.total / stride {
+            let (above, row) = rows.split_at_mut(stride);
+            if codes.read(bits, row, 0, beyond) < stride {
+                return false;
+            }
+            if self.predictor == 1 {
+                for (v, a) in row[..n].iter_mut().zip(&mut *above) {
+                    *v = v.wrapping_add(*a);
+                    *a = *v;
+                }
+                tiles::add_left(row, n);
+                put(y * stride, row);
+                continue;
+            }
+            wide.clear();
+            wide.extend(row.iter().map(|&d| whole(d)));
+            let at = usize::from(y > 0);
+            tiles::reconstruct_row(rows, at, stride, n, self.predictor, self.initial, wide, 0);
+            put(y * stride, &rows[at * stride..][..stride]);
+            if at > 0 {
+                rows.copy_within(stride.., 0);
+            }
+        }
+        true
+    }
+
+    /// All the samples.
+    fn samples(&self, dng_1_0: bool, order: Luma) -> Result<Vec<u16>> {
+        let &Self {
+            predictor,
+            point_transform,
+            initial,
+            stride,
+            total,
+            luma,
+            interval,
+            entropy,
+            ..
+        } = self;
+        let comp_tables = self.tables();
+        let mut out = vec![0u16; total];
+        if luma > 1 {
+            let sony = order == Luma::Sony;
+            let bits = &mut Bits::new(entropy);
+            if total > 0 {
+                jpeg_lines::sampled(bits, &comp_tables, &mut out, stride, luma, sony, initial)
+                    .map_err(fault)?;
+            }
+        } else {
+            // Each interval starts afresh after its RSTn marker, byte-aligned.
+            let coded = if interval > 0 {
+                chains::intervals(entropy)
+            } else {
+                vec![entropy]
+            };
+            // The first fault in stream order is the one reported.
+            let len = if interval > 0 {
+                interval * stride
+            } else {
+                total
+            };
+            out.par_chunks_mut(len.max(1))
+                .enumerate()
+                .map(|(k, chunk)| -> Result<()> {
+                    let coded = coded
+                        .get(k)
+                        .ok_or("lossless JPEG is missing a restart marker")?;
                     decode_rows(
-                        bits,
+                        coded,
                         &comp_tables,
                         chunk,
                         stride,
@@ -213,24 +422,156 @@ fn decode(
                         initial,
                         dng_1_0,
                     )
-                    .map_err(fault)?;
-                }
-                if point_transform > 0 {
-                    out.iter_mut().for_each(|v| *v <<= point_transform);
-                }
-                return Ok(out);
-            }
-            0xD9 => return Err("lossless JPEG has no scan".into()),
-            _ => {} // APPn, COM, DQT and the like
+                    .map_err(fault)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<()>>()?;
         }
+        if point_transform > 0 {
+            out.par_iter_mut().for_each(|v| *v <<= point_transform);
+        }
+        Ok(out)
     }
 }
 
-/// Decode the rows of `out` from one restart interval (or the whole scan). The differences
-/// are one chain, but a band of rows needs only the rows above it to be rebuilt: rebuild one
-/// band while the next is read. Both halves are proved in jpeg_lines.rs.
+/// The difference that `d` is modulo 2^16: -32768 stands for 32768.
+fn whole(d: u16) -> i32 {
+    match i32::from(d as i16) {
+        -32768 => 32768,
+        d => d,
+    }
+}
+
+/// The differences of pixels whose components take theirs from `tables`. Those that share one
+/// make the stream one of single differences, which a piece of it falls into step with from any
+/// of them, and which are quicker read.
+fn codes<'a>(tables: &[&'a Huffman], dng_1_0: bool) -> Steps<'a> {
+    let shared = tables.iter().all(|t| std::ptr::eq(*t, tables[0]));
+    Steps::jpeg(&tables[..if shared { 1 } else { tables.len() }], dng_1_0)
+}
+
+/// Decode the rows of `out` from one restart interval (or the whole scan): its differences
+/// on every core, then the rows rebuilt from them. A stream that is damaged or short goes to
+/// [`decode_in_turn`], which says how.
 fn decode_rows(
-    bits: &mut Bits,
+    coded: &[u8],
+    tables: &[&Huffman],
+    out: &mut [u16],
+    stride: usize,
+    predictor: u8,
+    initial: u16,
+    dng_1_0: bool,
+) -> std::result::Result<(), Fault> {
+    let n = tables.len();
+    if out.is_empty() || !out.len().is_multiple_of(stride) {
+        return decode_in_turn(coded, tables, out, stride, predictor, initial, dng_1_0);
+    }
+    let total = out.len();
+    let done = if predictor == 1 {
+        let rows = out.chunks_exact_mut(stride);
+        rows_into(coded, tables, total, stride, initial, dng_1_0, rows)
+    } else {
+        // A row needs the one above it.
+        let mut row = vec![0u16; stride];
+        let mut wide = vec![0i32; stride];
+        let (codes, mut next) = (codes(tables, dng_1_0), 0);
+        chains::rows(
+            &codes,
+            Stored::Stuffed(coded),
+            total,
+            stride,
+            |count, diffs| {
+                for y in 0..count {
+                    diffs.copy(y * stride, &mut row);
+                    for (w, &d) in wide.iter_mut().zip(&row) {
+                        *w = whole(d);
+                    }
+                    tiles::reconstruct_row(out, next, stride, n, predictor, initial, &wide, 0);
+                    next += 1;
+                }
+                Some(())
+            },
+        )
+        .map(|_| ())
+    };
+    match done {
+        Some(()) => Ok(()),
+        None => decode_in_turn(coded, tables, out, stride, predictor, initial, dng_1_0),
+    }
+}
+
+/// The `total` samples of rows predicted from the left, put one after another into `parts`;
+/// `None` when the stream is damaged.
+fn rows_into<'o>(
+    coded: &[u8],
+    tables: &[&Huffman],
+    total: usize,
+    stride: usize,
+    initial: u16,
+    dng_1_0: bool,
+    mut parts: impl Iterator<Item = &'o mut [u16]> + Send,
+) -> Option<()> {
+    let n = tables.len();
+    let codes = codes(tables, dng_1_0);
+    // Rows need of those above only the sums down their first pixels.
+    let mut sum = vec![initial; n];
+    let mut part: &mut [u16] = &mut [];
+    chains::rows(
+        &codes,
+        Stored::Stuffed(coded),
+        total,
+        stride,
+        |count, diffs| {
+            let mut rows = Vec::with_capacity(count);
+            for first in diffs.columns(count, stride, n).chunks_exact(n) {
+                for (s, &d) in sum.iter_mut().zip(first) {
+                    *s = s.wrapping_add(d as u16);
+                }
+                // Where the row's samples go.
+                let (mut places, mut left) = (Vec::with_capacity(1), stride);
+                while left > 0 {
+                    if part.is_empty() {
+                        part = parts.next()?;
+                    }
+                    let place = part.split_off_mut(..left.min(part.len()))?;
+                    left -= place.len();
+                    places.push(place);
+                }
+                rows.push((sum.clone(), places));
+            }
+            rows.into_par_iter()
+                .enumerate()
+                .with_min_len((1 << 15) / stride + 1)
+                .for_each_init(Vec::new, |row, (y, (start, mut places))| {
+                    let fill = |row: &mut [u16]| {
+                        diffs.copy(y * stride, row);
+                        row[..n].copy_from_slice(&start);
+                        tiles::add_left(row, n);
+                    };
+                    if let [row] = &mut places[..] {
+                        return fill(row);
+                    }
+                    row.resize(stride, 0);
+                    fill(row);
+                    let mut left = &row[..];
+                    for place in places {
+                        let (here, later) = left.split_at(place.len());
+                        place.copy_from_slice(here);
+                        left = later;
+                    }
+                });
+            Some(())
+        },
+    )
+    .map(|_| ())
+}
+
+/// [`decode_rows`] in one pass. The differences are one chain, but a band of rows needs only
+/// the rows above it to be rebuilt: rebuild one band while the next is read. Both halves are
+/// proved in jpeg_lines.rs.
+fn decode_in_turn(
+    coded: &[u8],
     tables: &[&Huffman],
     out: &mut [u16],
     stride: usize,
@@ -239,6 +580,7 @@ fn decode_rows(
     dng_1_0: bool,
 ) -> std::result::Result<(), Fault> {
     const BAND: usize = 32;
+    let bits = &mut Bits::new(coded);
     let n = tables.len();
     let count = out.len() / stride.max(1);
     let mut read = |first: usize, diffs: &mut Vec<i32>| {

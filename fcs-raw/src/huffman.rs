@@ -3,6 +3,7 @@
 //! that decode exactly the code the bits begin with.
 
 // Lemmas the proofs call; normal builds erase the proofs.
+use super::msb_bits::packed;
 #[allow(unused_imports)]
 use vstd::arithmetic::div_mod::*;
 #[allow(unused_imports)]
@@ -369,15 +370,9 @@ pub struct Huffman {
     /// Per 11-bit prefix: `len * 256 + symbol` for the code of at most that many
     /// bits the prefix begins with, or 0 when its code is longer (or there is none).
     fast: Vec<u16>,
-    /// Per 12-bit prefix: a lossless JPEG difference that the prefix holds whole, its code
-    /// and extra bits together, as [`diff_ok`] packs it, or 0 when they run longer.
-    diffs: Vec<u16>,
-}
-
-/// A packed difference `e`: 0, or `(d + 2048) * 16` plus how many bits (1 to 12) code
-/// and extra bits take, for a difference `d` in (-2048, 2048).
-pub open spec fn diff_ok(e: u16) -> bool {
-    e != 0 ==> 1 <= e % 16 <= 12 && 1 <= e / 16 <= 4095
+    /// Per 12-bit prefix: the lossless JPEG difference it begins, as
+    /// [`super::msb_bits::step_ok`] packs it.
+    steps: Vec<u16>,
 }
 
 /// How many 11-bit prefixes [`Huffman::decode_window`] looks codes up by.
@@ -417,8 +412,7 @@ impl Huffman {
         &&& self.core_wf()
         &&& self.fast@.len() == fast_size()
         &&& forall|i: int| 0 <= i < fast_size() ==> #[trigger] self.entry_ok(i, self.fast@[i])
-        &&& self.diffs@.len() == 4096
-        &&& forall|i: int| 0 <= i < 4096 ==> diff_ok(#[trigger] self.diffs@[i])
+        &&& super::msb_bits::steps_ok(self.steps@)
     }
 
     /// Entry `e` for prefix `i` is a miss, or the length (at most 11) and symbol
@@ -518,7 +512,7 @@ impl Huffman {
             kept.push(symbols[i]);
             i += 1;
         }
-        let core = Huffman { counts: Ghost(counts@), max_code, offset, symbols: kept, fast: Vec::new(), diffs: Vec::new() };
+        let core = Huffman { counts: Ghost(counts@), max_code, offset, symbols: kept, fast: Vec::new(), steps: Vec::new() };
         let mut fast: Vec<u16> = Vec::new();
         let mut i: usize = 0;
         while i < 2048
@@ -544,57 +538,25 @@ impl Huffman {
             fast.push(e);
             i += 1;
         }
-        // T.81's difference for a code and its extra bits within a 12-bit prefix: `s` bits
-        // after a code for category `s`, the lower half of them negative. The code comes from
-        // the prefix's first 11 bits, so 12-bit codes are left to the search.
-        let mut diffs: Vec<u16> = Vec::new();
+        // The code comes from the prefix's first 11 bits, so 12-bit codes are left to the search.
+        let mut steps: Vec<u16> = Vec::with_capacity(4096);
         let mut i: usize = 0;
         while i < 4096
             invariant
                 fast@.len() == 2048,
+                forall|j: int| 0 <= j < 2048 ==> #[trigger] core.entry_ok(j, fast@[j]),
                 i <= 4096,
-                diffs@.len() == i,
-                forall|j: int| 0 <= j < i ==> diff_ok(#[trigger] diffs@[j]),
+                steps@.len() == i,
+                forall|j: int| 0 <= j < i ==> super::msb_bits::step_ok(#[trigger] steps@[j]),
             decreases 4096 - i,
         {
             let f = fast[i / 2];
-            let len = (f / 256) as u32;
-            let s = (f % 256) as u32;
-            let mut e: u16 = 0;
-            if 1 <= len && s <= 15 && len + s <= 12 {
-                assert((i << 4usize) == i * 16 && i * 16 < 65536) by (bit_vector)
-                    requires i < 4096;
-                let window = (i << 4usize) as u32;
-                let d: i32 = if s == 0 {
-                    0
-                } else {
-                    assert(1 <= (1u32 << s) <= 2048 && 1 <= (1u32 << ((s - 1) as u32))
-                        && (1u32 << ((s - 1) as u32)) < (1u32 << s)) by (bit_vector)
-                        requires 1 <= s <= 11;
-                    let mask = (1u32 << s) - 1;
-                    let shift = 16 - len - s;
-                    let v = (window >> shift) & mask;
-                    assert(v <= mask) by (bit_vector)
-                        requires v == (window >> shift) & mask;
-                    if v < (1u32 << (s - 1)) {
-                        v as i32 - (1u32 << s) as i32 + 1
-                    } else {
-                        v as i32
-                    }
-                };
-                let taken = len + s;
-                proof {
-                    assert((d + 2048) * 16 + taken < 65536) by (nonlinear_arith)
-                        requires 1 <= taken <= 12, -2048 < d < 2048;
-                }
-                e = ((d + 2048) as u32 * 16 + taken) as u16;
-                assert(e % 16 == taken && e / 16 == d + 2048) by (nonlinear_arith)
-                    requires e == (d + 2048) * 16 + taken, 1 <= taken <= 12, -2048 < d < 2048;
-            }
-            diffs.push(e);
+            assert(core.entry_ok(i as int / 2, f));
+            let (len, s) = ((f / 256) as u32, (f % 256) as u32);
+            steps.push(if f != 0 && s <= 15 { packed(len, s) } else { 0 });
             i += 1;
         }
-        let table = Huffman { fast, diffs, ..core };
+        let table = Huffman { fast, steps, ..core };
         assert forall|j: int| 0 <= j < fast_size() implies #[trigger] table.entry_ok(j, table.fast@[j]) by {
             assert(core.entry_ok(j, table.fast@[j]));
         }
@@ -635,22 +597,15 @@ impl Huffman {
         self.search(window)
     }
 
-    /// The difference packed for `window`'s first 12 bits, as [`diff_ok`] describes.
-    pub fn diff_entry(&self, window: u16) -> (e: u16)
+    /// What each 12 bits say of the lossless JPEG difference they begin.
+    #[inline(always)]
+    pub fn steps(&self) -> (t: &Vec<u16>)
         requires
             self.wf(),
         ensures
-            diff_ok(e),
+            super::msb_bits::steps_ok(t@),
     {
-        proof {
-            lemma_u16_shr_is_div(window, 4u16);
-            lemma2_to64();
-        }
-        let prefix = (window >> 4u16) as usize;
-        assert(prefix < 4096);
-        let e = self.diffs[prefix];
-        assert(diff_ok(self.diffs@[prefix as int]));
-        e
+        &self.steps
     }
 
     /// [`Huffman::decode_window`] by searching code lengths in turn, as T.81 Annex F does.

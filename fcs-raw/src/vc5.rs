@@ -28,6 +28,7 @@
 
 use crate::Result;
 use crate::vc5_lines::{self, Codebook, Fault};
+use crate::vc5_wavelet::Inverse;
 use crate::x3f_lines::Bits;
 use rayon::prelude::*;
 
@@ -159,19 +160,39 @@ pub(crate) fn decode(
     height: usize,
     red_first: bool,
 ) -> Result<Vec<u16>> {
-    let mut bits = Bits::new(tile);
-    if get(&mut bits, 32)? != MAGIC {
-        return Err("VC-5 tile does not start with its VC-5 tag".into());
+    if let Some(s) = on_every_core(tile, width, height) {
+        return s.finish(width, height, red_first);
     }
-    let mut s = Stream::default();
-    while s.channel < s.channels.max(1) {
-        let (tag, value) = (
-            get(&mut bits, 16)? as u16 as i16,
-            get(&mut bits, 16)? as u16,
-        );
-        s.segment(tag, value, &mut bits, width, height)?;
+    Stream::default()
+        .read(tile, width, height)?
+        .finish(width, height, red_first)
+}
+
+/// What [`Stream::read`] makes of an undamaged tile that has each band once and states their
+/// sizes truly, the bands decoded in parallel; `None` for any other.
+fn on_every_core(tile: &[u8], width: usize, height: usize) -> Option<Stream> {
+    let later = Stream {
+        later: Some(Vec::new()),
+        ..Stream::default()
+    };
+    let mut s = later.read(tile, width, height).ok()?;
+    let blocks = s.later.take()?;
+    if blocks.len() != CHANNELS * SUBBANDS {
+        return None;
     }
-    s.finish(width, height, red_first)
+    let bands = blocks
+        .par_iter()
+        .map(|b| {
+            let mut bits = Bits::new(tile);
+            bits.skip(b.start).then_some(())?;
+            let band = s.band(&b.block, &mut bits).ok()?;
+            (bits.at == b.end).then_some(band)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    for (b, band) in blocks.iter().zip(bands) {
+        s.keep(&b.block, band);
+    }
+    Some(s)
 }
 
 /// One level of a channel's wavelet tree: four bands of `width` x `height` coefficients.
@@ -179,8 +200,23 @@ pub(crate) fn decode(
 struct Wavelet {
     width: usize,
     height: usize,
+    /// Dequantised; empty until decoded.
     bands: [Vec<i16>; 4],
-    quant: [i32; 4],
+}
+
+/// A band's place, and what the segments before its codeblock said of it.
+struct Block {
+    channel: usize,
+    subband: usize,
+    precision: u32,
+    quant: i32,
+}
+
+/// A codeblock passed over to decode later: the bits it says it lies between.
+struct Later {
+    block: Block,
+    start: usize,
+    end: usize,
 }
 
 /// What the segments have said so far.
@@ -202,9 +238,27 @@ struct Stream {
     /// Each channel's decoded subbands, a bit apiece.
     decoded: Vec<u16>,
     book: Option<Codebook>,
+    /// The codeblocks come to, when they are to be passed over.
+    later: Option<Vec<Later>>,
 }
 
 impl Stream {
+    /// The stream as `tile` leaves it.
+    fn read(mut self, tile: &[u8], width: usize, height: usize) -> Result<Self> {
+        let mut bits = Bits::new(tile);
+        if get(&mut bits, 32)? != MAGIC {
+            return Err("VC-5 tile does not start with its VC-5 tag".into());
+        }
+        while self.channel < self.channels.max(1) {
+            let (tag, value) = (
+                get(&mut bits, 16)? as u16 as i16,
+                get(&mut bits, 16)? as u16,
+            );
+            self.segment(tag, value, &mut bits, width, height)?;
+        }
+        Ok(self)
+    }
+
     fn segment(&mut self, tag: i16, value: u16, bits: &mut Bits, w: usize, h: usize) -> Result<()> {
         let optional = tag < 0;
         let tag = tag.unsigned_abs();
@@ -228,7 +282,10 @@ impl Stream {
             PATTERN_WIDTH => self.pattern.0 = value,
             PATTERN_HEIGHT => self.pattern.1 = value,
             COMPONENTS_PER_SAMPLE => self.components = value,
-            t if t & LARGE_CODEBLOCK == LARGE_CODEBLOCK => self.codeblock(bits, w, h)?,
+            t if t & LARGE_CODEBLOCK == LARGE_CODEBLOCK => {
+                // The size, in 32-bit words, spills into the tag's low byte.
+                self.codeblock(bits, usize::from(t & 0xFF) << 16 | v, w, h)?
+            }
             t if COMPONENT_TRANSFORMS.contains(&t) => {
                 return Err("VC-5 component transforms are not supported".into());
             }
@@ -272,8 +329,7 @@ impl Stream {
             *level = Wavelet {
                 width: ww,
                 height: wh,
-                bands: std::array::from_fn(|_| vec![0; ww * wh]),
-                quant: [1; 4],
+                bands: Default::default(),
             };
         }
         self.wavelets = vec![levels; CHANNELS];
@@ -282,32 +338,57 @@ impl Stream {
         Ok(())
     }
 
-    fn codeblock(&mut self, bits: &mut Bits, w: usize, h: usize) -> Result<()> {
+    fn codeblock(&mut self, bits: &mut Bits, words: usize, w: usize, h: usize) -> Result<()> {
         self.prepare(w, h)?;
-        let (channel, subband) = (self.channel, self.subband);
-        if channel >= CHANNELS || subband >= SUBBANDS {
+        let block = Block {
+            channel: self.channel,
+            subband: self.subband,
+            precision: self.precision,
+            quant: self.quant,
+        };
+        if block.channel >= CHANNELS || block.subband >= SUBBANDS {
             return Err("VC-5 codeblock is for a band the image does not have".into());
         }
-        let book = self.book.as_ref().expect("made with the wavelets");
-        let wavelet = &mut self.wavelets[channel][SUBBAND_WAVELET[subband]];
-        let band = SUBBAND_BAND[subband];
-        let data = &mut wavelet.bands[band];
-        if subband == 0 {
-            if self.precision == 0 {
-                return Err("VC-5 lowpass band has no precision".into());
+        if let Some(later) = &mut self.later {
+            let start = bits.at;
+            if !bits.skip(words * 32) {
+                return Err(fault(Fault::Short));
             }
-            vc5_lines::lowpass(bits, data, self.precision).map_err(fault)?;
+            let end = bits.at;
+            later.push(Later { block, start, end });
         } else {
-            vc5_lines::highpass(bits, book, data).map_err(fault)?;
-            wavelet.quant[band] = self.quant;
+            let band = self.band(&block, bits)?;
+            self.keep(&block, band);
         }
-        self.decoded[channel] |= 1 << subband;
         self.subband += 1;
         if self.subband == SUBBANDS {
             self.channel += 1;
             self.subband = 0;
         }
         Ok(())
+    }
+
+    /// Decode a band, dequantised, from the start of its codeblock.
+    fn band(&self, block: &Block, bits: &mut Bits) -> Result<Vec<i16>> {
+        let wavelet = &self.wavelets[block.channel][SUBBAND_WAVELET[block.subband]];
+        let mut band = vec![0; wavelet.width * wavelet.height];
+        if block.subband == 0 {
+            if block.precision == 0 {
+                return Err("VC-5 lowpass band has no precision".into());
+            }
+            vc5_lines::lowpass(bits, &mut band, block.precision).map_err(fault)?;
+        } else {
+            let book = self.book.as_ref().expect("made with the wavelets");
+            let levels = std::array::from_fn(|i| dequantize(i as i16 - 255, block.quant));
+            vc5_lines::highpass(bits, book, &levels, &mut band).map_err(fault)?;
+        }
+        Ok(band)
+    }
+
+    fn keep(&mut self, block: &Block, band: Vec<i16>) {
+        let wavelet = &mut self.wavelets[block.channel][SUBBAND_WAVELET[block.subband]];
+        wavelet.bands[SUBBAND_BAND[block.subband]] = band;
+        self.decoded[block.channel] |= 1 << block.subband;
     }
 
     /// Invert each channel's wavelets and lay the four channels out as a Bayer mosaic.
@@ -320,21 +401,43 @@ impl Stream {
             2 => Ok(true),
             p => Err(format!("VC-5 prescale {p} is not supported")),
         };
-        let (cw, ch) = (w / 2, h / 2);
-        // The channels invert apart, in parallel; the first (in order) to fail says why.
-        let components: Vec<Result<Vec<i16>>> = self
+        // The channels invert apart, in parallel, up to the last level; the first (in order) to
+        // fail says why.
+        let levels: Vec<Result<Wavelet>> = self
             .wavelets
             .into_par_iter()
             .map(|mut levels| {
                 for level in (1..WAVELETS).rev() {
-                    let (ow, oh) = (levels[level - 1].width, levels[level - 1].height);
-                    levels[level - 1].bands[0] = invert(&levels[level], ow, oh, descale(level)?)?;
+                    let out = (levels[level - 1].width, levels[level - 1].height);
+                    let inverse = invert(&levels[level], out, descale(level)?)?;
+                    levels[level - 1].bands[0] = inverse.all().ok_or("VC-5 image is too large")?;
                 }
-                invert(&levels[0], cw, ch, descale(0)?)
+                let [last, ..] = levels;
+                Ok(last)
             })
             .collect();
-        let components = components.into_iter().collect::<Result<Vec<_>>>()?;
-        Ok(mosaic(&components, cw, ch, red_first))
+        let levels = levels.into_iter().collect::<Result<Vec<_>>>()?;
+        let descale = descale(0)?;
+        let channels = levels
+            .iter()
+            .map(|level| invert(level, (w / 2, h / 2), descale))
+            .collect::<Result<Vec<_>>>()?;
+        let curve = curve(red_first);
+        let mut out = vec![0u16; w * h];
+        // The last level two rows of each channel at a time, while they are in the cache.
+        out.par_chunks_mut(4 * w).enumerate().for_each_init(
+            || (Vec::new(), vec![0i16; 4 * w]),
+            |(lines, pairs), (r, out)| {
+                for (channel, pair) in channels.iter().zip(pairs.chunks_exact_mut(w)) {
+                    channel.pair(r, lines, pair);
+                }
+                for (y, rows) in out.chunks_exact_mut(2 * w).enumerate() {
+                    let row = |c: usize| &pairs[c * w + y * w / 2..][..w / 2];
+                    mosaic([0, 1, 2, 3].map(row), &curve, red_first, rows);
+                }
+            },
+        );
+        Ok(out)
     }
 }
 
@@ -349,58 +452,46 @@ fn dequantize(v: i16, quant: i32) -> i16 {
     q.clamp(i16::MIN.into(), i16::MAX.into()) as i16
 }
 
-/// The SDK's `InvertSpatialQuant16s` (or its `Descale` twin): the highpass bands
-/// dequantised, then the vertical inverse, then the horizontal into `ow` x `oh`.
-fn invert(wavelet: &Wavelet, ow: usize, oh: usize, descale: bool) -> Result<Vec<i16>> {
-    let [ll, lh, hl, hh] = &wavelet.bands;
-    let dq =
-        |band: &[i16], q: i32| -> Vec<i16> { band.par_iter().map(|&v| dequantize(v, q)).collect() };
-    // Proved in vc5_wavelet.rs; `prepare` makes each level fit the one above.
-    crate::vc5_wavelet::invert(
-        ll,
-        &dq(lh, wavelet.quant[1]),
-        &dq(hl, wavelet.quant[2]),
-        &dq(hh, wavelet.quant[3]),
-        wavelet.width,
-        wavelet.height,
-        ow,
-        oh,
-        descale,
-    )
-    .ok_or_else(|| "VC-5 wavelet levels do not fit each other".into())
+/// The inverse of `wavelet`, `out` across and down.
+fn invert(wavelet: &Wavelet, out: (usize, usize), descale: bool) -> Result<Inverse<'_>> {
+    let bands = wavelet.bands.each_ref().map(|b| &b[..]);
+    let size = (wavelet.width, wavelet.height);
+    // `prepare` makes each level fit the one above.
+    Inverse::new(bands, size, out, descale)
+        .ok_or_else(|| "VC-5 wavelet levels do not fit each other".into())
 }
 
-/// The SDK's `PackComponentsToRAW`: the four channels (a green sum, red and blue
-/// differences, a green difference) back to Bayer sites through its log curve.
-fn mosaic(components: &[Vec<i16>], cw: usize, ch: usize, red_first: bool) -> Vec<u16> {
+/// The SDK's log curve, at the depth the DNG states.
+fn curve(red_first: bool) -> [u16; 4096] {
     let shift = if red_first { 16 - 14 } else { 16 - 12 };
-    let curve: Vec<u16> = (0..4096)
-        .map(|i| {
-            let v = (65535.0 * (113f64.powf(f64::from(i) / 4095.0) - 1.0) / 112.0) as f32;
-            ((v as i32).min(65535) >> shift) as u16
-        })
-        .collect();
+    std::array::from_fn(|i| {
+        let v = (65535.0 * (113f64.powf(i as f64 / 4095.0) - 1.0) / 112.0) as f32;
+        ((v as i32).min(65535) >> shift) as u16
+    })
+}
+
+/// The SDK's `PackComponentsToRAW`: a row of each of the four channels (a green sum, red and
+/// blue differences, a green difference) back to two rows of Bayer sites through its log curve.
+fn mosaic(channels: [&[i16]; 4], curve: &[u16; 4096], red_first: bool, rows: &mut [u16]) {
     let level = |v: i32| curve[v.clamp(0, 4095) as usize];
-    let w = 2 * cw;
-    let mut out = vec![0u16; w * 2 * ch];
-    for y in 0..ch {
-        for x in 0..cw {
-            let i = y * cw + x;
-            let gs = i32::from(components[0][i]);
-            let [rg, bg, gd] = [1, 2, 3].map(|c| i32::from(components[c][i]) - 2048);
-            let (r, b) = (level((rg << 1) + gs), level((bg << 1) + gs));
-            let (g1, g2) = (level(gs + gd), level(gs - gd));
-            let (top, bottom) = if red_first {
-                ([r, g1], [g2, b])
-            } else {
-                ([g1, b], [r, g2])
-            };
-            let at = 2 * y * w + 2 * x;
-            out[at..at + 2].copy_from_slice(&top);
-            out[at + w..at + w + 2].copy_from_slice(&bottom);
-        }
+    let (top, bottom) = rows.split_at_mut(rows.len() / 2);
+    let sites = top
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(bottom.as_chunks_mut::<2>().0);
+    let [gs, rg, bg, gd] = channels;
+    for (((((top, bottom), &gs), &rg), &bg), &gd) in sites.zip(gs).zip(rg).zip(bg).zip(gd) {
+        let gs = i32::from(gs);
+        let [rg, bg, gd] = [rg, bg, gd].map(|c| i32::from(c) - 2048);
+        let (r, b) = (level((rg << 1) + gs), level((bg << 1) + gs));
+        let (g1, g2) = (level(gs + gd), level(gs - gd));
+        (*top, *bottom) = if red_first {
+            ([r, g1], [g2, b])
+        } else {
+            ([g1, b], [r, g2])
+        };
     }
-    out
 }
 
 #[cfg(test)]
@@ -445,6 +536,11 @@ pub(crate) mod tests {
     /// highpass bands are zeros, written with a different codebook entry than `fill` says
     /// only when `fill` is given.
     pub(crate) fn flat(fill: impl Fn(&mut Writer, usize)) -> Vec<u8> {
+        stream(fill, false)
+    }
+
+    /// [`flat`], its codeblocks stating their sizes if `sized`.
+    fn stream(fill: impl Fn(&mut Writer, usize), sized: bool) -> Vec<u8> {
         let mut w = Writer::default();
         w.put(MAGIC, 32);
         for (tag, value) in [
@@ -469,6 +565,7 @@ pub(crate) mod tests {
                 w.segment(SUBBAND_NUMBER as i16, subband as u16);
                 w.segment(QUANTIZATION as i16, 3);
                 w.segment(LARGE_CODEBLOCK as i16, 0);
+                let start = w.0.len();
                 let n = sizes[SUBBAND_WAVELET[subband]];
                 if subband == 0 {
                     for _ in 0..n {
@@ -478,6 +575,11 @@ pub(crate) mod tests {
                     fill(&mut w, n);
                 }
                 w.pad();
+                if sized {
+                    let words = (w.0.len() - start) / 32;
+                    let bits = (0..16).rev().map(|i| words >> i & 1 == 1);
+                    w.0.splice(start - 16..start, bits);
+                }
             }
         }
         w.bytes()
@@ -531,6 +633,40 @@ pub(crate) mod tests {
             expect_that!(book.rlv(&mut bits).unwrap(), eq((count, i32::from(value))));
             expect_that!(bits.at, eq(usize::from(size)), "codeword {code:#x}");
         }
+    }
+
+    /// A codeword for every value and sign now and then, the rest zeros, and an end marker.
+    fn detail(w: &mut Writer, n: usize) {
+        for i in 0..n {
+            match TABLE17[i * 37 % 262] {
+                (size, code, 1, value) if i % 3 == 0 => {
+                    w.put(code, size.into());
+                    if value != 0 {
+                        w.put(i as u32 & 1, 1);
+                    }
+                }
+                _ => {
+                    w.put(0, 1);
+                }
+            }
+        }
+        w.put(0x0311_4ba3, 26);
+    }
+
+    #[gtest]
+    fn bands_decoded_apart_are_those_decoded_in_turn() {
+        let tile = stream(detail, true);
+        let apart = on_every_core(&tile, SIDE, SIDE).unwrap();
+        let in_turn = Stream::default().read(&tile, SIDE, SIDE).unwrap();
+        for (a, b) in apart.wavelets.iter().zip(&in_turn.wavelets) {
+            for (a, b) in a.iter().zip(b) {
+                expect_that!(a.bands, eq(&b.bands));
+            }
+        }
+        expect_that!(apart.decoded, eq(&in_turn.decoded));
+        expect_that!(in_turn.wavelets[0][0].bands[1], contains(gt(&700)));
+        // Sizes left out leave it to one pass.
+        expect_true!(on_every_core(&stream(detail, false), SIDE, SIDE).is_none());
     }
 
     #[rstest]

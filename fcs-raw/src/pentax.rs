@@ -5,7 +5,11 @@
 //! no code is taken from another decoder.
 
 use crate::Result;
-use crate::msb_lines::{Fault, pentax, pentax_table};
+use crate::chain_runs::{Far, Steps};
+use crate::chains::{self, Stored};
+use crate::msb_bits::steps;
+use crate::msb_lines::{Fault, pentax, pentax_row, pentax_table};
+use rayon::prelude::*;
 
 /// The `w` x `h` samples of a compressed strip, given tag 0x220; the loop is proved in
 /// msb_lines.rs.
@@ -17,6 +21,9 @@ pub(crate) fn decode(
     little: bool,
 ) -> Result<Vec<u16>> {
     let codes = pentax_table(tag, little).ok_or("Pentax RAW Huffman table is damaged")?;
+    if let Some(out) = on_every_core(data, w, h, &codes) {
+        return Ok(out);
+    }
     pentax(data, w, h, &codes).map_err(|f| {
         match f {
             Fault::Code => "Pentax RAW holds a code its table lacks",
@@ -25,6 +32,44 @@ pub(crate) fn decode(
         }
         .into()
     })
+}
+
+/// What [`pentax`] reads of an undamaged stream, its differences read on every core and its
+/// rows rebuilt from them; `None` for any other.
+fn on_every_core(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> Option<Vec<u16>> {
+    let total = w.checked_mul(h).filter(|&n| n > 0)?;
+    let steps = steps(codes);
+    let table = Steps {
+        steps: vec![&steps],
+        far: Far::Pentax(codes),
+    };
+    let n = w.min(2);
+    let mut out = vec![0u16; total];
+    let mut left = &mut out[..];
+    // Those of the next row's kind, then of the other's.
+    let mut up = [[0i32; 2]; 2];
+    let whole = chains::rows(&table, Stored::Plain(data), total, w, |count, diffs| {
+        // Each row's first two samples add up down the image, even rows and odd ones apart.
+        let mut starts = Vec::with_capacity(count);
+        for first in diffs.columns(count, w, n).chunks_exact(n) {
+            for (v, &d) in up[0].iter_mut().zip(first) {
+                *v = v.wrapping_add(i32::from(d));
+            }
+            starts.push(up[0]);
+            up.swap(0, 1);
+        }
+        let rows = left.split_off_mut(..count * w)?;
+        rows.par_chunks_exact_mut(w)
+            .zip(starts)
+            .enumerate()
+            .for_each(|(y, (row, start))| {
+                diffs.copy(y * w, row);
+                pentax_row(row, start);
+            });
+        Some(())
+    })?;
+    // Data that runs out before three quarters down is damaged.
+    (whole >= h * 3 / 4 * w).then_some(out)
 }
 
 #[cfg(test)]

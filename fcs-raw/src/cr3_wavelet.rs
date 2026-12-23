@@ -1,7 +1,7 @@
-//! CR3's 5/3 synthesis (section 8 of the format description): one line, and one level of
-//! rows then columns, checked by tools/verus. Every band read and every output write lies in
-//! its slice whatever geometry it is handed: a line whose bands are too short for it is left
-//! as it was, and a level whose bands are short is refused. Arithmetic wraps, as release
+//! CR3's 5/3 synthesis (section 8 of the format description): one level of rows then columns,
+//! in parallel. tools/verus checks its lines: every read and every write lies in its slice
+//! whatever geometry it is handed, and a line whose bands are too short for it is left as it
+//! was. Arithmetic wraps, as release
 //! builds do; valid files never come near the `i32` limits.
 // Verus takes neither range patterns nor `?`; it reads plain comparisons and matches.
 #![allow(
@@ -10,6 +10,8 @@
     clippy::too_many_arguments
 )]
 
+#[cfg(not(verus_only))]
+use rayon::prelude::*;
 use vstd::prelude::*;
 
 verus! {
@@ -57,327 +59,287 @@ fn high_before(high: &[i32], first: usize, stored: usize, start: usize, n: usize
     }
 }
 
-/// Even output `i`.
-fn even(
-    low: &[i32],
-    lo: usize,
-    high: &[i32],
-    first: usize,
-    stored: usize,
-    start: usize,
-    n: usize,
-    i: usize,
-) -> i32
+/// Even output `i`, of high-pass values whose first `skip` are the left neighbour's.
+fn even(low: &[i32], high: &[i32], skip: usize, i: usize) -> i32
     requires
-        lo + i < low.len(),
-        start + n <= high.len(),
-        first + stored <= high.len(),
+        i < low.len(),
+        skip <= high.len(),
 {
+    let n = high.len() - skip;
     update(
-        low[lo + i],
-        high_before(high, first, stored, start, n, i),
-        high_at(high, start, n, i),
+        low[i],
+        high_before(high, 0, high.len(), skip, n, i),
+        high_at(high, skip, n, i),
     )
 }
 
-/// One line: `m` samples into `out` from `at`, from `lw` low-pass values at `lo` and `hw`
-/// high-pass values at `ho`, the first of them the left neighbour's when `left`. Mirrored at
-/// an edge with no neighbour, continued from the neighbour's coefficients where they are
-/// stored. Nothing is written when the low-pass values are fewer than the even outputs or a
-/// left neighbour's value is missing.
-fn line_at(
-    low: &[i32],
-    lo: usize,
-    lw: usize,
-    high: &[i32],
-    ho: usize,
-    hw: usize,
-    left: bool,
-    out: &mut Vec<i32>,
-    at: usize,
-    m: usize,
-)
-    requires
-        lo + lw <= low.len(),
-        ho + hw <= high.len(),
-        at + m <= old(out).len(),
+/// One line: the whole of `out` from its low-pass and high-pass values, the first of these
+/// the left neighbour's when `left`. Mirrored at an edge with no neighbour, continued from
+/// the neighbour's coefficients where they are stored. Nothing is written when the low-pass
+/// values are fewer than the even outputs or a left neighbour's value is missing.
+pub fn line(low: &[i32], high: &[i32], left: bool, out: &mut [i32])
     ensures
         final(out).len() == old(out).len(),
 {
+    let (m, lw, hw) = (out.len(), low.len(), high.len());
     let skip: usize = if left {
         1
     } else {
         0
     };
-    if lw < m - m / 2 || hw < skip {
+    if m == 0 || lw < m - m / 2 || hw < skip {
         return;
     }
-    let (start, n) = (ho + skip, hw - skip);
-    let mut i: usize = 0;
-    while i < m - m / 2
-        invariant
-            lo + lw <= low.len(),
-            lw >= m - m / 2,
-            start + n <= high.len(),
-            ho + hw <= high.len(),
-            at + m <= out.len(),
-            out.len() == old(out).len(),
-        decreases m - m / 2 - i,
-    {
-        let v = even(low, lo, high, ho, hw, start, n, i);
-        out.set(at + 2 * i, v);
-        i += 1;
-    }
+    let n = hw - skip;
+    let mut here = even(low, high, skip, 0);
     let mut i: usize = 0;
     while i < m / 2
         invariant
-            lo + lw <= low.len(),
+            out.len() == m,
+            m == old(out).len(),
+            lw == low.len(),
             lw >= m - m / 2,
-            start + n <= high.len(),
-            ho + hw <= high.len(),
-            at + m <= out.len(),
-            out.len() == old(out).len(),
+            n == high.len() - skip,
+            skip <= high.len(),
+            i <= m / 2,
         decreases m / 2 - i,
     {
-        let here = out[at + 2 * i];
-        let next = if 2 * i + 2 < m {
-            out[at + 2 * i + 2]
-        } else if i + 1 < lw && i + 1 < n {
-            even(low, lo, high, ho, hw, start, n, i + 1)
-        } else {
-            here
-        };
-        out.set(at + 2 * i + 1, predict(high_at(high, start, n, i), here, next));
-        i += 1;
-    }
-}
-
-/// One line of synthesis into the whole of `out` (see `line_at`), for the tests.
-#[cfg(test)]
-pub fn line(low: &[i32], high: &[i32], left: bool, out: &mut Vec<i32>)
-    ensures
-        final(out).len() == old(out).len(),
-{
-    let m = out.len();
-    line_at(low, 0, low.len(), high, 0, high.len(), left, out, 0, m);
-}
-
-/// `n` zeros.
-fn zeros(n: usize) -> (v: Vec<i32>)
-    ensures
-        v.len() == n,
-{
-    let mut v: Vec<i32> = Vec::with_capacity(n);
-    while v.len() < n
-        invariant
-            v.len() <= n,
-        decreases n - v.len(),
-    {
-        v.push(0);
-    }
-    v
-}
-
-/// Whether `rows` rows of `width` fit in `len` values.
-fn fits(len: usize, rows: usize, width: usize) -> (r: bool)
-    ensures
-        r ==> rows * width <= len,
-{
-    match rows.checked_mul(width) {
-        Some(n) => n <= len,
-        None => false,
-    }
-}
-
-/// One level of 2-D synthesis, rows then columns: LL, HL, LH and HH, whose low-pass rows
-/// are `lw` wide and high-pass rows `hw`, give `ow` x `m` samples. `None` when a band holds
-/// fewer rows than the level reads or the output is too large to address.
-pub fn level(
-    ll: &[i32],
-    hl: &[i32],
-    lh: &[i32],
-    hh: &[i32],
-    lw: usize,
-    hw: usize,
-    left: bool,
-    ow: usize,
-    m: usize,
-) -> (out: Option<Vec<i32>>)
-    ensures
-        out matches Some(v) ==> v.len() == ow * m,
-{
-    let (top, bottom) = (m - m / 2, m / 2);
-    if !fits(ll.len(), top, lw) || !fits(hl.len(), top, hw) || !fits(lh.len(), bottom, lw)
-        || !fits(hh.len(), bottom, hw) {
-        return None;
-    }
-    let total = match ow.checked_mul(m) {
-        Some(t) => t,
-        None => return None,
-    };
-    let mut rows = zeros(total);
-    let mut r: usize = 0;
-    while r < m
-        invariant
-            top == m - m / 2,
-            bottom == m / 2,
-            top * lw <= ll.len(),
-            top * hw <= hl.len(),
-            bottom * lw <= lh.len(),
-            bottom * hw <= hh.len(),
-            total == ow * m,
-            rows.len() == total,
-        decreases m - r,
-    {
-        proof {
-            assert(r * ow + ow <= m * ow) by (nonlinear_arith)
-                requires
-                    r < m,
-            ;
-            assert(ow * m == m * ow) by (nonlinear_arith);
-        }
-        if r < top {
-            proof {
-                assert(r * lw + lw <= top * lw) by (nonlinear_arith)
-                    requires
-                        r < top,
-                ;
-                assert(r * hw + hw <= top * hw) by (nonlinear_arith)
-                    requires
-                        r < top,
-                ;
-            }
-            line_at(ll, r * lw, lw, hl, r * hw, hw, left, &mut rows, r * ow, ow);
-        } else {
-            let b = r - top;
-            proof {
-                assert(b * lw + lw <= bottom * lw) by (nonlinear_arith)
-                    requires
-                        b < bottom,
-                ;
-                assert(b * hw + hw <= bottom * hw) by (nonlinear_arith)
-                    requires
-                        b < bottom,
-                ;
-            }
-            line_at(lh, b * lw, lw, hh, b * hw, hw, left, &mut rows, r * ow, ow);
-        }
-        r += 1;
-    }
-    // Low rows at even outputs, then the high rows between them, mirrored at the ends.
-    let mut out = zeros(total);
-    let mut i: usize = 0;
-    while i < top
-        invariant
-            top == m - m / 2,
-            bottom == m / 2,
-            total == ow * m,
-            rows.len() == total,
-            out.len() == total,
-        decreases top - i,
-    {
-        let b = if i < bottom {
-            top + i
-        } else {
-            top + bottom - 1
-        };
-        let a = if i > 0 {
-            top + i - 1
-        } else {
-            b
-        };
-        let mut x: usize = 0;
-        while x < ow
+        let ghost start = i;
+        // Between the first and the last, a loop without the edges' tests.
+        while i < m / 2 && i + 1 < lw && i + 1 < n
             invariant
-                top == m - m / 2,
-                bottom == m / 2,
-                i < top,
-                bottom > 0 ==> a < m && b < m,
-                total == ow * m,
-                rows.len() == total,
-                out.len() == total,
-            decreases ow - x,
+                out.len() == m,
+                m == old(out).len(),
+                lw == low.len(),
+                n == high.len() - skip,
+                skip <= high.len(),
+                start <= i <= m / 2,
+            decreases m / 2 - i,
         {
-            proof {
-                assert(i * ow + x < m * ow) by (nonlinear_arith)
-                    requires
-                        i < m,
-                        x < ow,
-                ;
-                assert(2 * i * ow + x < m * ow) by (nonlinear_arith)
-                    requires
-                        2 * i < m,
-                        x < ow,
-                ;
-                assert(bottom > 0 ==> a * ow + x < m * ow && b * ow + x < m * ow)
-                    by (nonlinear_arith)
-                    requires
-                        bottom > 0 ==> a < m && b < m,
-                        x < ow,
-                ;
-                assert(ow * m == m * ow) by (nonlinear_arith);
-            }
-            let hs = if bottom == 0 {
-                0i32
-            } else {
-                rows[a * ow + x].wrapping_add(rows[b * ow + x])
-            };
-            out.set(2 * i * ow + x, rows[i * ow + x].wrapping_sub(hs.wrapping_add(2) >> 2u32));
-            x += 1;
+            let h = high[skip + i];
+            let next = update(low[i + 1], h, high[skip + i + 1]);
+            out[2 * i] = here;
+            out[2 * i + 1] = predict(h, here, next);
+            here = next;
+            i += 1;
         }
-        i += 1;
-    }
-    let mut i: usize = 0;
-    while i < bottom
-        invariant
-            top == m - m / 2,
-            bottom == m / 2,
-            total == ow * m,
-            rows.len() == total,
-            out.len() == total,
-        decreases bottom - i,
-    {
-        let mut x: usize = 0;
-        while x < ow
-            invariant
-                top == m - m / 2,
-                bottom == m / 2,
-                i < bottom,
-                total == ow * m,
-                rows.len() == total,
-                out.len() == total,
-            decreases ow - x,
-        {
-            proof {
-                assert((top + i) * ow + x < m * ow) by (nonlinear_arith)
-                    requires
-                        top + i < m,
-                        x < ow,
-                ;
-                assert(2 * i * ow + x < m * ow && (2 * i + 1) * ow + x < m * ow)
-                    by (nonlinear_arith)
-                    requires
-                        2 * i + 1 < m,
-                        x < ow,
-                ;
-                assert(2 * i + 2 < m ==> (2 * i + 2) * ow + x < m * ow) by (nonlinear_arith)
-                    requires
-                        x < ow,
-                ;
-                assert(ow * m == m * ow) by (nonlinear_arith);
-            }
-            let here = out[2 * i * ow + x];
+        if i < m / 2 {
             let next = if 2 * i + 2 < m {
-                out[(2 * i + 2) * ow + x]
+                even(low, high, skip, i + 1)
             } else {
                 here
             };
-            out.set((2 * i + 1) * ow + x, predict(rows[(top + i) * ow + x], here, next));
-            x += 1;
+            out[2 * i] = here;
+            out[2 * i + 1] = predict(high_at(high, skip, n, i), here, next);
+            here = next;
+            i += 1;
         }
-        i += 1;
     }
-    Some(out)
+    if m % 2 == 1 {
+        out[m - 1] = here;
+    }
+}
+
+/// The high rows above and below low row `i`, of `top` low rows and `bottom` high ones,
+/// mirrored at the ends.
+#[allow(unused_variables)] // `top` is for the proof.
+pub fn beside(i: usize, top: usize, bottom: usize) -> (r: (usize, usize))
+    requires
+        i < top,
+        top <= bottom + 1,
+        bottom > 0,
+    ensures
+        r.0 < bottom,
+        r.1 < bottom,
+{
+    let below = if i < bottom {
+        i
+    } else {
+        bottom - 1
+    };
+    (if i > 0 {
+        i - 1
+    } else {
+        below
+    }, below)
+}
+
+/// An even output row from its low row and the high rows beside it; nothing unless all are
+/// as long.
+pub fn even_row(low: &[i32], above: &[i32], below: &[i32], out: &mut [i32])
+    ensures
+        final(out).len() == old(out).len(),
+{
+    let w = out.len();
+    if low.len() != w || above.len() != w || below.len() != w {
+        return;
+    }
+    let mut x: usize = 0;
+    while x < w
+        invariant
+            out.len() == w,
+            w == old(out).len(),
+            low.len() == w,
+            above.len() == w,
+            below.len() == w,
+        decreases w - x,
+    {
+        out[x] = update(low[x], above[x], below[x]);
+        x += 1;
+    }
+}
+
+/// An odd output row from its high row and the even rows beside it; nothing unless all are as
+/// long.
+pub fn odd_row(high: &[i32], above: &[i32], below: &[i32], out: &mut [i32])
+    ensures
+        final(out).len() == old(out).len(),
+{
+    let w = out.len();
+    if high.len() != w || above.len() != w || below.len() != w {
+        return;
+    }
+    let mut x: usize = 0;
+    while x < w
+        invariant
+            out.len() == w,
+            w == old(out).len(),
+            high.len() == w,
+            above.len() == w,
+            below.len() == w,
+        decreases w - x,
+    {
+        out[x] = predict(high[x], above[x], below[x]);
+        x += 1;
+    }
 }
 
 } // verus!
+
+/// Low rows of a [`Level`] done together.
+#[cfg(not(verus_only))]
+const RUN: usize = 16;
+
+/// Runs of low rows to a job at least: every job has buffers of its own to make.
+#[cfg(not(verus_only))]
+const JOB: usize = 8;
+
+/// One level of 2-D synthesis, rows then columns.
+#[cfg(not(verus_only))]
+#[derive(Debug)]
+pub struct Level<'a> {
+    /// LL, HL, LH and HH.
+    bands: [&'a [i32]; 4],
+    /// How wide the low-pass and the high-pass rows are.
+    widths: (usize, usize),
+    left: bool,
+    /// The samples it gives: columns and rows.
+    size: (usize, usize),
+}
+
+#[cfg(not(verus_only))]
+impl<'a> Level<'a> {
+    /// `None` when a band holds fewer rows than the level reads or the output is empty or too
+    /// large to address.
+    pub fn new(
+        bands: [&'a [i32]; 4],
+        (lw, hw): (usize, usize),
+        left: bool,
+        (ow, m): (usize, usize),
+    ) -> Option<Self> {
+        let (top, bottom) = (m.div_ceil(2), m / 2);
+        let sizes = [(top, lw), (top, hw), (bottom, lw), (bottom, hw)];
+        for (band, (rows, width)) in bands.iter().zip(sizes) {
+            if band.len() < rows.checked_mul(width)? {
+                return None;
+            }
+        }
+        (ow.checked_mul(m)? > 0).then_some(Self {
+            bands,
+            widths: (lw, hw),
+            left,
+            size: (ow, m),
+        })
+    }
+
+    /// The samples, row after row.
+    pub fn samples(&self) -> Vec<i32> {
+        let mut out = vec![0; self.size.0 * self.size.1];
+        out.par_chunks_mut(2 * RUN * self.size.0)
+            .with_min_len(JOB)
+            .enumerate()
+            .for_each_init(
+                || self.buffer(),
+                |buffer, (c, out)| self.run(buffer, c * RUN, out),
+            );
+        out
+    }
+
+    /// The samples into `rows`, each through `store`.
+    pub fn store(&self, mut rows: Vec<&mut [u16]>, store: fn(i32) -> u16) {
+        let ow = self.size.0;
+        rows.truncate(self.size.1);
+        rows.par_chunks_mut(2 * RUN)
+            .with_min_len(JOB)
+            .enumerate()
+            .for_each_init(
+                || (self.buffer(), vec![0; 2 * RUN * ow]),
+                |(buffer, lines), (c, rows)| {
+                    let lines = &mut lines[..rows.len() * ow];
+                    self.run(buffer, c * RUN, lines);
+                    for (row, line) in rows.iter_mut().zip(lines.chunks_exact(ow)) {
+                        row.iter_mut().zip(line).for_each(|(o, &v)| *o = store(v));
+                    }
+                },
+            );
+    }
+
+    /// Room for [`Level::run`] to work in.
+    fn buffer(&self) -> Vec<i32> {
+        vec![0; (2 * RUN + 4) * self.size.0]
+    }
+
+    /// The output rows of low rows `first` on, up to `RUN` of them, as many as fill `out`.
+    fn run(&self, buffer: &mut [i32], first: usize, out: &mut [i32]) {
+        let ([ll, hl, lh, hh], (lw, hw), (ow, m)) = (self.bands, self.widths, self.size);
+        let (top, bottom) = (m.div_ceil(2), m / 2);
+        // The rows' own synthesis: the low ones from `first`, one past the run, and the high
+        // ones from `above`.
+        let (lows, rest) = buffer.split_at_mut((RUN + 1) * ow);
+        let (highs, after) = rest.split_at_mut((RUN + 2) * ow);
+        let count = out.len().div_ceil(2 * ow);
+        for (i, out) in (first..top.min(first + count + 1)).zip(lows.chunks_exact_mut(ow)) {
+            line(&ll[i * lw..][..lw], &hl[i * hw..][..hw], self.left, out);
+        }
+        let above = first.saturating_sub(1);
+        for (i, out) in (above..bottom.min(first + count + 1)).zip(highs.chunks_exact_mut(ow)) {
+            line(&lh[i * lw..][..lw], &hh[i * hw..][..hw], self.left, out);
+        }
+        let low = |i: usize| &lows[(i - first) * ow..][..ow];
+        let high = |i: usize| &highs[(i - above) * ow..][..ow];
+        let even = |i: usize, out: &mut [i32]| {
+            if bottom == 0 {
+                return out.copy_from_slice(low(i));
+            }
+            let (a, b) = beside(i, top, bottom);
+            even_row(low(i), high(a), high(b), out);
+        };
+        for (k, pair) in out.chunks_mut(2 * ow).enumerate() {
+            even(first + k, &mut pair[..ow]);
+        }
+        if first + count < top {
+            even(first + count, after);
+        }
+        for i in first..bottom.min(first + count) {
+            let (before, rest) = out.split_at_mut((2 * (i - first) + 1) * ow);
+            let (odd, below) = rest.split_at_mut(ow);
+            let here = &before[2 * (i - first) * ow..];
+            let next = match below.get(..ow) {
+                Some(next) => next,
+                None if i + 1 < top => after,
+                None => here,
+            };
+            odd_row(high(i), here, next, odd);
+        }
+    }
+}

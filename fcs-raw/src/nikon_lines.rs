@@ -198,13 +198,11 @@ pub fn samples(
                 forall|i: int| 0 <= i < out.len() ==> #[trigger] out[i] <= top,
             decreases w - x,
         {
-            let window = stream.peek16();
-            // A category without dropped bits is JPEG's difference: most fit one lookup.
-            let e = table.diff_entry(window);
-            let diff = if e != 0 {
-                stream.consume((e % 16) as u32);
-                Some((e / 16) as i32 - 2048)
+            // A category without dropped bits is JPEG's difference.
+            let diff = if let Some(d) = stream.difference(table.steps()) {
+                Some(d)
             } else {
+                let window = stream.peek16();
                 match table.decode_window(window) {
                     None => None,
                     Some((len, symbol)) => {
@@ -278,6 +276,52 @@ pub fn samples(
         i += 1;
     }
     Some((out, good))
+}
+
+/// [`samples`]' row from its differences, given 16 bits each in `row`: the first two samples
+/// are `start`, every other one the sample two to its left plus its difference. False when a
+/// sample leaves the depth, as damage makes it.
+pub fn row_from(row: &mut [u16], start: [u16; 2], depth: i32, map: Option<&[u16]>) -> (sound: bool)
+    requires
+        1 <= depth <= 65536,
+    ensures
+        final(row).len() == old(row).len(),
+{
+    let top: i32 = match map {
+        Some(m) => {
+            if m.is_empty() || 65537 < m.len() {
+                return false;
+            }
+            (m.len() - 1) as i32
+        },
+        None => depth - 1,
+    };
+    let mut left: [i32; 2] = [start[0] as i32, start[1] as i32];
+    let mut x: usize = 0;
+    while x < row.len()
+        invariant
+            row.len() == old(row).len(),
+            1 <= depth <= 65536,
+            top >= 0,
+            map matches Some(m) ==> m.len() == top + 1,
+            0 <= left[0] <= 65535,
+            0 <= left[1] <= 65535,
+        decreases row.len() - x,
+    {
+        let c = x % 2;
+        let v = if x < 2 { left[c] } else { left[c] + (row[x] as i16) as i32 };
+        if v < 0 || v >= depth {
+            return false;
+        }
+        left[c] = v;
+        let at = if v <= top { v } else { top };
+        row[x] = match map {
+            Some(m) => m[at as usize],
+            None => at as u16,
+        };
+        x += 1;
+    }
+    true
 }
 
 }

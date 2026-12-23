@@ -4,8 +4,12 @@
 //! most significant first through little-endian 32-bit words, without byte stuffing.
 //! The code was measured against LibRaw's output on three models (H5D-40, CFV-50, X2D).
 
-use crate::Result;
+use crate::chain_runs::Pairs;
+use crate::chains::{self, Stored};
+use crate::huffman::Huffman;
 use crate::phaseone_lines::{self, Fault};
+use crate::{Result, tiles};
+use rayon::prelude::*;
 
 /// The code when the stream has no table (most files): codes per length, 1 to 16 bits,
 /// and the difference lengths they stand for, in order.
@@ -65,6 +69,40 @@ pub(crate) fn pairs_scan(stream: &[u8]) -> Option<Scan<'_>> {
 
 /// `w` x `h` samples from a predictor-8 scan.
 pub(crate) fn decode(scan: &Scan, w: usize, h: usize) -> Result<Vec<u16>> {
+    match on_every_core(scan, w, h) {
+        Some(out) => Ok(out),
+        None => in_turn(scan, w, h),
+    }
+}
+
+/// What [`in_turn`] reads of an undamaged scan, its pairs read on every core and its rows
+/// rebuilt from them; `None` for any other.
+fn on_every_core(scan: &Scan, w: usize, h: usize) -> Option<Vec<u16>> {
+    // A row of odd width still ends with a whole pair.
+    let stride = w.checked_next_multiple_of(2)?;
+    let total = stride.checked_mul(h).filter(|&n| n > 0)?;
+    let table = Huffman::new(&scan.counts, &scan.symbols)?;
+    let mut out = vec![0u16; w * h];
+    let mut left = &mut out[..];
+    let (codes, words) = (Pairs { table: &table }, Stored::Words(scan.data));
+    let whole = chains::rows(&codes, words, total, stride, |count, diffs| {
+        let rows = left.split_off_mut(..count * w)?;
+        rows.par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                diffs.copy(y * stride, row);
+                for v in row.iter_mut().take(2) {
+                    *v = v.wrapping_add(32768);
+                }
+                tiles::add_left(row, 2);
+            });
+        Some(())
+    })?;
+    (whole == total).then_some(out)
+}
+
+/// [`decode`] in one pass, which says how damaged data is.
+fn in_turn(scan: &Scan, w: usize, h: usize) -> Result<Vec<u16>> {
     // (length, symbol) for every 16-bit prefix; a length of 0 marks no code.
     let mut lookup = vec![(0u32, 0u8); 1 << 16];
     let (mut code, mut next) = (0usize, 0);

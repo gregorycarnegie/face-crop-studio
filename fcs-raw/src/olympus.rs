@@ -6,12 +6,17 @@
 use crate::Result;
 use crate::camera::{self, Packing};
 use crate::msb_bits::Bits;
-use crate::msb_lines::{area, olympus_lines, olympus_place};
+use crate::msb_lines::{Lengths, area, olympus_codes, olympus_line, olympus_lines};
 use rayon::prelude::*;
+use std::collections::VecDeque;
+use wide::i32x8;
 
 /// What comes before the bit stream: seven bytes, or eight in the OM-1 Mark II's 14-bit
 /// high-resolution files (its code is the same).
 const PREAMBLES: [&[u8]; 2] = [&[0, 0, 0, 0, 1, 0, 0], &[0, 0, 0, 0, 0, 1, 0, 0]];
+
+/// Rows whose differences are worked out while the ones before are summed.
+const BAND: usize = 64;
 
 /// The `w` x `h` samples of a compressed ORF strip.
 pub(crate) fn decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
@@ -19,43 +24,448 @@ pub(crate) fn decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
         .iter()
         .find_map(|p| data.strip_prefix(*p))
         .ok_or("this Olympus RAW compression is not supported yet")?;
-    let total = area(w, h).ok_or("Olympus RAW is too large")?;
-    // The stream is one chain, but a band's prediction needs only rows above it: predict
-    // one band while the next is read. Both halves are proved in msb_lines.rs.
-    const BAND: usize = 64;
-    let band = |b: usize| (b * BAND, BAND.min(h - b * BAND));
-    let bands = h.div_ceil(BAND);
-    let short = || "Olympus RAW data ends early".into();
-    let mut bits = Bits::new(stream);
-    let mut out = vec![0i32; total];
-    let (mut lines, mut next) = (Vec::new(), Vec::new());
-    if bands > 0 {
-        let (first, rows) = band(0);
-        lines.resize(w * rows, 0);
-        if !olympus_lines(&mut bits, &mut lines, w, first, rows, h) {
-            return Err(short());
-        }
+    if area(w, h).ok_or("Olympus RAW is too large")? == 0 {
+        return Ok(Vec::new());
     }
-    for b in 0..bands {
-        let (read, ()) = rayon::join(
+    if stream.len() >= 2 * PIECE
+        && let Some(samples) = on_every_core(stream, w, h)
+    {
+        return Ok(samples);
+    }
+    // One reader for all of it, which judges how much a stream may lack.
+    let mut bits = Bits::new(stream);
+    image(w, h, |first, lines| {
+        olympus_lines(&mut bits, lines, w, first, lines.len() / w, h)
+    })
+    .ok_or_else(|| "Olympus RAW data ends early".into())
+}
+
+/// The samples of a whole stream, its codes read on every core; `None` for one cut short.
+fn on_every_core(stream: &[u8], w: usize, h: usize) -> Option<Vec<u16>> {
+    // No band of rows takes more bits, its codes being of 31 at most.
+    let most = 31 * BAND * w;
+    let mut window = Window::default();
+    let mut chain = Chain {
+        stream,
+        at: 0,
+        near: 0,
+    };
+    let first = window.blank(stream, 2 * most);
+    window.add(
+        first
+            .into_par_iter()
+            .map(|(k, p)| p.read(stream, k))
+            .collect(),
+    );
+    let mut ahead = chain.rows(&window, w, BAND.min(h), Rows::default());
+    let mut spare = Rows::default();
+    image(w, h, |first, lines| {
+        let Some(rows) = ahead.take() else {
+            return false;
+        };
+        // The chain runs a band ahead of its differences, as they do of the samples, and
+        // the pieces are read a band ahead of the chain.
+        let next = BAND.min(h.saturating_sub(first + BAND));
+        let begin = chain.at;
+        let further = window.blank(stream, begin + 2 * most);
+        let (next, further) = rayon::join(
+            || chain.rows(&window, w, next, std::mem::take(&mut spare)),
             || {
-                b + 1 >= bands || {
-                    let (first, rows) = band(b + 1);
-                    next.resize(w * rows, 0);
-                    olympus_lines(&mut bits, &mut next, w, first, rows, h)
-                }
+                let differences = || {
+                    let lines = lines.par_chunks_exact_mut(w).enumerate();
+                    lines.for_each(|(y, line)| rows.differences(&window, y, line));
+                };
+                let further = || {
+                    let further = further.into_par_iter();
+                    further.map(|(k, p)| p.read(stream, k)).collect::<Vec<_>>()
+                };
+                rayon::join(differences, further).1
             },
+        );
+        window.add(further);
+        window.drop_before(begin);
+        spare = rows;
+        ahead = next;
+        true
+    })
+}
+
+/// The samples from `read`, which puts the differences of the rows from the given one on in
+/// its slice, a band at a time, or gives false if it cannot.
+fn image(
+    w: usize,
+    h: usize,
+    mut read: impl FnMut(usize, &mut Vec<i32>) -> bool + Send,
+) -> Option<Vec<u16>> {
+    let mut read = |first: usize, lines: &mut Vec<i32>| {
+        lines.resize(w * BAND.min(h.saturating_sub(first)), 0);
+        read(first, lines)
+    };
+    let (mut lines, mut next) = (Vec::new(), Vec::new());
+    if !read(0, &mut lines) {
+        return None;
+    }
+    let mut out = vec![0; w * h];
+    let mut sums = Sums::new(w);
+    // A band's prediction needs only rows above it: predict one while the next is read.
+    for (b, out) in out.chunks_mut(w * BAND).enumerate() {
+        let (read, ()) = rayon::join(
+            || read((b + 1) * BAND, &mut next),
             || {
-                let (first, rows) = band(b);
-                olympus_place(&mut out, &lines, w, first, rows)
+                let four = lines.chunks(4 * w).zip(out.chunks_mut(4 * w));
+                four.for_each(|(lines, out)| sums.add(lines, out));
             },
         );
         if !read {
-            return Err(short());
+            return None;
         }
         std::mem::swap(&mut lines, &mut next);
     }
-    Ok(out.par_iter().map(|&v| v.clamp(0, 0xffff) as u16).collect())
+    Some(out)
+}
+
+/// Samples from their differences, four rows at a time. A sample is predicted from its colour's
+/// left, upper and corner neighbours, two away, so the two columns of a pair and the two rows
+/// of one are four sums that do not wait for each other; the next two rows, a pair of
+/// columns behind, make eight.
+struct Sums {
+    /// The image's columns, and those rounded up to pairs.
+    columns: usize,
+    width: usize,
+    /// The two rows above, not yet cut to 16 bits; zeros, which predict nothing, above the
+    /// image.
+    above: Vec<i32>,
+    /// The differences and the samples of the four rows, one after another.
+    lines: Vec<i32>,
+    out: Vec<u16>,
+}
+
+impl Sums {
+    fn new(w: usize) -> Self {
+        let width = w.next_multiple_of(2);
+        Sums {
+            columns: w,
+            width,
+            above: vec![0; 2 * width],
+            lines: vec![0; 4 * width],
+            out: vec![0; 4 * width],
+        }
+    }
+
+    /// The samples `out` of up to four rows from their differences `lines`.
+    fn add(&mut self, lines: &[i32], out: &mut [u16]) {
+        let w = self.width;
+        // Rows past the image's last keep what they had: nothing comes after them.
+        let narrow = self.columns;
+        for (to, from) in self
+            .lines
+            .chunks_exact_mut(w)
+            .zip(lines.chunks_exact(narrow))
+        {
+            to[..narrow].copy_from_slice(from);
+        }
+        let mut rows = self.lines.chunks_exact(w).map(|row| row.as_chunks::<2>().0);
+        let [Some(a), Some(b), Some(c), Some(d)] = [(); 4].map(|()| rows.next()) else {
+            return;
+        };
+        let mut rows = self
+            .out
+            .chunks_exact_mut(w)
+            .map(|row| row.as_chunks_mut::<2>().0);
+        let [Some(oa), Some(ob), Some(oc), Some(od)] = [(); 4].map(|()| rows.next()) else {
+            return;
+        };
+        let (above_a, above_b) = self.above.split_at_mut(w);
+        let (above_a, above_b) = (
+            above_a.as_chunks_mut::<2>().0,
+            above_b.as_chunks_mut::<2>().0,
+        );
+        let pairs = w / 2;
+        let none = [0; 2];
+        // With no neighbour to the left, equal ones there leave the upper: zeros do.
+        let (mut left, mut corner) = (i32x8::ZERO, i32x8::ZERO);
+        let mut last = [0i32; 8];
+        for t in 0..=pairs {
+            let at = |row: &[[i32; 2]]| row.get(t).copied().unwrap_or(none);
+            let behind = |row: &[[i32; 2]]| {
+                t.checked_sub(1)
+                    .and_then(|t| row.get(t))
+                    .copied()
+                    .unwrap_or(none)
+            };
+            let four = |p: [[i32; 2]; 4]| {
+                let [[a, b], [c, d], [e, f], [g, h]] = p;
+                i32x8::from_array([a, b, c, d, e, f, g, h])
+            };
+            let [p, q, r, s, ..] = last;
+            let up = four([at(above_a), at(above_b), [p, q], [r, s]]);
+            let v = predicted(left, up, corner) + four([at(a), at(b), behind(c), behind(d)]);
+            last = v.to_array();
+            let cut = v.max(i32x8::ZERO).min(i32x8::splat(0xffff)).to_array();
+            let cut = |k: usize| [cut[k] as u16, cut[k + 1] as u16];
+            if t < pairs {
+                oa[t] = cut(0);
+                ob[t] = cut(2);
+            }
+            (left, corner) = (v, up);
+            if t > 0 {
+                let [.., e, f, g, h] = last;
+                oc[t - 1] = cut(4);
+                od[t - 1] = cut(6);
+                above_a[t - 1] = [e, f];
+                above_b[t - 1] = [g, h];
+            } else {
+                // The later rows have not begun.
+                let begun = i32x8::from_array([-1, -1, -1, -1, 0, 0, 0, 0]);
+                (left, corner) = (left & begun, corner & begun);
+            }
+        }
+        for (to, from) in out.chunks_exact_mut(narrow).zip(self.out.chunks_exact(w)) {
+            to.copy_from_slice(&from[..narrow]);
+        }
+    }
+}
+
+/// The prediction from the left, upper and corner neighbours: across the two when the corner
+/// lies between them (their gradient if either is far from it), else the one further from it.
+#[inline(always)]
+fn predicted(left: i32x8, up: i32x8, corner: i32x8) -> i32x8 {
+    let far = i32x8::splat(32);
+    let (dl, du) = ((left - corner).abs(), (up - corner).abs());
+    let between =
+        (corner.simd_gt(left) & up.simd_gt(corner)) | (corner.simd_gt(up) & left.simd_gt(corner));
+    let steep = dl.simd_gt(far) | du.simd_gt(far);
+    let sum = left + up;
+    let across = steep.select(sum - corner, sum >> 1);
+    between.select(across, dl.simd_gt(du).select(left, up))
+}
+
+/// Coded bytes to a piece read apart, and the bits they are.
+const PIECE: usize = 1 << 16;
+const PIECE_BITS: usize = 8 * PIECE;
+
+/// Codes between a piece's marks. As many are read before looking whether they are in step
+/// with a piece's, then twice as many, and so on: looking costs about as much as reading.
+const MARK: usize = 64;
+
+/// The codes of a piece of the stream, read from its first bit as if a row began there and
+/// never ended. How long a code is depends only on the few before it in its row, so a reader
+/// that begins anywhere falls into step with the true one sooner or later; at every row's end,
+/// where the true one begins anew, it does so again.
+#[derive(Default)]
+struct Piece {
+    units: Vec<u32>,
+    /// Where each [`MARK`]th code begins and where the last ends, in the stream's bits.
+    marks: Vec<usize>,
+    end: usize,
+}
+
+impl Piece {
+    /// Piece `k` of `stream`, in the memory of this one.
+    fn read(self, stream: &[u8], k: usize) -> Piece {
+        let bytes = &stream[k * PIECE..];
+        let stop = 8 * PIECE.min(bytes.len()) as u32;
+        let (mut units, mut marks) = (self.units, self.marks);
+        units.clear();
+        marks.clear();
+        let (mut bits, mut state, mut at) = (Bits::new(bytes), ROW, 0);
+        while at < stop {
+            marks.push(k * PIECE_BITS + at as usize);
+            let took;
+            (bits, state, took) = olympus_codes(bits, state, stop - at, MARK, &mut units);
+            at += took;
+        }
+        let end = k * PIECE_BITS + at as usize;
+        Piece { units, marks, end }
+    }
+
+    /// Where code `i`, or the end of the last, is.
+    fn at(&self, i: usize) -> usize {
+        if i >= self.units.len() {
+            return self.end;
+        }
+        let past = &self.units[i / MARK * MARK..i];
+        self.marks[i / MARK] + past.iter().map(|u| (u & 31) as usize).sum::<usize>()
+    }
+
+    /// The first code from `i` on, itself before bit `at`, that is not.
+    fn seek(&self, i: usize, at: usize) -> (usize, usize) {
+        let marks = &self.marks[(i / MARK).min(self.marks.len())..];
+        let mark = i / MARK + marks.iter().take_while(|&&mark| mark <= at).count();
+        let mut i = mark.saturating_sub(1) * MARK;
+        let mut near = self.at(i);
+        while near < at && i < self.units.len() {
+            near += (self.units[i] & 31) as usize;
+            i += 1;
+        }
+        (i, near)
+    }
+
+    /// What the lengths of the codes from `i` on depend on: `None` near the start.
+    fn state(&self, i: usize) -> Option<Lengths> {
+        let past = self.units.get(i.checked_sub(6)?..i)?;
+        let small = |c: usize| {
+            let few = (0..3).rev().take_while(|&k| past[c + 2 * k] >> 8 <= 16);
+            few.count() as i32
+        };
+        Some(Lengths {
+            magnitude: past[4] >> 8,
+            small: small(0),
+            other: past[5] >> 8,
+            other_small: small(1),
+        })
+    }
+}
+
+/// Before a row's first code.
+const ROW: Lengths = Lengths {
+    magnitude: 0,
+    small: 0,
+    other: 0,
+    other_small: 0,
+};
+
+/// The pieces in use, from the `first`, and the memory of those that were.
+#[derive(Default)]
+struct Window {
+    first: usize,
+    pieces: VecDeque<Piece>,
+    spare: Vec<Piece>,
+}
+
+impl Window {
+    fn piece(&self, k: usize) -> &Piece {
+        &self.pieces[k - self.first]
+    }
+
+    /// The pieces still to be read up to that of bit `to`, or the stream's last.
+    fn blank(&mut self, stream: &[u8], to: usize) -> Vec<(usize, Piece)> {
+        let to = (to / PIECE_BITS + 1).min(stream.len().div_ceil(PIECE));
+        (self.first + self.pieces.len()..to)
+            .map(|k| (k, self.spare.pop().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Those of [`Window::blank`], read.
+    fn add(&mut self, pieces: Vec<Piece>) {
+        self.pieces.extend(pieces);
+    }
+
+    /// Give up the pieces before that of bit `at`.
+    fn drop_before(&mut self, at: usize) {
+        while self.first < at / PIECE_BITS
+            && let Some(piece) = self.pieces.pop_front()
+        {
+            self.spare.push(piece);
+            self.first += 1;
+        }
+    }
+}
+
+/// The true chain of codes through the pieces.
+struct Chain<'a> {
+    stream: &'a [u8],
+    /// The bit it is at.
+    at: usize,
+    /// Where to look for it in its piece.
+    near: usize,
+}
+
+/// Where the codes of some rows are: runs of them, and how many of the runs come before the
+/// end of each row.
+#[derive(Default)]
+struct Rows {
+    /// The codes read one by one, between a row's start and where a piece is in step.
+    singles: Vec<u32>,
+    runs: Vec<Run>,
+    ends: Vec<usize>,
+}
+
+/// `count` codes from `from` on, of a piece or (`None`) of those read one by one.
+struct Run {
+    piece: Option<usize>,
+    from: usize,
+    count: usize,
+}
+
+impl Chain<'_> {
+    /// The next `count` rows, in the memory of `rows`; `None` if the stream ends before them.
+    fn rows(&mut self, window: &Window, w: usize, count: usize, mut rows: Rows) -> Option<Rows> {
+        let end = 8 * self.stream.len();
+        rows.singles.clear();
+        rows.runs.clear();
+        rows.ends.clear();
+        for _ in 0..count {
+            let (mut x, mut state) = (0, ROW);
+            let mut reader = None;
+            let mut blind = 0;
+            while x < w {
+                if self.at >= end {
+                    return None;
+                }
+                let k = self.at / PIECE_BITS;
+                let piece = window.piece(k);
+                let (i, near) = piece.seek(self.near, self.at);
+                self.near = i;
+                if near == self.at && i < piece.units.len() && piece.state(i) == Some(state) {
+                    let count = (w - x).min(piece.units.len() - i);
+                    rows.runs.push(Run {
+                        piece: Some(k),
+                        from: i,
+                        count,
+                    });
+                    x += count;
+                    self.near = i + count;
+                    self.at = piece.at(self.near);
+                    state = piece.state(self.near)?;
+                    reader = None;
+                    blind = 0;
+                } else {
+                    let bits = reader.take().unwrap_or_else(|| {
+                        let mut bits = Bits::new(&self.stream[self.at / 8..]);
+                        bits.take((self.at % 8) as u32);
+                        bits
+                    });
+                    let from = rows.singles.len();
+                    blind += MARK;
+                    let count = blind.min(w - x).min(1 << 16);
+                    let stop = 32 * count as u32;
+                    let (bits, after, took) =
+                        olympus_codes(bits, state, stop, count, &mut rows.singles);
+                    rows.runs.push(Run {
+                        piece: None,
+                        from,
+                        count,
+                    });
+                    x += count;
+                    self.at += took as usize;
+                    state = after;
+                    reader = Some(bits);
+                }
+                if self.at / PIECE_BITS != k {
+                    self.near = 0;
+                }
+            }
+            if self.at > end {
+                return None;
+            }
+            rows.ends.push(rows.runs.len());
+        }
+        Some(rows)
+    }
+}
+
+impl Rows {
+    /// The differences of row `y`.
+    fn differences(&self, window: &Window, y: usize, line: &mut [i32]) {
+        let first = y.checked_sub(1).map_or(0, |y| self.ends[y]);
+        let (mut x, mut averages) = (0, [0; 2]);
+        for run in &self.runs[first..self.ends[y]] {
+            let units = run.piece.map_or(&self.singles, |k| &window.piece(k).units);
+            olympus_line(&units[run.from..][..run.count], line, x, &mut averages);
+            x += run.count;
+        }
+    }
 }
 
 /// The `w` x `h` 12-bit samples of an older Olympus raw (C5050Z, SP-series) stored as two
@@ -92,9 +502,30 @@ pub(crate) mod tests {
     }
 
     use super::*;
-    use crate::msb_lines::{Carry, olympus_predict as predict};
+    use crate::msb_lines::Carry;
     use googletest::prelude::*;
     use proptest::prelude::*;
+
+    /// The prediction for a sample from its same-colour neighbours (two away), a branch at a
+    /// time.
+    fn predict(left: Option<i32>, up: Option<i32>, corner: Option<i32>) -> i32 {
+        let (w, n, nw) = match (left, up, corner) {
+            (Some(w), Some(n), Some(nw)) => (w, n, nw),
+            (one, other, _) => return one.or(other).unwrap_or(0),
+        };
+        let (dw, dn) = ((w - nw).abs(), (n - nw).abs());
+        if (w < nw && nw < n) || (n < nw && nw < w) {
+            if dw > 32 || dn > 32 {
+                w + n - nw
+            } else {
+                (w + n) >> 1
+            }
+        } else if dw > dn {
+            w
+        } else {
+            n
+        }
+    }
 
     #[gtest]
     fn the_low_bit_count_is_the_fewest_that_hold_the_last_magnitude() {
@@ -213,6 +644,58 @@ pub(crate) mod tests {
         let mut bytes = encode(&[5; 16], 4, 4, PREAMBLES[0]);
         bytes[5] = 1;
         expect_that!(decode(&bytes, 4, 4), err(anything()));
+    }
+
+    #[rstest::rstest]
+    // Rows that cross pieces, and more pieces than are kept at once.
+    #[case::wide(3001, 130)]
+    #[case::tall(3001, 900)]
+    fn a_stream_read_in_pieces_is_the_one_read_through(#[case] w: usize, #[case] h: usize) {
+        // Noise, a flat patch and a step.
+        let mut seed = 1u32;
+        let samples: Vec<i32> = (0..w * h)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 24) as i32;
+                match (i % w, i / w) {
+                    (500..900, _) => 600,
+                    (2000.., 40..130) => 9000 + 9 * noise,
+                    _ => 500 + noise,
+                }
+            })
+            .collect();
+        let bytes = encode(&samples, w, h, PREAMBLES[0]);
+        let stream = &bytes[PREAMBLES[0].len()..];
+        let mut window = Window::default();
+        let all = window.blank(stream, 8 * stream.len());
+        window.add(all.into_iter().map(|(k, p)| p.read(stream, k)).collect());
+        let chain = |stream| Chain {
+            stream,
+            at: 0,
+            near: 0,
+        };
+        let rows = chain(stream).rows(&window, w, h, Rows::default()).unwrap();
+        // Much of it is read in pieces, or this would test the other reader.
+        assert!(rows.singles.len() < w * h * 3 / 4, "{}", rows.singles.len());
+        let mut line = vec![0; w];
+        let mut whole = vec![0; w * h];
+        assert!(olympus_lines(
+            &mut Bits::new(stream),
+            &mut whole,
+            w,
+            0,
+            h,
+            h
+        ));
+        for (y, want) in whole.chunks_exact(w).enumerate() {
+            rows.differences(&window, y, &mut line);
+            assert_eq!(line, want, "row {y}");
+        }
+        let want: Vec<u16> = samples.iter().map(|&v| v as u16).collect();
+        assert_eq!(on_every_core(stream, w, h).unwrap(), want);
+        // Cut short, it is left to the reader that judges how much is missing.
+        let cut = &stream[..stream.len() * 3 / 4];
+        assert!(on_every_core(cut, w, h).is_none());
     }
 
     #[gtest]

@@ -10,8 +10,11 @@
 //! table's code space with the likeliest category, so that damaged data still decodes.
 
 use crate::Result;
+use crate::chain_runs::{Far, Steps};
+use crate::chains::{self, Stored};
 use crate::huffman::Huffman;
-use crate::nikon_lines::{curve, samples};
+use crate::nikon_lines::{curve, row_from, samples};
+use rayon::prelude::*;
 
 /// Counts of codes of length 1..=16, and the symbols in code order: a JPEG category in
 /// the low nibble, and in the high one how many low bits the difference dropped.
@@ -102,6 +105,11 @@ pub(crate) fn decode(
         }
         Some(curve(&points.ok_or_else(bad)?).ok_or_else(bad)?)
     };
+    if (split == 0 || split >= h)
+        && let Some(out) = on_every_core(data, w, h, bits, &first, vpred, map.as_deref())
+    {
+        return Ok((out, false));
+    }
     // Proved in nikon_lines.rs: every write in the image, every curve lookup in the curve.
     let (out, good) = samples(
         data,
@@ -119,6 +127,56 @@ pub(crate) fn decode(
         return Err("Nikon RAW data is damaged from its first row".into());
     }
     Ok((out, good < h))
+}
+
+/// What [`samples`] reads of an undamaged stream that keeps to one table, its differences read
+/// on every core and its rows rebuilt from them; `None` for any other.
+fn on_every_core(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    bits: u32,
+    table: &Huffman,
+    mut up: [i32; 4],
+    map: Option<&[u16]>,
+) -> Option<Vec<u16>> {
+    let total = w.checked_mul(h).filter(|&n| n > 0)?;
+    let depth = 1 << bits;
+    let codes = Steps {
+        steps: vec![table.steps()],
+        far: Far::Nikon(table),
+    };
+    let n = w.min(2);
+    let mut out = vec![0u16; total];
+    let (mut left, mut next) = (&mut out[..], 0);
+    let whole = chains::rows(&codes, Stored::Plain(data), total, w, |count, diffs| {
+        // Each row's first two samples add up down the image, even rows and odd ones apart.
+        let mut starts = Vec::with_capacity(count);
+        for first in diffs.columns(count, w, n).chunks_exact(n) {
+            let mut start = [0u16; 2];
+            for (x, &d) in first.iter().enumerate() {
+                let v = &mut up[next % 2 * 2 + x];
+                *v += i32::from(d);
+                if !(0..depth).contains(v) {
+                    return None;
+                }
+                start[x] = *v as u16;
+            }
+            starts.push(start);
+            next += 1;
+        }
+        let rows = left.split_off_mut(..count * w)?;
+        rows.par_chunks_exact_mut(w)
+            .zip(starts)
+            .enumerate()
+            .all(|(y, (row, start))| {
+                diffs.copy(y * w, row);
+                row_from(row, start, depth, map)
+            })
+            .then_some(())
+    })?;
+    // Data that runs out before three quarters down is damaged.
+    (whole >= h * 3 / 4 * w).then_some(out)
 }
 
 #[cfg(test)]

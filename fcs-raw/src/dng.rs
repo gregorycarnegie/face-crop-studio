@@ -140,19 +140,30 @@ pub struct Black {
 impl Black {
     /// The black level of sample `s` at active-area row `row`, column `col`.
     pub fn at(&self, row: usize, col: usize, s: usize, cpp: usize) -> f32 {
+        self.base(row, col, s, cpp) + self.cols.get(col).copied().unwrap_or(0.0)
+    }
+
+    /// [`Black::at`] without the column's delta: columns [`Black::repeat`] apart share it.
+    pub(crate) fn base(&self, row: usize, col: usize, s: usize, cpp: usize) -> f32 {
         let (rr, rc) = self.repeat;
         let base = self.levels[((row % rr) * rc + col % rc) * cpp + s];
         base + self.rows.get(row).copied().unwrap_or(0.0)
-            + self.cols.get(col).copied().unwrap_or(0.0)
     }
 
-    /// [`Black::at`] along row `row`, a column to each of `out`, without a division each.
-    pub fn row(&self, row: usize, s: usize, cpp: usize, out: &mut [f32]) {
-        let (rr, rc) = self.repeat;
-        let levels = &self.levels[(row % rr) * rc * cpp..];
-        let down = self.rows.get(row).copied().unwrap_or(0.0);
-        for ((col, o), c) in out.iter_mut().enumerate().zip((0..rc).cycle()) {
-            *o = levels[c * cpp + s] + down + self.cols.get(col).copied().unwrap_or(0.0);
+    /// [`Black::at`] along row `row`, a column to each of `out` from `from` on, without a
+    /// division each.
+    pub(crate) fn row(&self, row: usize, from: usize, s: usize, cpp: usize, out: &mut [f32]) {
+        let mut done = self.repeat.1.min(out.len());
+        for (col, o) in out[..done].iter_mut().enumerate() {
+            *o = self.base(row, from + col, s, cpp);
+        }
+        while done < out.len() {
+            let more = done.min(out.len() - done);
+            out.copy_within(..more, done);
+            done += more;
+        }
+        for (o, across) in out.iter_mut().zip(self.cols.iter().skip(from)) {
+            *o += across;
         }
     }
 }
@@ -256,9 +267,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             .map(|&v| v.clamp(0.0, 65535.0) as u16)
             .collect();
         let last = last.clamp(0.0, 65535.0) as u16;
-        for v in &mut data {
-            *v = lut.get(*v as usize).copied().unwrap_or(last);
-        }
+        data.par_iter_mut()
+            .with_min_len(1 << 14)
+            .for_each(|v| *v = lut.get(*v as usize).copied().unwrap_or(last));
         // Without a WhiteLevel, white is the table's top, not the largest stored code.
         white_default = table.iter().copied().fold(0.0, f64::max) as f32;
     }
@@ -736,6 +747,8 @@ pub(crate) struct Layout {
     pub tile_w: usize,
     pub tile_h: usize,
     pub across: usize,
+    /// Rows of the image.
+    pub height: usize,
     pub offsets: Vec<f64>,
     pub counts: Vec<f64>,
 }
@@ -784,6 +797,7 @@ impl Layout {
             tile_w,
             tile_h,
             across,
+            height,
             offsets,
             counts,
         })
@@ -801,6 +815,42 @@ impl Layout {
         let rows = self.tile_h.min(height - y0);
         let cols = self.tile_w.min(width - x0) * cpp;
         (x0, y0, rows, cols)
+    }
+
+    /// Give `decode` each tile's number and its place in `data`, an image of rows of tiles
+    /// `cpp` samples to a pixel: the part of every row that it covers. They run on every core;
+    /// the first tile (in order) that fails gives the error.
+    pub(crate) fn each_tile(
+        &self,
+        data: &mut [u16],
+        cpp: usize,
+        decode: impl Fn(usize, &mut [&mut [u16]], &mut jpeg::Scratch) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let width = data.len() / self.height.max(1);
+        let bands: Vec<Vec<Vec<&mut [u16]>>> = data
+            .par_chunks_mut((self.tile_h * width).max(1))
+            .map(|band| {
+                let mut tiles: Vec<_> = (0..self.across)
+                    .map(|_| Vec::with_capacity(self.tile_h))
+                    .collect();
+                for row in band.chunks_mut(width) {
+                    for (tile, part) in tiles.iter_mut().zip(row.chunks_mut(self.tile_w * cpp)) {
+                        tile.push(part);
+                    }
+                }
+                tiles
+            })
+            .collect();
+        let tiles: Vec<_> = bands.into_iter().flatten().collect();
+        tiles
+            .into_par_iter()
+            .enumerate()
+            .map_init(jpeg::Scratch::default, |scratch, (t, mut lines)| {
+                decode(t, &mut lines, scratch)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect()
     }
 }
 
@@ -851,17 +901,46 @@ pub(crate) fn read_tiles(
         .checked_mul(height)
         .and_then(|p| p.checked_mul(cpp))
         .ok_or("DNG is too large")?;
-    let mut data = vec![0u16; total];
     let row_len = layout.tile_w * cpp;
-    // One tile: its decoded samples, their row stride, and where they go.
-    // A tile's samples, their row stride, and where they go: x, y, rows and columns.
-    type Decoded = (Vec<u16>, usize, (usize, usize, usize, usize));
-    let decode = |t: usize| -> Result<Decoded> {
+    let stored = |t: usize| -> Result<(usize, &[u8])> {
         let (start, len) = (layout.offsets[t] as usize, layout.counts[t] as usize);
         let tile = start
             .checked_add(len)
             .and_then(|end| tiff.bytes.get(start..end))
             .ok_or("DNG tile lies outside the file")?;
+        Ok((start, tile))
+    };
+    if compression == LOSSLESS_JPEG {
+        // A tile's lossless stream is its samples in row order, however the encoder split them
+        // into JPEG rows and components. A last strip may hold only the rows left in the image.
+        let expected = |rows: usize| row_len * rows..=row_len * layout.tile_h;
+        if layout.across == 1 && layout.tile_w == width && height <= layout.tile_h {
+            let mut data = jpeg::decode_lossless(stored(0)?.1, expected(height), dng_1_0)?;
+            data.truncate(total);
+            return Ok(data);
+        }
+        let mut data = vec![0u16; total];
+        layout.each_tile(&mut data, cpp, |t, lines, scratch| {
+            let tile = stored(t)?.1;
+            jpeg::lossless_runs(tile, expected(lines.len()), dng_1_0, scratch, |at, run| {
+                // To the end of the tile's row, then whole rows of it.
+                let (y, x) = (at / row_len, at % row_len);
+                let (first, rest) = run.split_at(run.len().min(row_len - x));
+                let rows = std::iter::once((x, first)).chain(rest.chunks(row_len).map(|r| (0, r)));
+                for ((x, row), line) in rows.zip(lines.iter_mut().skip(y)) {
+                    let n = row.len().min(line.len().saturating_sub(x));
+                    if n > 0 {
+                        line[x..][..n].copy_from_slice(&row[..n]);
+                    }
+                }
+            })
+        })?;
+        return Ok(data);
+    }
+    // A tile's samples, their row stride, and where they go: x, y, rows and columns.
+    type Decoded = (Vec<u16>, usize, (usize, usize, usize, usize));
+    let decode = |t: usize| -> Result<Decoded> {
+        let (_, tile) = stored(t)?;
         let (x0, y0, rows, cols) = layout.place(t, width, height, cpp);
         let (samples, src_stride) = match compression {
             UNCOMPRESSED | DEFLATE if let Some(predictor) = float => {
@@ -873,28 +952,6 @@ pub(crate) fn read_tiles(
                     little: tiff.little,
                 };
                 (floats.decode(tile, row_len, rows)?, row_len)
-            }
-            UNCOMPRESSED => {
-                // A count short of the rows, with the rows still in the file after it, is a
-                // miscounted strip (Hasselblad L2D-20c): read the rows.
-                let need = geometry::row_bytes(row_len, bits as usize)
-                    .and_then(|r| r.checked_mul(rows))
-                    .unwrap_or(0);
-                let tile = match tiff.bytes.get(start..start.saturating_add(need)) {
-                    Some(whole) if tile.len() < need => whole,
-                    _ => tile,
-                };
-                (unpack(tile, row_len, rows, bits, tiff.little)?, row_len)
-            }
-            LOSSLESS_JPEG => {
-                // A tile's lossless stream is its samples in row order, however the encoder
-                // split them into JPEG rows and components. A last strip may hold only the
-                // rows left in the image.
-                let full = row_len * layout.tile_h;
-                (
-                    jpeg::decode_lossless(tile, row_len * rows..=full, dng_1_0)?,
-                    row_len,
-                )
             }
             LOSSY_JPEG if photometric == LINEAR_RAW && cpp == 3 && bits == 8 => {
                 jpeg::decode_baseline(tile, layout.tile_w, layout.tile_h)?
@@ -915,12 +972,55 @@ pub(crate) fn read_tiles(
         };
         Ok((samples, src_stride, (x0, y0, rows, cols)))
     };
+    let plainly = compression == UNCOMPRESSED && float.is_none();
+    if !plainly && layout.across == 1 && layout.tile_w == width && height <= layout.tile_h {
+        // One tile, which is the image.
+        let (mut samples, stride, _) = decode(0)?;
+        if stride == width * cpp && samples.len() >= total {
+            samples.truncate(total);
+            return Ok(samples);
+        }
+        return Err("DNG tile decoded smaller than its declared size".into());
+    }
+    let mut data = vec![0u16; total];
+    // A band of uncompressed tiles goes straight into its rows of `data`, each row by itself.
+    let plain = |band: usize, out: &mut [u16]| -> Result<()> {
+        let row_bytes = geometry::row_bytes(row_len, bits as usize).ok_or("DNG row is too long")?;
+        let short = "uncompressed DNG tile is shorter than its rows";
+        let tiles = (band * layout.across..(band + 1) * layout.across)
+            .map(|t| {
+                let (start, tile) = stored(t)?;
+                let (x0, _, rows, cols) = layout.place(t, width, height, cpp);
+                let need = row_bytes.checked_mul(rows).ok_or(short)?;
+                // A count short of the rows, with the rows still in the file after it, is a
+                // miscounted strip (Hasselblad L2D-20c): read the rows.
+                let tile = match tiff.bytes.get(start..start.saturating_add(need)) {
+                    Some(whole) if tile.len() < need => whole,
+                    _ => tile,
+                };
+                Ok((tile.get(..need).ok_or(short)?, x0 * cpp, cols))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.par_chunks_mut(width * cpp)
+            .with_min_len(16)
+            .enumerate()
+            .try_for_each(|(y, line)| {
+                tiles.iter().try_for_each(|&(tile, x, cols)| {
+                    let row = &tile[y * row_bytes..][..row_bytes];
+                    unpack_row(row, bits, tiff.little, &mut line[x..][..cols])
+                })
+            })
+            .ok_or_else(|| short.into())
+    };
     // Each band of tile rows owns its rows of `data`; its tiles decode in parallel too. The
     // first error in tile order is the one reported, as when tiles decoded one by one.
     let band_len = (layout.tile_h * width * cpp).max(1);
     data.par_chunks_mut(band_len)
         .enumerate()
         .map(|(band, out)| -> Result<()> {
+            if plainly {
+                return plain(band, out);
+            }
             let tiles: Vec<_> = (band * layout.across..(band + 1) * layout.across)
                 .into_par_iter()
                 .map(decode)
@@ -1023,31 +1123,24 @@ impl FloatTile {
     }
 }
 
-/// `rows` uncompressed rows of `row_len` samples: bytes as they are, 16-bit words in the
-/// file's byte order, and other depths bit-packed most significant first.
-fn unpack(tile: &[u8], row_len: usize, rows: usize, bits: u32, little: bool) -> Result<Vec<u16>> {
-    let row_bytes = geometry::row_bytes(row_len, bits as usize).ok_or("DNG row is too long")?;
-    let short = "uncompressed DNG tile is shorter than its rows";
-    let bytes = row_bytes
-        .checked_mul(rows)
-        .and_then(|n| tile.get(..n))
-        .ok_or(short)?;
-    Ok(match bits {
-        8 => bytes.iter().map(|&b| u16::from(b)).collect(),
-        16 if little => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| u16::from_le_bytes(b))
-            .collect(),
-        16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| u16::from_be_bytes(b))
-            .collect(),
-        _ => packed::unpack(bytes, row_bytes, rows, row_len, bits).ok_or(short)?,
-    })
+/// The first samples of an uncompressed row: bytes as they are, 16-bit words in the file's
+/// byte order, and other depths bit-packed most significant first. `None` for a depth that
+/// is not 1 to 16 bits.
+fn unpack_row(row: &[u8], bits: u32, little: bool, out: &mut [u16]) -> Option<()> {
+    let words = row.as_chunks::<2>().0;
+    match bits {
+        8 => out.iter_mut().zip(row).for_each(|(v, &b)| *v = b.into()),
+        16 if little => out
+            .iter_mut()
+            .zip(words)
+            .for_each(|(v, &b)| *v = u16::from_le_bytes(b)),
+        16 => out
+            .iter_mut()
+            .zip(words)
+            .for_each(|(v, &b)| *v = u16::from_be_bytes(b)),
+        _ => return packed::unpack_row(row, bits, out).then_some(()),
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -1068,10 +1161,13 @@ mod tests {
         };
         for row in 0..4 {
             for s in 0..2 {
-                let mut out = [0.0; 7];
-                black.row(row, s, 2, &mut out);
-                let want: Vec<f32> = (0..7).map(|col| black.at(row, col, s, 2)).collect();
-                expect_that!(out.to_vec(), eq(&want), "row {row} sample {s}");
+                for from in 0..5 {
+                    let mut out = [0.0; 7];
+                    black.row(row, from, s, 2, &mut out);
+                    let columns = from..from + 7;
+                    let want: Vec<f32> = columns.map(|col| black.at(row, col, s, 2)).collect();
+                    expect_that!(out.to_vec(), eq(&want), "row {row} from {from} sample {s}");
+                }
             }
         }
     }

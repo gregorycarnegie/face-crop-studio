@@ -7,7 +7,7 @@
 
 use crate::camera::{self, Image};
 use crate::cr3_lines::Lines;
-use crate::cr3_wavelet;
+use crate::cr3_wavelet::Level;
 use crate::dng::DEFAULT_TONE_CURVE;
 use crate::fit;
 use crate::tiff::Tiff;
@@ -282,14 +282,13 @@ fn next_line<'b>(lines: &'b mut Lines, base: bool) -> Result<&'b [i32]> {
     Ok(&lines.cur[1..=lines.width])
 }
 
-/// A whole band, `width` x `height`, each coefficient multiplied by `scale(row, column)`,
-/// and how many of its lines decoded: on damage the rest are zero.
+/// A whole band, `width` x `height`, each row through `scale(row, coefficients)`, and how many of its lines decoded: on damage the rest are zero.
 fn band(
     data: &[u8],
     width: usize,
     height: usize,
     base: bool,
-    scale: impl Fn(usize, usize) -> i32,
+    scale: impl Fn(usize, &mut [i32]),
 ) -> (Vec<i32>, usize) {
     let mut out = Vec::with_capacity(width * height);
     let Some(mut lines) = Lines::new(data, width) else {
@@ -301,11 +300,8 @@ fn band(
             out.resize(width * height, 0);
             return (out, y);
         };
-        out.extend(
-            line.iter()
-                .enumerate()
-                .map(|(x, &v)| v.wrapping_mul(scale(y, x))),
-        );
+        out.extend_from_slice(line);
+        scale(y, &mut out[y * width..]);
     }
     (out, height)
 }
@@ -402,76 +398,120 @@ fn widths(w: usize, left: bool, right: bool) -> [(usize, usize, usize); LEVELS] 
     }
 }
 
-/// A tile plane's samples, `w` x `h`, from its subbands.
+/// A sample as the raw stores it, from its value about the middle.
+fn stored(v: i32) -> u16 {
+    v.saturating_add(8192).clamp(0, 16383) as u16
+}
+
+/// A lossless tile plane into its `rows`, and how many of them were good.
+fn lossless(data: &[u8], w: usize, rows: Vec<&mut [u16]>) -> usize {
+    let Some(mut lines) = Lines::new(data, w) else {
+        return 0;
+    };
+    let count = rows.len();
+    for (y, row) in rows.into_iter().enumerate() {
+        // Values are 14-bit samples less 8192: a line straying outside is where damage
+        // began, though the data runs out only later.
+        let Some(line) = next_line(&mut lines, true)
+            .ok()
+            // Every value looked at, damaged or not: eight at a time.
+            .filter(|line| {
+                line.iter()
+                    .fold(true, |ok, v| ok & (-8192..8192).contains(v))
+            })
+        else {
+            return y;
+        };
+        for (out, &v) in row.iter_mut().zip(line) {
+            *out = stored(v);
+        }
+    }
+    count
+}
+
+/// A tile plane into its `rows`, `w` wide, from its subbands, and how many of them are good.
 fn tile_plane(
     bands: &[Band],
     w: usize,
-    h: usize,
-    levels: usize,
+    rows: Vec<&mut [u16]>,
     (left, right): (bool, bool),
     steps: Option<&[Vec<i32>; LEVELS]>,
     qw: usize,
-) -> (Vec<i32>, usize) {
-    if levels == 0 {
-        // Lossless values are 14-bit samples less 8192: a line straying outside is where
-        // damage began, though the data runs out only later.
-        let (plane, good) = band(bands[0].data, w, h, true, |_, _| 1);
-        let good = plane
-            .chunks_exact(w)
-            .take(good)
-            .position(|line| line.iter().any(|v| !(-8192..8192).contains(v)))
-            .unwrap_or(good);
-        return (plane, good);
-    }
+) -> usize {
+    let h = rows.len();
     let geo = widths(w, left, right);
     let mut m = [h; LEVELS + 1];
     for l in 1..=LEVELS {
         m[l] = m[l - 1].div_ceil(2);
     }
     let extra = usize::from(left);
-    // The multiplier of a coefficient at (row, column) of a band at `level` (1 finest).
+    // Dequantise row `y` of a band at `level` (1 finest), its first `extra` the neighbour's.
     // shortcut: a right seam's extra columns take the last map column, not the last own
     // column's (section 7.3); they differ only for a two-tile v2 file, and none is known.
     let scale = |b: &Band, level: usize, extra: usize| {
         let Band {
             q, qbase, qmult, ..
         } = *b;
-        move |y: usize, x: usize| -> i32 {
+        let times = |part: &mut [i32], by: i32| {
+            part.iter_mut().for_each(|v| *v = v.wrapping_mul(by));
+        };
+        move |y: usize, row: &mut [i32]| {
             let Some(steps) = steps else {
-                return step(q);
+                return times(row, step(q));
             };
             let table = &steps[level - 1];
-            let rx = (x.saturating_sub(extra) >> (LEVELS - level)).min(qw - 1);
-            let s = table[y.min(table.len() / qw - 1) * qw + rx];
-            (i64::from(qbase) + ((i64::from(s) * i64::from(qmult)) >> 3)).clamp(1, 0x168000) as i32
+            let map = &table[y.min(table.len() / qw - 1) * qw..][..qw];
+            let by = |x: usize| {
+                let s = i64::from(map[x.min(qw - 1)]);
+                (i64::from(qbase) + ((s * i64::from(qmult)) >> 3)).clamp(1, 0x168000) as i32
+            };
+            let (neighbour, own) = row.split_at_mut(extra);
+            times(neighbour, by(0));
+            for (x, part) in own.chunks_mut(1 << (LEVELS - level)).enumerate() {
+                times(part, by(x));
+            }
         }
     };
+    // The bands are coded apart: LL, then each level's HL, LH and HH, coarsest first.
+    let mut parts = vec![(geo[LEVELS - 1].1, m[LEVELS], LEVELS, 0)];
+    for l in (1..=LEVELS).rev() {
+        let (hw, lw, _) = geo[l - 1];
+        let (top, bottom) = (m[l - 1].div_ceil(2), m[l - 1] / 2);
+        parts.extend([
+            (hw, top, l, extra),
+            (lw, bottom, l, 0),
+            (hw, bottom, l, extra),
+        ]);
+    }
+    let decoded: Vec<(Vec<i32>, usize)> = parts
+        .par_iter()
+        .zip(bands)
+        .enumerate()
+        .map(|(i, (&(width, rows, level, extra), b))| {
+            band(b.data, width, rows, i == 0, scale(b, level, extra))
+        })
+        .collect();
     // A damaged band of a transform spoils every row, so the plane is lost whole.
-    let mut whole = true;
-    let ll = band(
-        bands[0].data,
-        geo[LEVELS - 1].1,
-        m[LEVELS],
-        true,
-        scale(&bands[0], LEVELS, 0),
-    );
-    whole &= ll.1 == m[LEVELS];
-    let mut ll = ll.0;
+    if decoded.iter().zip(&parts).any(|(d, part)| d.1 < part.1) {
+        return 0;
+    }
+    let mut decoded = decoded.into_iter().map(|(band, _)| band);
+    let mut ll = decoded.next().unwrap_or_default();
     for l in (1..=LEVELS).rev() {
         let (hw, lw, ow) = geo[l - 1];
-        let b = &bands[1 + 3 * (LEVELS - l)..][..3];
-        let (top, bottom) = (m[l - 1].div_ceil(2), m[l - 1] / 2);
-        let hl = band(b[0].data, hw, top, false, scale(&b[0], l, extra));
-        let lh = band(b[1].data, lw, bottom, false, scale(&b[1], l, 0));
-        let hh = band(b[2].data, hw, bottom, false, scale(&b[2], l, extra));
-        whole &= hl.1 == top && lh.1 == bottom && hh.1 == bottom;
+        let [hl, lh, hh] = [(); 3].map(|()| decoded.next().unwrap_or_default());
         // widths() makes every level fit the next (seam_widths_fit_the_synthesis).
-        ll = match cr3_wavelet::level(&ll, &hl.0, &lh.0, &hh.0, lw, hw, left, ow, m[l - 1]) {
-            Some(v) => v,
-            None => return (vec![0; w * h], 0),
+        let bands = [&ll[..], &hl, &lh, &hh];
+        let Some(level) = Level::new(bands, (lw, hw), left, (ow, m[l - 1])) else {
+            return 0;
         };
+        if l == 1 {
+            level.store(rows, stored);
+            return h;
+        }
+        ll = level.samples();
     }
-    (ll, if whole { h } else { 0 })
+    0
 }
 
 /// Decode a CR3, refusing images over `max_pixels`.
@@ -511,14 +551,29 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         .collect();
     let previews = fit::Previews::new(&previews, &[], &DEFAULT_TONE_CURVE);
     // Every plane of every tile is coded apart: all decode in parallel, with the preview
-    // the colour is fitted to.
-    let (decoded, ()) = rayon::join(
+    // the colour is fitted to. A pair of image rows first holds a row of each plane of each
+    // tile, one after another.
+    let mut parts: Vec<Vec<Vec<&mut [u16]>>> = spans
+        .iter()
+        .map(|_| (0..4).map(|_| Vec::with_capacity(ph)).collect())
+        .collect();
+    for mut pair in data.chunks_exact_mut(2 * h.width) {
+        for (planes, &(_, tw)) in parts.iter_mut().zip(&spans) {
+            for plane in planes {
+                let (row, rest) = pair.split_at_mut(tw);
+                plane.push(row);
+                pair = rest;
+            }
+        }
+    }
+    let (good, ()) = rayon::join(
         || {
             tiles
                 .par_iter()
-                .zip(&spans)
+                .zip(parts)
                 .enumerate()
-                .map(|(t, (tile, &(_, tw)))| -> Result<Vec<(Vec<i32>, usize)>> {
+                .map(|(t, (tile, parts))| -> Result<usize> {
+                    let tw = spans[t].1;
                     let seams = (t > 0, t + 1 < tiles.len());
                     let qp = if h.v2 && h.levels > 0 {
                         let (map, qw, qh) = qp_map(tile.qp, tw, ph)?;
@@ -526,51 +581,54 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
                     } else {
                         None
                     };
-                    Ok(tile
-                        .planes
-                        .par_iter()
-                        .map(|bands| {
-                            tile_plane(
-                                bands,
-                                tw,
-                                ph,
-                                h.levels,
-                                seams,
-                                qp.as_ref().map(|(s, _)| s),
-                                qp.as_ref().map_or(1, |&(_, qw)| qw),
-                            )
-                        })
-                        .collect())
+                    let good = tile.planes.par_iter().zip(parts).map(|(bands, rows)| {
+                        if h.levels == 0 {
+                            return lossless(bands[0].data, tw, rows);
+                        }
+                        let (steps, qw) = qp.as_ref().map_or((None, 1), |(s, qw)| (Some(s), *qw));
+                        tile_plane(bands, tw, rows, seams, steps, qw)
+                    });
+                    Ok(good.min().unwrap_or(0))
                 })
                 .collect::<Vec<_>>()
         },
         || previews.prefetch(),
     );
-    // Whether damage cost any rows, and how far down the most whole tile reaches.
-    let (mut partial, mut reach) = (false, 0);
-    for (planes, &(x0, tw)) in decoded.into_iter().zip(&spans) {
-        let planes = planes?;
-        let mut rows = ph;
-        for (p, (samples, good)) in planes.iter().enumerate() {
-            rows = rows.min(*good);
-            let dy = (p >> 1) ^ usize::from(h.layout >> 1);
-            let dx = (p & 1) ^ usize::from(h.layout & 1);
-            for y in 0..ph {
-                let row = &mut data[(2 * y + dy) * h.width..][..h.width];
-                for (x, &v) in samples[y * tw..][..tw].iter().enumerate() {
-                    row[2 * (x0 + x) + dx] = v.saturating_add(8192).clamp(0, 16383) as u16;
+    let good = good.into_iter().collect::<Result<Vec<usize>>>()?;
+    // Each plane to its sites. Damage: a tile is zero from its first lost row, in every
+    // plane alike.
+    data.par_chunks_exact_mut(2 * h.width)
+        .enumerate()
+        .for_each_init(
+            || vec![0; 2 * h.width],
+            |planes, (y, pair)| {
+                planes.copy_from_slice(pair);
+                let (top, bottom) = pair.split_at_mut(h.width);
+                let mut planes = &planes[..];
+                for (&(x0, tw), &good) in spans.iter().zip(&good) {
+                    let (tile, rest) = planes.split_at(4 * tw);
+                    planes = rest;
+                    let rows = [&mut *top, &mut *bottom].map(|row| &mut row[2 * x0..][..2 * tw]);
+                    let (a, b) = tile.split_at(2 * tw);
+                    let halves = if h.layout & 2 == 0 { [a, b] } else { [b, a] };
+                    for (row, half) in rows.into_iter().zip(halves) {
+                        if y >= good {
+                            row.fill(0);
+                            continue;
+                        }
+                        let (a, b) = half.split_at(tw);
+                        let (a, b) = if h.layout & 1 == 0 { (a, b) } else { (b, a) };
+                        let sites = row.as_chunks_mut::<2>().0.iter_mut();
+                        sites
+                            .zip(a.iter().zip(b))
+                            .for_each(|(o, (&a, &b))| *o = [a, b]);
+                    }
                 }
-            }
-        }
-        // Damage: zero the tile from its first lost row, in every plane alike.
-        reach = reach.max(2 * rows);
-        if rows < ph {
-            partial = true;
-            for row in data[2 * rows * h.width..].chunks_exact_mut(h.width) {
-                row[2 * x0..2 * (x0 + tw)].fill(0);
-            }
-        }
-    }
+            },
+        );
+    // Whether damage cost any rows, and how far down the most whole tile reaches.
+    let partial = good.iter().any(|&rows| rows < ph);
+    let reach = 2 * good.iter().max().copied().unwrap_or(0);
     let mut cfa = [0u8; 4];
     for (p, colour) in [0u8, 1, 1, 2].into_iter().enumerate() {
         let dy = (p >> 1) ^ usize::from(h.layout >> 1);
@@ -625,7 +683,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::cr3_lines::{Bits, ESCAPE, ESCAPE_BITS, adapt, med, signed};
-    use crate::cr3_wavelet::{level, line};
+    use crate::cr3_wavelet::line;
     use googletest::prelude::*;
     use proptest::prelude::*;
     use rstest::rstest;
@@ -850,7 +908,7 @@ pub(crate) mod tests {
 
         #[test]
         fn two_d_synthesis_inverts_columns_then_rows(
-            (w, m, px) in (2usize..12, 2usize..12)
+            (w, m, px) in (2usize..12, 2usize..70)
                 .prop_flat_map(|(w, m)| (Just(w), Just(m), prop::collection::vec(-8192i32..8192, w * m)))
         ) {
             // Columns first: low rows then high rows.
@@ -868,19 +926,11 @@ pub(crate) mod tests {
                 high.push(h);
             }
             let top = m.div_ceil(2);
-            let flat = |v: &[Vec<i32>]| v.concat();
-            let out = level(
-                &flat(&low[..top]),
-                &flat(&high[..top]),
-                &flat(&low[top..]),
-                &flat(&high[top..]),
-                w.div_ceil(2),
-                w / 2,
-                false,
-                w,
-                m,
-            );
-            prop_assert_eq!(out, Some(px));
+            let bands = [&low[..top], &high[..top], &low[top..], &high[top..]]
+                .map(<[Vec<i32>]>::concat);
+            let bands = bands.each_ref().map(|b| &b[..]);
+            let level = Level::new(bands, (w.div_ceil(2), w / 2), false, (w, m)).unwrap();
+            prop_assert_eq!(level.samples(), px);
         }
     }
 
@@ -971,25 +1021,17 @@ pub(crate) mod tests {
     #[gtest]
     fn a_band_keeps_the_lines_before_its_data_runs_out() {
         let data = first_line(&[5, -3, 7]);
+        let double = |_, row: &mut [i32]| row.iter_mut().for_each(|v| *v *= 2);
+        expect_that!(band(&data, 3, 1, true, double), eq(&(vec![10, -6, 14], 1)));
         expect_that!(
-            band(&data, 3, 1, true, |_, _| 2),
-            eq(&(vec![10, -6, 14], 1))
-        );
-        expect_that!(
-            band(&data, 3, 2, true, |_, _| 2),
+            band(&data, 3, 2, true, double),
             eq(&(vec![10, -6, 14, 0, 0, 0], 1))
         );
-        expect_that!(band(&[], 3, 2, true, |_, _| 2), eq(&(vec![0; 6], 0)));
+        expect_that!(band(&[], 3, 2, true, double), eq(&(vec![0; 6], 0)));
         // A lossless value outside 14 bits is damage too, though the data has not run out.
         let plane = |values: &[i32]| {
-            let data = first_line(values);
-            let bands = [Band {
-                data: &data,
-                q: 0,
-                qbase: 0,
-                qmult: 0,
-            }];
-            tile_plane(&bands, values.len(), 1, 0, (false, false), None, 1).1
+            let (data, w) = (first_line(values), values.len());
+            lossless(&data, w, vec![&mut vec![0; w]])
         };
         // Steps small enough for the Rice parameter to keep up.
         let ramp = |last: i32| [3, 9, 27, 81, 243, 729, 2187, 6000, last];

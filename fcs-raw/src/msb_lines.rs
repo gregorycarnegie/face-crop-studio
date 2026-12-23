@@ -13,7 +13,7 @@
 )]
 
 use super::huffman::Huffman;
-use super::msb_bits::{Bits, difference};
+use super::msb_bits::{Bits, difference, steps};
 #[allow(unused_imports)]
 use vstd::bits::*;
 use vstd::prelude::*;
@@ -164,61 +164,27 @@ pub fn pentax_table(tag: &[u8], little: bool) -> (t: Option<Vec<(u8, u8)>>)
     Some(out)
 }
 
-/// Under `codes`, each 12-bit prefix whose code and difference bits both fit in it, packed as
-/// `(difference + 2048) * 16 + bits taken`; 0 where they do not fit.
-fn pentax_diffs(codes: &Vec<(u8, u8)>) -> (t: Vec<u16>)
-    requires
-        codes.len() == 4096,
+/// [`pentax`]'s row from its differences, given 16 bits each in `row`, and its first two
+/// sums, `left`.
+pub fn pentax_row(row: &mut [u16], left: [i32; 2])
     ensures
-        t.len() == 4096,
-        forall|i: int| 0 <= i < 4096 ==> #[trigger] t[i] == 0 || 1 <= t[i] % 16 <= 12,
+        final(row).len() == old(row).len(),
 {
-    let mut t: Vec<u16> = Vec::with_capacity(4096);
-    let mut i: usize = 0;
-    while i < 4096
+    let mut left = left;
+    let mut x: usize = 0;
+    while x < row.len()
         invariant
-            codes.len() == 4096,
-            i <= 4096,
-            t.len() == i,
-            forall|j: int| 0 <= j < i ==> #[trigger] t[j] == 0 || 1 <= t[j] % 16 <= 12,
-        decreases 4096 - i,
+            row.len() == old(row).len(),
+        decreases row.len() - x,
     {
-        let (l, m) = codes[i];
-        let len = l as u32;
-        let n = m as u32;
-        let mut e: u16 = 0;
-        if 1 <= len && len + n <= 12 {
-            let prefix = i as u32;
-            let d: i32 = if n == 0 {
-                0
-            } else {
-                assert(1 <= (1u32 << n) <= 2048 && 1 <= (1u32 << ((n - 1) as u32))
-                    && (1u32 << ((n - 1) as u32)) < (1u32 << n)) by (bit_vector)
-                    requires 1 <= n <= 11;
-                let mask = (1u32 << n) - 1;
-                let shift = 12 - len - n;
-                let v = (prefix >> shift) & mask;
-                assert(v <= mask) by (bit_vector)
-                    requires v == (prefix >> shift) & mask;
-                if v < (1u32 << (n - 1)) {
-                    v as i32 - (1u32 << n) as i32 + 1
-                } else {
-                    v as i32
-                }
-            };
-            let taken = len + n;
-            proof {
-                assert((d + 2048) * 16 + taken < 65536) by (nonlinear_arith)
-                    requires 1 <= taken <= 12, -2048 < d < 2048;
-            }
-            e = ((d + 2048) as u32 * 16 + taken) as u16;
-            assert(e % 16 == taken) by (nonlinear_arith)
-                requires e == (d + 2048) * 16 + taken, 1 <= taken <= 12, -2048 < d < 2048;
+        let c = x % 2;
+        if x >= 2 {
+            left[c] = left[c].wrapping_add((row[x] as i16) as i32);
         }
-        t.push(e);
-        i += 1;
+        let v = left[c];
+        row[x] = if v < 0 { 0 } else if v > 0xffff { 0xffff } else { v as u16 };
+        x += 1;
     }
-    t
 }
 
 /// Pentax's `w` x `h` samples under `codes`: each a difference from the sample two columns
@@ -233,7 +199,7 @@ pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Res
     let Some(total) = area(w, h) else {
         return Err(Fault::Size);
     };
-    let diffs = pentax_diffs(codes);
+    let table = steps(codes);
     let mut stream = Bits::new(data);
     let mut out: Vec<u16> = Vec::with_capacity(total);
     let mut up: [i32; 4] = [0, 0, 0, 0];
@@ -245,8 +211,7 @@ pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Res
             h <= usize::MAX / 4,
             codes.len() == 4096,
             forall|i: int| 0 <= i < 4096 ==> (#[trigger] codes[i]).0 <= 12 && codes[i].1 <= 15,
-            diffs.len() == 4096,
-            forall|i: int| 0 <= i < 4096 ==> #[trigger] diffs[i] == 0 || 1 <= diffs[i] % 16 <= 12,
+            super::msb_bits::steps_ok(table@),
             y <= h,
             out.len() == y * w,
         decreases h - y,
@@ -258,23 +223,17 @@ pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Res
                 stream.wf(),
                 codes.len() == 4096,
                 forall|i: int| 0 <= i < 4096 ==> (#[trigger] codes[i]).0 <= 12 && codes[i].1 <= 15,
-                diffs.len() == 4096,
-                forall|i: int| 0 <= i < 4096 ==> #[trigger] diffs[i] == 0 || 1 <= diffs[i] % 16 <= 12,
+                super::msb_bits::steps_ok(table@),
                 x <= w,
                 out.len() == y * w + x,
             decreases w - x,
         {
-            let window = stream.peek16();
-            proof {
-                assert((window >> 4u16) < 4096) by (bit_vector);
-            }
-            let prefix = (window >> 4u16) as usize;
-            let e = diffs[prefix];
-            let diff = if e != 0 {
-                stream.consume((e % 16) as u32);
-                (e / 16) as i32 - 2048
+            let diff = if let Some(d) = stream.difference(&table) {
+                d
             } else {
-                let (len, n) = codes[prefix];
+                let window = stream.peek16();
+                assert((window >> 4u16) < 4096) by (bit_vector);
+                let (len, n) = codes[(window >> 4u16) as usize];
                 if len == 0 {
                     return Err(Fault::Code);
                 }
@@ -323,6 +282,156 @@ pub struct Carry {
     pub small: i32,
 }
 
+/// How many low bits follow the unary part after `magnitude`, the last after `small` small
+/// ones.
+pub fn olympus_bits(magnitude: u32, small: i32) -> (n: u32)
+    ensures
+        2 <= n <= 16,
+{
+    // The fewest bits, from 2 + wide, that leave `m >> (n + wide)` zero, at most 16.
+    let wide: u32 = if small < 3 { 2 } else { 0 };
+    let m = magnitude & 0xffff;
+    let lz = m.leading_zeros();
+    proof {
+        vstd::std_specs::bits::axiom_u32_leading_zeros(m);
+    }
+    let used = 32 - lz;
+    let need = used.saturating_sub(wide);
+    if need > 16 { 16 } else if need < 2 + wide { 2 + wide } else { need }
+}
+
+/// The next sample's code of `n` low bits, its parts in one word: from the lowest its length
+/// in bits (5), the two low bits of the difference, whether it is negative, and its magnitude.
+#[inline(always)]
+pub fn olympus_unit(bits: &mut Bits, n: u32) -> (unit: u32)
+    requires
+        old(bits).wf(),
+        2 <= n <= 16,
+    ensures
+        final(bits).wf(),
+        final(bits).data == old(bits).data,
+        1 <= unit & 31,
+{
+    if bits.count < 32 {
+        bits.fill();
+    }
+    let head = ((bits.buf >> 32u64) as u32) >> 17u32;
+    let tail = head & 0xfff;
+    let lz = tail.leading_zeros();
+    proof {
+        assert(tail <= 0xfff) by (bit_vector)
+            requires tail == head & 0xfff;
+        vstd::std_specs::bits::axiom_u32_leading_zeros(tail);
+        assert(20 <= lz <= 32) by (bit_vector)
+            requires tail <= 0xfff, lz <= 32, tail == 0 <==> lz == 32,
+                lz < 32 ==> (tail >> sub(31u32, lz)) & 1u32 != 0u32;
+    }
+    let zeros = lz - 20;
+    let (used, high) = if zeros == 12 {
+        // The top 15 - n of the 16 - n bits after the head, of which there may be none.
+        (31 - n, (((bits.buf << 15u64) >> 33u64) as u32 as u64 >> ((16 + n) as u64)) as u32)
+    } else {
+        (zeros + 4, zeros)
+    };
+    let rest = bits.buf << (used as u64);
+    let low = (rest >> ((64 - n) as u64)) as u32;
+    let len = used + n;
+    bits.consume(len);
+    let unit = (high << n | low) << 8u32 | (head >> 12u32) << 5u32 | len;
+    proof {
+        assert(unit & 31 >= 1) by (bit_vector)
+            requires 1 <= len <= 31, unit == (high << n | low) << 8u32 | (head >> 12u32) << 5u32 | len;
+    }
+    unit
+}
+
+/// What the lengths of the codes to come depend on: the last magnitude of the next sample's
+/// colour and how many small ones came in a row, up to three; and the other colour's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lengths {
+    /// The next colour's last magnitude.
+    pub magnitude: u32,
+    /// Its small ones in a row.
+    pub small: i32,
+    /// The other colour's last magnitude.
+    pub other: u32,
+    /// Its small ones in a row.
+    pub other_small: i32,
+}
+
+/// The next `count` codes, or as many as begin before bit `stop` from here, onto `units`; the
+/// reader and the state after them and the bits they took. In and out by value, to stay in
+/// registers.
+pub fn olympus_codes<'a>(
+    bits: Bits<'a>,
+    state: Lengths,
+    stop: u32,
+    count: usize,
+    units: &mut Vec<u32>,
+) -> (r: (Bits<'a>, Lengths, u32))
+    requires
+        bits.wf(),
+        stop <= u32::MAX - 31,
+    ensures
+        r.0.wf(),
+        r.0.data == bits.data,
+        r.2 <= stop + 31,
+        stop > 0 && count > 0 ==> r.2 > 0,
+{
+    let ghost data = bits.data;
+    let mut bits = bits;
+    let (mut magnitude, mut small) = (state.magnitude, state.small);
+    let (mut other, mut other_small) = (state.other, state.other_small);
+    let mut at: u32 = 0;
+    let mut left = count;
+    while left > 0 && at < stop
+        invariant
+            bits.wf(),
+            bits.data == data,
+            left <= count,
+            left < count ==> at > 0,
+            stop <= u32::MAX - 31,
+            at <= stop + 31,
+        decreases left,
+    {
+        let unit = olympus_unit(&mut bits, olympus_bits(magnitude, small));
+        units.push(unit);
+        proof {
+            assert(unit & 31 <= 31) by (bit_vector);
+        }
+        at += unit & 31;
+        let last = unit >> 8u32;
+        let few = if last > 16 { 0 } else if small < 3 { small + 1 } else { 3 };
+        magnitude = other;
+        small = other_small;
+        other = last;
+        other_small = few;
+        left -= 1;
+    }
+    (bits, Lengths { magnitude, small, other, other_small }, at)
+}
+
+/// The differences of one row from its `units`, into `line`.
+pub fn olympus_line(units: &[u32], line: &mut [i32], from: usize, averages: &mut [i32; 2])
+    ensures
+        final(line).len() == old(line).len(),
+{
+    let mut i: usize = 0;
+    while i < units.len() && i < line.len() && from < line.len() - i
+        invariant
+            line.len() == old(line).len(),
+        decreases units.len() - i,
+    {
+        let unit = units[i];
+        let magnitude = (unit >> 8u32) as i32;
+        let average = averages[(from + i) % 2];
+        let diff = (if unit & 0x80 != 0 { !magnitude } else { magnitude }).wrapping_add(average);
+        averages[(from + i) % 2] = diff.wrapping_mul(3).wrapping_add(average) >> 5i32;
+        line[from + i] = diff << 2i32 | (unit >> 5u32 & 3) as i32;
+        i += 1;
+    }
+}
+
 impl Carry {
     /// No magnitude read yet.
     pub fn new() -> Self {
@@ -334,16 +443,7 @@ impl Carry {
         ensures
             2 <= n <= 16,
     {
-        // The fewest bits, from 2 + wide, that leave `m >> (n + wide)` zero, at most 16.
-        let wide: u32 = if self.small < 3 { 2 } else { 0 };
-        let m = (self.magnitude & 0xffff) as u32;
-        let lz = m.leading_zeros();
-        proof {
-            vstd::std_specs::bits::axiom_u32_leading_zeros(m);
-        }
-        let used = 32 - lz;
-        let need = used.saturating_sub(wide);
-        if need > 16 { 16 } else if need < 2 + wide { 2 + wide } else { need }
+        olympus_bits(self.magnitude as u32, self.small)
     }
 
     /// Records a magnitude and its sign; gives the difference it codes.
@@ -354,31 +454,6 @@ impl Carry {
         let more = if self.small < i32::MAX { self.small + 1 } else { self.small };
         self.small = if magnitude > 16 { 0 } else { more };
         diff
-    }
-}
-
-/// `|v|`, wrapping at the bottom as a release build's `abs` does.
-fn wrapping_abs(v: i32) -> i32 {
-    if v < 0 { 0i32.wrapping_sub(v) } else { v }
-}
-
-/// Olympus's prediction for a sample from its same-colour neighbours (two away).
-pub fn olympus_predict(left: Option<i32>, up: Option<i32>, corner: Option<i32>) -> i32 {
-    match (left, up, corner) {
-        (Some(w), Some(n), Some(nw)) => {
-            // Every candidate computed and one picked: the comparisons follow the image, so
-            // branches on them mispredict.
-            let dw = wrapping_abs(w.wrapping_sub(nw));
-            let dn = wrapping_abs(n.wrapping_sub(nw));
-            let between = ((w < nw) & (nw < n)) | ((n < nw) & (nw < w));
-            let steep = (dw > 32) | (dn > 32);
-            let across = if steep { w.wrapping_add(n).wrapping_sub(nw) } else { w.wrapping_add(n) >> 1i32 };
-            let along = if dw > dn { w } else { n };
-            if between { across } else { along }
-        },
-        (Some(w), None, _) => w,
-        (None, Some(n), _) => n,
-        _ => 0,
     }
 }
 
@@ -468,66 +543,6 @@ pub fn olympus_lines(
         k += 1;
     }
     true
-}
-
-/// Predicts rows `first..first + rows` of a `w`-wide Olympus image `out` from their
-/// differences in `lines`, each sample from its same-colour neighbours already in `out`.
-pub fn olympus_place(out: &mut Vec<i32>, lines: &Vec<i32>, w: usize, first: usize, rows: usize)
-    requires
-        w * (first + rows) <= old(out).len(),
-        first + rows <= usize::MAX,
-        lines.len() == w * rows,
-    ensures
-        final(out).len() == old(out).len(),
-{
-    let ghost total = out.len();
-    let mut k: usize = 0;
-    while k < rows
-        invariant
-            out.len() == total,
-            w * (first + rows) <= total,
-            first + rows <= usize::MAX,
-            lines.len() == w * rows,
-            k <= rows,
-        decreases rows - k,
-    {
-        let y = first + k;
-        proof {
-            assert(y * w + w <= w * (first + rows) && 0 <= y * w) by (nonlinear_arith)
-                requires y == first + k, k < rows;
-            lemma_row(k as int, w as int, rows as int, (w * rows) as int);
-        }
-        let row = y * w;
-        let base = k * w;
-        proof {
-            if y >= 2 {
-                assert(row >= 2 * w) by (nonlinear_arith)
-                    requires row == y * w, y >= 2;
-            }
-        }
-        // The sample two left, kept from the last time round rather than read back.
-        let mut lefts: [i32; 2] = [0, 0];
-        let mut x: usize = 0;
-        while x < w
-            invariant
-                out.len() == total,
-                lines.len() == w * rows,
-                base + w <= w * rows,
-                row + w <= total,
-                y >= 2 ==> row >= 2 * w,
-                x <= w,
-            decreases w - x,
-        {
-            let left = if x >= 2 { Some(lefts[x % 2]) } else { None };
-            let above = if y >= 2 { Some(out[row - 2 * w + x]) } else { None };
-            let corner = if y >= 2 && x >= 2 { Some(out[row - 2 * w + x - 2]) } else { None };
-            let v = olympus_predict(left, above, corner).wrapping_add(lines[base + x]);
-            out.set(row + x, v);
-            lefts[x % 2] = v;
-            x += 1;
-        }
-        k += 1;
-    }
 }
 
 // ---- Sony -----------------------------------------------------------------------------
@@ -732,6 +747,78 @@ pub fn panasonic_codes(table: &[u8]) -> (lut: Option<Vec<(u32, u32)>>)
         len -= 1;
     }
     Some(lut)
+}
+
+/// The codes of `lut` that 12 bits hold, by those bits: length and category, or a length of 0.
+pub fn panasonic_prefixes(lut: &Vec<(u32, u32)>) -> (codes: Vec<(u8, u8)>)
+    requires
+        lut.len() == 65536,
+    ensures
+        codes.len() == 4096,
+{
+    let mut codes: Vec<(u8, u8)> = Vec::with_capacity(4096);
+    while codes.len() < 4096
+        invariant
+            lut.len() == 65536,
+            codes.len() <= 4096,
+        decreases 4096 - codes.len(),
+    {
+        let (len, n) = lut[codes.len() * 16];
+        codes.push(if len <= 12 && n <= 16 { (len as u8, n as u8) } else { (0, 0) });
+    }
+    codes
+}
+
+/// [`panasonic_strips`]' pair of rows, a strip wide, from its differences, 16 bits each, column
+/// by column, top first; `wide` holds in turn those that are -32768 for being too wide. `up` is
+/// the row pair before's first two samples, its top row's, then its bottom's; returned as this
+/// pair's.
+pub fn panasonic_pair(
+    diffs: &[u16],
+    wide: &[i32],
+    up: [i32; 4],
+    top: &mut [u16],
+    bottom: &mut [u16],
+) -> (heads: [i32; 4])
+    ensures
+        final(top).len() == old(top).len(),
+        final(bottom).len() == old(bottom).len(),
+{
+    let mut pred = up;
+    let mut heads = up;
+    let mut w: usize = 0;
+    let mut x: usize = 0;
+    while x < top.len() && x < bottom.len() && diffs.len() / 2 > x
+        invariant
+            top.len() == old(top).len(),
+            bottom.len() == old(bottom).len(),
+            w <= wide.len(),
+        decreases top.len() - x,
+    {
+        let c = x % 2;
+        let mut a = (diffs[2 * x] as i16) as i32;
+        if a == -32768 && w < wide.len() {
+            a = wide[w];
+            w += 1;
+        }
+        let mut b = (diffs[2 * x + 1] as i16) as i32;
+        if b == -32768 && w < wide.len() {
+            b = wide[w];
+            w += 1;
+        }
+        let a = pred[c].wrapping_add(a);
+        let b = pred[c + 2].wrapping_add(b);
+        pred[c] = a;
+        pred[c + 2] = b;
+        top[x] = if a < 0 { 0 } else if a > 0xffff { 0xffff } else { a as u16 };
+        bottom[x] = if b < 0 { 0 } else if b > 0xffff { 0xffff } else { b as u16 };
+        if x < 2 {
+            heads[c] = top[x] as i32;
+            heads[c + 2] = bottom[x] as i32;
+        }
+        x += 1;
+    }
+    heads
 }
 
 /// Panasonic's format 8 strips, side by side: per strip its file offset, its length in bits

@@ -5,9 +5,12 @@
 //! from the file itself rather than from a table of cameras.
 
 use crate::color::{self, Matrix};
-use crate::{Raw, Rgb8};
+use crate::{Cfa, Raw, Rgb8, strips};
 use rayon::prelude::*;
 use std::sync::OnceLock;
+use wide::{f32x8, i32x8, u16x8};
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 
 /// Cells across and down the image that the fit compares.
 const GRID: (usize, usize) = (48, 32);
@@ -25,15 +28,15 @@ pub(crate) struct Fitted {
 
 /// The previews a raw's colour is fitted to: JPEG streams, the smallest of at least
 /// [`SMALL`] pixels across first as it decodes fastest, then uncompressed RGB thumbnails.
-/// Each is decoded and averaged at most once, however many readings of the raw's filter are
-/// fitted against it; the first JPEG can be decoded ahead, while the raw itself decodes.
+/// Each is decoded and averaged once, however many readings of the raw's filter are fitted
+/// against it; the first JPEG can be done ahead, while the raw itself decodes.
 pub(crate) struct Previews<'a> {
     jpegs: Vec<&'a [u8]>,
     thumbnails: &'a [Rgb8],
     /// The curve the image will be developed with, undone from a preview before fitting.
     tone: &'a [[f32; 2]],
-    decoded: Vec<OnceLock<Option<Rgb8>>>,
-    seen: Vec<OnceLock<Option<Seen>>>,
+    /// Each preview averaged for a raw that is taller than wide, and for one that is not.
+    seen: Vec<[OnceLock<Option<Seen>>; 2]>,
 }
 
 impl<'a> Previews<'a> {
@@ -45,9 +48,8 @@ impl<'a> Previews<'a> {
         sized.sort_by_key(|&(w, _)| (w < SMALL, if w < SMALL { usize::MAX - w } else { w }));
         let jpegs: Vec<&[u8]> = sized.into_iter().take(3).map(|(_, jpeg)| jpeg).collect();
         Self {
-            decoded: jpegs.iter().map(|_| OnceLock::new()).collect(),
             seen: (0..jpegs.len() + thumbnails.len())
-                .map(|_| OnceLock::new())
+                .map(|_| Default::default())
                 .collect(),
             jpegs,
             thumbnails,
@@ -56,41 +58,39 @@ impl<'a> Previews<'a> {
     }
 
     /// Decode the first JPEG that decodes, which a fit tries first, to have it ready when
-    /// the raw is.
+    /// the raw is, which is taken to be no taller than wide.
     pub(crate) fn prefetch(&self) {
-        (0..self.jpegs.len()).find(|&k| self.preview(k).is_some());
+        (0..self.jpegs.len()).find(|&k| self.seen(k, true).is_some());
     }
 
-    fn preview(&self, k: usize) -> Option<&Rgb8> {
-        let jpeg = self.jpegs.get(k)?;
-        self.decoded[k]
-            .get_or_init(|| decode_preview(jpeg))
+    fn seen(&self, k: usize, landscape: bool) -> Option<&Seen> {
+        let look = || {
+            let untone = inverse_tone(self.tone);
+            match k.checked_sub(self.jpegs.len()) {
+                None => seen_jpeg(self.jpegs[k], landscape, &untone),
+                Some(t) => Some(seen(&self.thumbnails[t], landscape, &untone)),
+            }
+        };
+        self.seen[k][usize::from(landscape)]
+            .get_or_init(look)
             .as_ref()
     }
 
-    /// Fit `raw`, in any reading of its filter, to the first preview that decodes and fits;
-    /// every reading must have the same crop. Returned with how far the fit is off, relative
+    /// Fit `raw`, in any reading of its filter, to the first preview that decodes and fits.
+    /// Returned with how far the fit is off, relative
     /// to the image's energy.
-    pub(crate) fn fit(&self, raw: &Raw) -> Option<(Fitted, f32)> {
+    /// `taken` keeps the raw's averages from one reading of its filter to the next.
+    pub(crate) fn fit(&self, raw: &Raw, taken: &mut Taken) -> Option<(Fitted, f32)> {
         if raw.cpp == 1 && raw.cfa.is_none() {
             return None;
         }
-        let crop = (raw.crop.2, raw.crop.3);
-        self.seen.iter().enumerate().find_map(|(k, cell)| {
-            let seen = cell.get_or_init(|| {
-                let untone = inverse_tone(self.tone);
-                let preview = match k.checked_sub(self.jpegs.len()) {
-                    None => self.preview(k)?,
-                    Some(t) => &self.thumbnails[t],
-                };
-                Some(seen(preview, crop, &untone))
-            });
-            let seen = seen.as_ref()?;
-            debug_assert_eq!(seen.crop, crop);
-            fit_seen(raw, seen)
-        })
+        let landscape = raw.crop.2 >= raw.crop.3;
+        (0..self.seen.len()).find_map(|k| fit_seen(raw, self.seen(k, landscape)?, taken))
     }
 }
+
+/// A raw's cells by the 2x2 filter it was read with and the area they cover.
+pub(crate) type Taken = Vec<(Option<[u8; 4]>, Area, Vec<Option<[f32; 3]>>)>;
 
 /// White balance by the grey world, for a file without a usable preview: the camera's
 /// channels are taken as sRGB, balanced so the image's mean is grey.
@@ -119,15 +119,17 @@ fn preview_width(jpeg: &[u8]) -> Option<usize> {
     decoder.dimensions().map(|(w, _)| w)
 }
 
-/// A preview JPEG decoded to RGB, or `None` when it does not decode.
-pub(crate) fn decode_preview(jpeg: &[u8]) -> Option<Rgb8> {
-    use zune_jpeg::JpegDecoder;
-    use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
-    let options = DecoderOptions::default()
+/// How previews are decoded.
+fn preview_options() -> DecoderOptions {
+    DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGB)
         .set_max_width(16_384)
-        .set_max_height(16_384);
-    let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(jpeg), options);
+        .set_max_height(16_384)
+}
+
+/// A preview JPEG decoded to RGB, or `None` when it does not decode.
+fn decode_preview(jpeg: &[u8]) -> Option<Rgb8> {
+    let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(jpeg), preview_options());
     decoder.decode_headers().ok()?;
     let (width, height) = decoder.dimensions()?;
     let pixels = decoder.decode().ok()?;
@@ -155,6 +157,96 @@ fn crop_area(raw: &Raw, aspect_w: usize, aspect_h: usize) -> Area {
     (x & !1, y & !1, w, h)
 }
 
+/// The places of a filter quad.
+const QUAD: [(usize, usize); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
+
+/// [`raw_cells`] where every quad of a cell has the colours and levels of its first: `gx` x `gy`
+/// cells of `cw` x `ch` from (`ax`, `ay`), a quad every `step`. Eight cells at a time, side by
+/// side, so that each still adds its samples up in turn.
+fn filter_cells(
+    raw: &Raw,
+    cfa: Cfa,
+    (x0, y0): (usize, usize),
+    (ax, ay, cw, ch): Area,
+    (gx, gy): (usize, usize),
+    step: usize,
+) -> Vec<Option<[f32; 3]>> {
+    let row_of_cells = |j: usize| {
+        let top = ay + j * ch;
+        let colours =
+            |i: usize| QUAD.map(|(dy, dx)| usize::from(cfa.at(top + dy, ax + i * cw + dx)));
+        let mut cells = vec![None; gx];
+        let mut left: Vec<usize> = (0..gx).collect();
+        while let Some(&first) = left.first() {
+            // Eight whose quads have the same colours, or fewer, the first again for the rest.
+            let quad = colours(first);
+            let mut lanes = [first; 8];
+            let alike = left.iter().copied().filter(|&i| colours(i) == quad);
+            for (lane, i) in lanes.iter_mut().zip(alike) {
+                *lane = i;
+            }
+            left.retain(|i| !lanes.contains(i));
+            let levels = QUAD.map(|(dy, dx)| {
+                let black = lanes.map(|i| raw.black.at(top + dy, ax + i * cw + dx, 0, 1));
+                let span = black.map(|black| (raw.white[0] - black).max(1.0));
+                (f32x8::from(black), f32x8::from(span))
+            });
+            let mut sum = [f32x8::ZERO; 3];
+            let mut count = [0u32; 3];
+            let (mut most, mut zeros) = (f32x8::ZERO, f32x8::ZERO);
+            let mut add = |k: usize, v: f32x8| {
+                let (black, span) = levels[k];
+                let under = v.simd_eq(f32x8::ZERO) & black.simd_gt(f32x8::ZERO);
+                zeros += under & f32x8::ONE;
+                let v = (v - black) / span;
+                most = most.max(v);
+                sum[quad[k]] += v;
+                count[quad[k]] += 1;
+            };
+            for y in (top..top + ch - 1).step_by(step) {
+                // Each cell's part of the quads' two rows.
+                let rows = [y, y + 1].map(|y| {
+                    lanes.map(|i| &raw.data[(y0 + y) * raw.width + x0 + ax + i * cw..][..cw])
+                });
+                let mut done = 0;
+                // Quads side by side: eight samples of a cell are one load, then turned.
+                while step == 2 && done + 8 <= cw {
+                    let turned = rows.map(|rows| {
+                        f32x8::transpose(rows.map(|row| {
+                            let eight = row[done..].first_chunk::<8>().expect("eight are left");
+                            i32x8::from_u16x8(u16x8::from(*eight)).round_float()
+                        }))
+                    });
+                    for x in [0, 2, 4, 6] {
+                        for (k, (dy, dx)) in QUAD.into_iter().enumerate() {
+                            add(k, turned[dy][x + dx]);
+                        }
+                    }
+                    done += 8;
+                }
+                for x in (done..cw - 1).step_by(step) {
+                    for (k, (dy, dx)) in QUAD.into_iter().enumerate() {
+                        add(k, f32x8::from(rows[dy].map(|row| f32::from(row[x + dx]))));
+                    }
+                }
+            }
+            let (most, zeros) = (most.to_array(), zeros.to_array());
+            let sum = sum.map(f32x8::to_array);
+            let sound = count.iter().all(|&n| n > 0);
+            let all = count.iter().sum::<u32>() as f32;
+            for (l, &i) in lanes.iter().enumerate() {
+                cells[i] = (sound && most[l] <= 0.95 && 2.0 * zeros[l] <= all)
+                    .then(|| [0, 1, 2].map(|c| sum[c][l] / count[c] as f32));
+            }
+        }
+        cells
+    };
+    (0..gy)
+        .into_par_iter()
+        .flat_map_iter(row_of_cells)
+        .collect()
+}
+
 /// Each cell's mean of every camera channel, black 0 and white 1; `None` for a cell that
 /// nears clipping, as clipped samples no longer measure colour, or that is mostly zeros under
 /// a black level above them: what a damaged file is filled with (a stray zero is a dead
@@ -172,13 +264,34 @@ fn raw_cells(
     // About a thousand filter quads a cell, on even rows and columns.
     let step = ((cw * ch / 4000) as f64).sqrt().max(1.0) as usize * 2;
     let cpp = raw.cpp;
-    // The sample, black 0 and white 1, and whether it is a zero under the black level.
-    let sample = |y: usize, x: usize, s: usize| -> (f32, bool) {
-        let v = raw.data[((y0 + y) * raw.width + x0 + x) * cpp + s];
+    // A place's black level and its span to white.
+    let levels = |y: usize, x: usize, s: usize| {
         let black = raw.black.at(y, x, s, cpp);
-        let level = (f32::from(v) - black) / (raw.white[s] - black).max(1.0);
-        (level, v == 0 && black > 0.0)
+        (black, (raw.white[s] - black).max(1.0))
     };
+    // The sample, black 0 and white 1, and whether it is a zero under the black level.
+    let sample = |y: usize, x: usize, s: usize, (black, span): (f32, f32)| -> (f32, bool) {
+        let v = raw.data[((y0 + y) * raw.width + x0 + x) * cpp + s];
+        ((f32::from(v) - black) / span, v == 0 && black > 0.0)
+    };
+    // Whether every quad of a cell has the same colours and levels.
+    let (rows, cols) = raw.black.repeat;
+    let (across, down) = raw.cfa.map_or((1, 1), |cfa| cfa.size());
+    let steady = raw.black.rows.is_empty()
+        && raw.black.cols.is_empty()
+        && [rows, cols, across, down]
+            .iter()
+            .all(|&n| step.is_multiple_of(n));
+    if let (Some(cfa), true) = (raw.cfa, steady) {
+        return Some(filter_cells(
+            raw,
+            cfa,
+            (x0, y0),
+            (ax, ay, cw, ch),
+            (gx, gy),
+            step,
+        ));
+    }
     // Cells are independent, and each sums in the same order on whichever thread takes it.
     let cells = (0..gx * gy)
         .into_par_iter()
@@ -198,12 +311,12 @@ fn raw_cells(
                     };
                     match raw.cfa {
                         Some(cfa) => {
-                            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                                let (yy, xx) = (y + dy, x + dx);
-                                add(usize::from(cfa.at(yy, xx)), sample(yy, xx, 0));
+                            for (dy, dx) in QUAD {
+                                let (y, x) = (y + dy, x + dx);
+                                add(usize::from(cfa.at(y, x)), sample(y, x, 0, levels(y, x, 0)));
                             }
                         }
-                        None => (0..3).for_each(|s| add(s, sample(y, x, s))),
+                        None => (0..3).for_each(|s| add(s, sample(y, x, s, levels(y, x, s)))),
                     }
                 }
             }
@@ -247,31 +360,78 @@ fn preview_cells(
     (gx, gy): (usize, usize),
     untone: &(impl Fn(f32) -> f32 + Sync),
 ) -> Vec<Option<[f32; 3]>> {
-    let linear: Vec<f32> = (0..=255u8)
-        .map(|v| srgb_decode(f32::from(v) / 255.0))
-        .collect();
-    (0..gx * gy)
+    let linear = linear();
+    (0..gy)
         .into_par_iter()
-        .map(|cell| {
-            let (i, j) = (cell % gx, cell / gx);
-            let (x0, x1) = (ax + i * aw / gx, ax + (i + 1) * aw / gx);
+        .flat_map_iter(|j| {
             let (y0, y1) = (ay + j * ah / gy, ay + (j + 1) * ah / gy);
-            let mut sum = [0.0f32; 3];
-            let mut clipped = 0usize;
+            let mut cells = Cells::default();
             for y in y0..y1 {
-                for px in p.pixels[(y * p.width + x0) * 3..(y * p.width + x1) * 3]
-                    .as_chunks::<3>()
-                    .0
-                {
-                    clipped += usize::from(px.iter().any(|&v| v >= 250));
-                    (0..3).for_each(|k| sum[k] += linear[usize::from(px[k])]);
-                }
+                cells.add(&p.pixels[(y * p.width + ax) * 3..][..aw * 3], gx, &linear);
             }
-            let n = ((x1 - x0) * (y1 - y0)).max(1);
-            let mean = sum.map(|s| s / n as f32);
-            (clipped * 20 < n && mean.iter().sum::<f32>() > 0.01).then(|| mean.map(untone))
+            cells.means(gx, aw, y1 - y0, untone)
         })
         .collect()
+}
+
+/// What a preview's levels stand for, linear.
+fn linear() -> [f32; 256] {
+    std::array::from_fn(|v| srgb_decode(v as f32 / 255.0))
+}
+
+/// A row of cells being averaged.
+#[derive(Default)]
+struct Cells {
+    /// Each cell's channels added up,
+    sums: Vec<[f32; 3]>,
+    /// and how many of its pixels near clipping.
+    clipped: Vec<usize>,
+}
+
+impl Cells {
+    /// Be `gx` cells, if not so already.
+    fn make(&mut self, gx: usize) {
+        self.sums.resize(gx, [0.0; 3]);
+        self.clipped.resize(gx, 0);
+    }
+
+    /// Take in a row of pixels, cut into `gx` cells.
+    fn add(&mut self, row: &[u8], gx: usize, linear: &[f32; 256]) {
+        self.make(gx);
+        let across = row.len() / 3;
+        let cells = self.sums.iter_mut().zip(&mut self.clipped);
+        for (i, (sum, clipped)) in cells.enumerate() {
+            let cell = &row[i * across / gx * 3..(i + 1) * across / gx * 3];
+            let ([mut r, mut g, mut b], mut near) = (*sum, 0);
+            for px in cell.as_chunks::<3>().0 {
+                near += usize::from(px[0].max(px[1]).max(px[2]) >= 250);
+                r += linear[usize::from(px[0])];
+                g += linear[usize::from(px[1])];
+                b += linear[usize::from(px[2])];
+            }
+            *sum = [r, g, b];
+            *clipped += near;
+        }
+    }
+
+    /// The means of the `gx` cells of rows `across` pixels long, `down` of them.
+    fn means(
+        mut self,
+        gx: usize,
+        across: usize,
+        down: usize,
+        untone: impl Fn(f32) -> f32,
+    ) -> Vec<Option<[f32; 3]>> {
+        self.make(gx);
+        let cells = self.sums.into_iter().zip(self.clipped).enumerate();
+        cells
+            .map(|(i, (sum, clipped))| {
+                let n = (((i + 1) * across / gx - i * across / gx) * down).max(1);
+                let mean = sum.map(|s| s / n as f32);
+                (clipped * 20 < n && mean.iter().sum::<f32>() > 0.01).then(|| mean.map(&untone))
+            })
+            .collect()
+    }
 }
 
 fn srgb_decode(v: f32) -> f32 {
@@ -301,40 +461,120 @@ fn inverse_tone(points: &[[f32; 2]]) -> impl Fn(f32) -> f32 + use<> {
 /// A preview averaged over the grid, read the way round the raw's crop allows: the turns
 /// to try, the shape of its picture, and its cells, `grid` across and down.
 struct Seen {
-    /// The crop's width and height, which decide the way round.
-    crop: (u32, u32),
     turns: &'static [u8],
     size: (usize, usize),
     grid: (usize, usize),
     cells: Vec<Option<[f32; 3]>>,
 }
 
-fn seen(preview: &Rgb8, (cw, ch): (u32, u32), untone: &(impl Fn(f32) -> f32 + Sync)) -> Seen {
-    let bars = trim_bars(preview);
-    let (_, _, pw, ph) = bars;
-    let (gx, gy) = GRID;
-    let landscape = |w: usize, h: usize| w >= h;
-    // Both turns of a pair see the preview the same shape, so they share its cells.
-    let (turns, size, grid): (&[u8], _, _) =
-        if landscape(pw, ph) == landscape(cw as usize, ch as usize) {
+impl Seen {
+    /// Of a picture of `size`, whose `cells` over a grid are asked for.
+    fn new(
+        (pw, ph): (usize, usize),
+        landscape: bool,
+        cells: impl FnOnce((usize, usize)) -> Vec<Option<[f32; 3]>>,
+    ) -> Self {
+        let (gx, gy) = GRID;
+        // Both turns of a pair see the preview the same shape, so they share its cells.
+        let (turns, size, grid): (&[u8], _, _) = if (pw >= ph) == landscape {
             (&[0, 2], (pw, ph), (gx, gy))
         } else {
             (&[1, 3], (ph, pw), (gy, gx))
         };
-    let cells = preview_cells(preview, bars, grid, untone);
-    Seen {
-        crop: (cw, ch),
-        turns,
-        size,
-        grid,
-        cells,
+        Self {
+            turns,
+            size,
+            grid,
+            cells: cells(grid),
+        }
     }
 }
 
+fn seen(preview: &Rgb8, landscape: bool, untone: &(impl Fn(f32) -> f32 + Sync)) -> Seen {
+    let bars = trim_bars(preview);
+    Seen::new((bars.2, bars.3), landscape, |grid| {
+        preview_cells(preview, bars, grid, untone)
+    })
+}
+
+/// [`seen`] of a preview JPEG. A large one is averaged a few rows at a time as they decode, while
+/// they are in the cache: its pixels are never all in memory.
+fn seen_jpeg(jpeg: &[u8], landscape: bool, untone: &(impl Fn(f32) -> f32 + Sync)) -> Option<Seen> {
+    seen_in_bands(jpeg, landscape, untone)
+        .or_else(|| Some(seen(&decode_preview(jpeg)?, landscape, untone)))
+}
+
+/// [`seen_jpeg`] for one of which [`strips`] can make bands, and that has no bars to trim.
+fn seen_in_bands(
+    jpeg: &[u8],
+    landscape: bool,
+    untone: &(impl Fn(f32) -> f32 + Sync),
+) -> Option<Seen> {
+    /// A row of cells, and whether the edges the band has are dark: left, right, top, bottom.
+    #[derive(Default)]
+    struct Band(Cells, Option<[bool; 4]>);
+
+    let options = preview_options();
+    let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(jpeg), options);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    let linear = linear();
+    let mut edges = [true, true, false, false];
+    let mut all = Some(());
+    let seen = Seen::new((w, h), landscape, |(gx, gy)| {
+        let cuts: Vec<usize> = (0..=gy).map(|j| j * h / gy).collect();
+        let bands = strips::bands(jpeg, options, &cuts, |band: &mut Band, y, rows| {
+            let edges = band.1.get_or_insert([true, true, false, false]);
+            let dark = |px: &[u8]| px.iter().all(|&v| v <= 8);
+            for (y, row) in (y..).zip(rows.chunks_exact(w * 3)) {
+                band.0.add(row, gx, &linear);
+                edges[0] &= dark(&row[..3]);
+                edges[1] &= dark(&row[w * 3 - 3..]);
+                edges[2] |= y == 0 && dark(row);
+                edges[3] |= y == h - 1 && dark(row);
+            }
+        });
+        let Some(bands) = bands else {
+            all = None;
+            return Vec::new();
+        };
+        let cells = bands
+            .into_iter()
+            .zip(cuts.windows(2))
+            .flat_map(|(band, cut)| {
+                if let Some([left, right, top, bottom]) = band.1 {
+                    edges[0] &= left;
+                    edges[1] &= right;
+                    edges[2] |= top;
+                    edges[3] |= bottom;
+                }
+                band.0.means(gx, w, cut[1] - cut[0], untone)
+            });
+        cells.collect()
+    });
+    all.filter(|()| edges == [false; 4]).map(|()| seen)
+}
+
 /// Fit to one averaged preview, trying each turn its shape allows.
-fn fit_seen(raw: &Raw, seen: &Seen) -> Option<(Fitted, f32)> {
+fn fit_seen(raw: &Raw, seen: &Seen, taken: &mut Taken) -> Option<(Fitted, f32)> {
     let (gx, gy) = GRID;
-    let cells = raw_cells(raw, crop_area(raw, seen.size.0, seen.size.1), GRID)?;
+    let area = crop_area(raw, seen.size.0, seen.size.1);
+    let filter = raw.cfa.and_then(|cfa| cfa.as_bayer());
+    let swapped = filter.map(|f| f.map(|c| 2 - c));
+    let known = |f| taken.iter().position(|(by, of, _)| (*by, *of) == (f, area));
+    // The same filter with red and blue the other way round has the same cells but for that.
+    let (at, swap) = match (known(filter), known(swapped)) {
+        (Some(at), _) => (at, false),
+        (None, Some(at)) => (at, true),
+        (None, None) => {
+            taken.push((filter, area, raw_cells(raw, area, GRID)?));
+            (taken.len() - 1, false)
+        }
+    };
+    let cell = |k: usize| {
+        let [r, g, b] = taken[at].2[k]?;
+        Some(if swap { [b, g, r] } else { [r, g, b] })
+    };
     seen.turns
         .iter()
         .filter_map(|&turn| {
@@ -347,7 +587,7 @@ fn fit_seen(raw: &Raw, seen: &Seen) -> Option<(Fitted, f32)> {
                         2 => (gx - 1 - i, gy - 1 - j),
                         _ => (j, gx - 1 - i),
                     };
-                    Some((cells[j * gx + i]?, seen.cells[pj * seen.grid.0 + pi]?))
+                    Some((cell(j * gx + i)?, seen.cells[pj * seen.grid.0 + pi]?))
                 })
                 .collect();
             solve(&pairs, if raw.cpp == 3 { LEAN_FULL_COLOUR } else { LEAN })
@@ -496,7 +736,7 @@ mod tests {
             height,
             cpp: 1,
             data,
-            cfa: Some(crate::Cfa::bayer(cfa)),
+            cfa: Some(Cfa::bayer(cfa)),
             active_area: (0, 0, width as u32, height as u32),
             crop: (0, 0, width as u32, height as u32),
             black: Black {
@@ -574,8 +814,12 @@ mod tests {
         let preview = render(&raw, scene, &CAMERA, turn);
         // Recovered to within what leaning on the prior costs on this scene's colours.
         let (m, residual) = {
-            let (fitted, _) =
-                fit_seen(&raw, &seen(&preview, (raw.crop.2, raw.crop.3), &|v| v)).unwrap();
+            let (fitted, _) = fit_seen(
+                &raw,
+                &seen(&preview, raw.crop.2 >= raw.crop.3, &|v| v),
+                &mut Vec::new(),
+            )
+            .unwrap();
             let to_srgb = color::srgb_from_camera(Some(&fitted.xyz_to_cam));
             // What develop does: balance by the neutral, lift by the exposure, then the matrix.
             let top = fitted.neutral.iter().copied().fold(0.0, f32::max);
@@ -593,6 +837,21 @@ mod tests {
     }
 
     #[gtest]
+    fn averages_kept_from_other_readings_of_the_filter_fit_the_same() {
+        let mut raw = mosaic(384, 256, scene);
+        raw.black.repeat = (2, 2);
+        raw.black.levels = vec![0.0, 3.0, 5.0, 7.0];
+        let seen = seen(&render(&raw, scene, &CAMERA, 0), true, &|v| v);
+        let mut taken = Vec::new();
+        for filter in [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]] {
+            raw.cfa = Some(Cfa::bayer(filter));
+            let afresh = fit_seen(&raw, &seen, &mut Vec::new());
+            expect_that!(fit_seen(&raw, &seen, &mut taken), eq(afresh));
+        }
+        expect_that!(taken, len(eq(2)));
+    }
+
+    #[gtest]
     fn a_grey_scene_keeps_the_prior_and_balances_it() {
         // Greys at many levels under a warm light: nothing to fit colour from but the gains.
         let cam = |i: usize, j: usize| {
@@ -601,7 +860,12 @@ mod tests {
         };
         let raw = mosaic(384, 256, cam);
         let grey = render(&raw, cam, &color::diag([2.0, 1.0, 1.25]), 0);
-        let (fitted, _) = fit_seen(&raw, &seen(&grey, (raw.crop.2, raw.crop.3), &|v| v)).unwrap();
+        let (fitted, _) = fit_seen(
+            &raw,
+            &seen(&grey, raw.crop.2 >= raw.crop.3, &|v| v),
+            &mut Vec::new(),
+        )
+        .unwrap();
         let to_srgb = color::srgb_from_camera(Some(&fitted.xyz_to_cam));
         for (row, prior) in to_srgb.iter().zip(PRIOR) {
             for (got, want) in row.iter().zip(prior) {

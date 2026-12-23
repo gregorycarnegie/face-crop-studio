@@ -1,7 +1,9 @@
 //! Colour: 3x3 matrices, chromaticity and colour temperature, Bradford adaptation, camera to
 //! sRGB, and the sRGB transfer curve.
 
-use wide::{f32x4, f32x8, i32x8};
+use rayon::prelude::*;
+use std::sync::LazyLock;
+use wide::{f32x8, i32x8};
 
 /// A 3x3 matrix, row by row.
 pub type Matrix = [[f32; 3]; 3];
@@ -169,11 +171,11 @@ pub fn xyz_to_cam_for(to_srgb: &Matrix) -> Option<Matrix> {
 pub const CURVE_SIZE: usize = 1 << 14;
 
 /// The sRGB transfer curve from linear [0, 1], sampled at [`CURVE_SIZE`] points.
-pub fn srgb_curve() -> Vec<u8> {
-    (0..CURVE_SIZE)
-        .map(|i| (srgb_encode(i as f32 / (CURVE_SIZE - 1) as f32) * 255.0 + 0.5) as u8)
-        .collect()
-}
+pub static SRGB_CURVE: LazyLock<Box<[u8; CURVE_SIZE]>> = LazyLock::new(|| {
+    Box::new(std::array::from_fn(|i| {
+        (srgb_encode(i as f32 / (CURVE_SIZE - 1) as f32) * 255.0 + 0.5) as u8
+    }))
+});
 
 /// The sRGB transfer function, linear [0, 1] to encoded [0, 1].
 fn srgb_encode(v: f32) -> f32 {
@@ -338,78 +340,76 @@ pub struct Lattice {
 
 impl Lattice {
     /// `f` sampled over the lattice.
-    pub fn new(f: impl Fn([f32; 3]) -> [f32; 3]) -> Self {
+    pub fn new(f: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Self {
         let at = |i: usize| {
             let x = i as f32 / (LATTICE - 1) as f32;
             x * x
         };
-        let mut table = Vec::with_capacity(LATTICE * LATTICE * LATTICE);
-        for r in 0..LATTICE {
-            for g in 0..LATTICE {
-                for b in 0..LATTICE {
-                    let [r, g, b] = f([at(r), at(g), at(b)]);
-                    table.push([r, g, b, 0.0]);
-                }
+        let mut table = vec![[0.0; 4]; LATTICE * LATTICE * LATTICE];
+        let lines = table.par_chunks_exact_mut(LATTICE).enumerate();
+        lines.for_each(|(i, line)| {
+            let (r, g) = (at(i / LATTICE), at(i % LATTICE));
+            for (b, point) in line.iter_mut().enumerate() {
+                let [r, g, b] = f([r, g, at(b)]);
+                *point = [r, g, b, 0.0];
             }
-        }
+        });
         Self { table }
     }
 
     /// The transform at `rgb`, each channel held to [0, 1].
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let p = rgb.map(|c| c.clamp(0.0, 1.0).sqrt() * (LATTICE - 1) as f32);
-        let i = p.map(|x| (x as usize).min(LATTICE - 2));
-        let f: [f32; 3] = std::array::from_fn(|k| p[k] - i[k] as f32);
-        const L: usize = LATTICE;
-        const L2: usize = LATTICE * LATTICE;
-        let base = (i[0] * L + i[1]) * L + i[2];
-        // The eight corners lie within one span of the table: one bounds check.
-        let t = &self.table[base..base + L2 + L + 2];
-        let t = |k: usize| [t[k][0], t[k][1], t[k][2]];
-        let lerp = |a: [f32; 3], b: [f32; 3], f: f32| -> [f32; 3] {
-            std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
-        };
-        // Along blue, then green, then red.
-        let g0 = lerp(lerp(t(0), t(1), f[2]), lerp(t(L), t(L + 1), f[2]), f[1]);
-        let g1 = lerp(
-            lerp(t(L2), t(L2 + 1), f[2]),
-            lerp(t(L2 + L), t(L2 + L + 1), f[2]),
-            f[1],
-        );
-        lerp(g0, g1, f[0])
+        self.apply8(rgb.map(f32x8::splat)).map(|v| v.to_array()[0])
     }
 
-    /// [`Lattice::apply`] to eight colours at once, to the bit: the arithmetic runs eight
-    /// wide, the corners are fetched lane by lane.
+    /// [`Lattice::apply`] to eight colours at once.
+    #[inline(always)]
     pub fn apply8(&self, rgb: [f32x8; 3]) -> [f32x8; 3] {
+        let p = rgb.map(|c| clamp8(c, 0.0, 1.0).sqrt() * f32x8::splat((LATTICE - 1) as f32));
+        // NaN truncates to 0, as `as usize` takes it.
+        let i = p.map(|x| x.trunc_int().min(i32x8::splat(LATTICE as i32 - 2)));
+        let f = [0, 1, 2].map(|k| (p[k] - i[k].round_float()).to_array());
+        let side = i32x8::splat(LATTICE as i32);
+        let base = ((i[0] * side + i[1]) * side + i[2]).to_array();
+        let a = self.between::<0>(&base, &f);
+        let b = self.between::<1>(&base, &f);
+        let c = self.between::<2>(&base, &f);
+        let d = self.between::<3>(&base, &f);
+        // From four colours to a half to a channel to a vector.
+        let channel = |k: usize| {
+            let j = k + 4;
+            f32x8::from([a[k], b[k], c[k], d[k], a[j], b[j], c[j], d[j]])
+        };
+        [channel(0), channel(1), channel(2)]
+    }
+
+    /// Colours `A` and `A + 4` of eight, each padded to four: those from the entries `base` on,
+    /// `f` of the way to the next points.
+    #[inline(always)]
+    fn between<const A: usize>(&self, base: &[i32; 8], f: &[[f32; 8]; 3]) -> [f32; 8] {
         const L: usize = LATTICE;
         const L2: usize = LATTICE * LATTICE;
-        let p = rgb.map(|c| clamp8(c, 0.0, 1.0).sqrt() * f32x8::splat((L - 1) as f32));
-        // NaN truncates to 0, as `as usize` takes it.
-        let i = p.map(|x| x.trunc_int().min(i32x8::splat(L as i32 - 2)));
-        let f: [f32x8; 3] = std::array::from_fn(|k| p[k] - i[k].round_float());
-        let base =
-            ((i[0] * i32x8::splat(L as i32) + i[1]) * i32x8::splat(L as i32) + i[2]).to_array();
-        let f = f.map(f32x8::to_array);
-        let mut out = [[0.0f32; 8]; 3];
-        // Lane by lane, the three channels four wide (the fourth is padding).
-        for (lane, &b) in base.iter().enumerate() {
-            let t = &self.table[b as usize..b as usize + L2 + L + 2];
-            let c = |k: usize| f32x4::from(t[k]);
-            let [f0, f1, f2] = [0, 1, 2].map(|k| f32x4::splat(f[k][lane]));
-            let lerp = |a: f32x4, b: f32x4, f: f32x4| a + (b - a) * f;
-            let g0 = lerp(lerp(c(0), c(1), f2), lerp(c(L), c(L + 1), f2), f1);
-            let g1 = lerp(
-                lerp(c(L2), c(L2 + 1), f2),
-                lerp(c(L2 + L), c(L2 + L + 1), f2),
-                f1,
-            );
-            let v = lerp(g0, g1, f0).to_array();
-            for k in 0..3 {
-                out[k][lane] = v[k];
-            }
-        }
-        out.map(f32x8::from)
+        // The eight corners lie within one span of the table: one bounds check a colour.
+        let t = &self.table[base[A] as usize..][..L2 + L + 2];
+        let u = &self.table[base[A + 4] as usize..][..L2 + L + 2];
+        let c = |k: usize| {
+            let ([a, b, c, d], [e, f, g, h]) = (t[k], u[k]);
+            f32x8::from([a, b, c, d, e, f, g, h])
+        };
+        let past = |k: usize| {
+            let (a, b) = (f[k][A], f[k][A + 4]);
+            f32x8::from([a, a, a, a, b, b, b, b])
+        };
+        let (f0, f1, f2) = (past(0), past(1), past(2));
+        let lerp = |a: f32x8, b: f32x8, f: f32x8| a + (b - a) * f;
+        // Along blue, then green, then red.
+        let g0 = lerp(lerp(c(0), c(1), f2), lerp(c(L), c(L + 1), f2), f1);
+        let g1 = lerp(
+            lerp(c(L2), c(L2 + 1), f2),
+            lerp(c(L2 + L), c(L2 + L + 1), f2),
+            f1,
+        );
+        lerp(g0, g1, f0).to_array()
     }
 }
 
@@ -457,7 +457,6 @@ mod tests {
     use googletest::prelude::*;
     use proptest::prelude::*;
     use rstest::rstest;
-    use std::sync::LazyLock;
 
     fn close(a: &Matrix, b: &Matrix) -> bool {
         a.iter()
@@ -798,7 +797,7 @@ mod tests {
 
     #[gtest]
     fn curve_hits_both_ends_and_rises() {
-        let curve = srgb_curve();
+        let curve = &SRGB_CURVE;
         expect_that!(curve[0], eq(0));
         expect_that!(curve[CURVE_SIZE - 1], eq(255));
         expect_that!(curve.windows(2).all(|w| w[0] <= w[1]), eq(true));

@@ -3,7 +3,8 @@
 
 use crate::{Raw, Result, color, demosaic, opcodes};
 use rayon::prelude::*;
-use wide::f32x8;
+use std::ops::Range;
+use wide::{f32x8, f64x4, i32x8, u16x8};
 
 /// An 8-bit sRGB image, interleaved RGB, row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,94 +32,91 @@ impl Raw {
         }
         let lift = self.exposure.exp2();
         let mul = balance(self.neutral);
-        // The active area's samples, linear, balanced and clipped at white so highlights
-        // that clipped in one channel stay neutral instead of turning magenta, then exposed
-        // at BaselineExposure.
-        let level = |y: usize, x: usize, s: usize, gain: f32| -> f32 {
-            let v = f32::from(self.data[((ay + y) * self.width + ax + x) * cpp + s]);
-            let black = self.black.at(y, x, s, cpp);
-            let range = (self.white[s] - black).max(1.0);
-            exposed(((v - black) / range * gain).clamp(0.0, 1.0), lift)
-        };
-        // `per_row` samples of each of the area's rows, row `y` as `fill` gives it.
-        let rows = |per_row: usize, fill: &(dyn Fn(usize, &mut [f32]) + Sync)| {
-            let mut out = vec![0.0f32; per_row * ah];
-            out.par_chunks_exact_mut(per_row.max(1))
-                .enumerate()
-                .for_each(|(y, row)| fill(y, row));
-            out
-        };
-        // Row `y` of the mosaic, sample by sample as `level` gives it, eight at a time: the
-        // row's black levels go into `out` first, then each becomes its sample's level.
-        let mosaic = |y: usize, out: &mut [f32]| {
-            let Some(cfa) = self.cfa else {
-                out.fill(0.0);
-                return;
-            };
-            self.black.row(y, 0, cpp, out);
-            let (cw, _) = cfa.size();
-            let gains: Vec<f32> = (0..cw).map(|x| mul[usize::from(cfa.at(y, x))]).collect();
-            let mut g = 0;
-            let mut gain = || {
-                let v = gains[g];
-                g = if g + 1 == cw { 0 } else { g + 1 };
-                v
-            };
-            let src = &self.data[((ay + y) * self.width + ax) * cpp..];
-            let white = self.white[0];
+        // Sample `s` of each pixel at columns `xs` of the active area's row `y`, linear, balanced
+        // by `gains` (which repeat along the row) and clipped at white so highlights that clipped in one channel
+        // stay neutral instead of turning magenta, then exposed at BaselineExposure.
+        let levels = |y: usize, xs: Range<usize>, s: usize, gains: &[f32], out: &mut [f32]| {
+            // The row's black levels go into `out` first, then each becomes its sample's level.
+            self.black.row(y, xs.start, s, cpp, out);
+            let eights: Vec<f32x8> = (0..gains.len())
+                .map(|k| {
+                    let gain = |l| gains[(xs.start + k * 8 + l) % gains.len()];
+                    f32x8::from(std::array::from_fn::<f32, 8, _>(gain))
+                })
+                .collect();
+            let src =
+                &self.data[((ay + y) * self.width + ax) * cpp..][..aw * cpp][xs.start * cpp..];
+            let white = self.white[s];
             let (outs, rest) = out.as_chunks_mut::<8>();
-            let mut x = 0;
-            for o in outs {
-                let v = std::array::from_fn::<f32, 8, _>(|l| f32::from(src[(x + l) * cpp]));
-                let (v, b) = (f32x8::from(v), f32x8::from(*o));
-                let k = f32x8::from(std::array::from_fn::<f32, 8, _>(|_| gain()));
+            let done = outs.len() * 8;
+            for ((o, v), k) in outs
+                .iter_mut()
+                .zip(src.chunks_exact(8 * cpp))
+                .zip(eights.iter().cycle())
+            {
+                let v = match v.as_array::<8>() {
+                    Some(v) => u16x8::from(*v),
+                    None => u16x8::from(std::array::from_fn::<u16, 8, _>(|l| v[l * cpp + s])),
+                };
+                let (v, b) = (i32x8::from_u16x8(v).round_float(), f32x8::from(*o));
                 let range = (f32x8::splat(white) - b).max(f32x8::splat(1.0));
-                let z = color::clamp8((v - b) / range * k, 0.0, 1.0);
+                let z = color::clamp8((v - b) / range * *k, 0.0, 1.0);
                 *o = exposed8(z, lift).to_array();
-                x += 8;
             }
-            for o in rest {
-                let (v, b) = (f32::from(src[x * cpp]), *o);
+            for (x, o) in (done..).zip(rest) {
+                let (v, b) = (f32::from(src[x * cpp + s]), *o);
                 let range = (white - b).max(1.0);
-                *o = exposed(((v - b) / range * gain()).clamp(0.0, 1.0), lift);
-                x += 1;
+                let gain = gains[(xs.start + x) % gains.len()];
+                *o = exposed(((v - b) / range * gain).clamp(0.0, 1.0), lift);
+            }
+        };
+        // The columns `xs` of row `y` of the mosaic.
+        let mosaic = |y: usize, xs: Range<usize>, out: &mut [f32]| {
+            if let Some(cfa) = self.cfa {
+                let gains: Vec<f32> = (0..cfa.size().0)
+                    .map(|x| mul[usize::from(cfa.at(y, x))])
+                    .collect();
+                levels(y, xs, 0, &gains, out);
             }
         };
         let bayer = self.cfa.and_then(|cfa| cfa.as_bayer());
         let malvar = bayer.map(|b| demosaic::Malvar::new(aw, ah, b, mosaic));
-        // Other patterns read the plane whole.
-        let plane: Vec<f32> = match (self.cfa, bayer) {
-            (Some(_), None) => rows(aw, &mosaic),
-            _ => Vec::new(),
-        };
-        let difference = match (&self.cfa, bayer) {
-            (Some(cfa), None) => Some(demosaic::Difference::new(&plane, aw, ah, cfa)),
+        let difference = match (self.cfa, bayer) {
+            (Some(cfa), None) => {
+                let row = |y: usize, out: &mut [f32]| mosaic(y, 0..aw, out);
+                Some(demosaic::Difference::new(aw, ah, cfa, row))
+            }
             _ => None,
         };
-        // A row of the area's RGB: demosaiced, or the samples themselves.
-        let fill = |y: usize, row: &mut [f32]| {
-            if let Some(m) = &malvar {
-                m.row(y, row);
-            } else if let Some(d) = &difference {
-                d.row(y, row);
-            } else {
-                for (i, o) in row.iter_mut().enumerate() {
-                    *o = if cpp == 3 {
-                        level(y, i / 3, i % 3, mul[i % 3])
-                    } else {
-                        level(y, i / 3, 0, 1.0)
-                    };
+        let lines = || match (&malvar, &difference) {
+            (Some(m), _) => Some(m.lines()),
+            (_, Some(d)) => Some(d.lines()),
+            _ => None,
+        };
+        // The red of the pixels at columns `xs` of a row of the area, then their green, then their
+        // blue: demosaiced, or the samples themselves. The demosaic by difference makes whole rows.
+        type Lines = Option<demosaic::Lines>;
+        let fill = |y: usize, xs: Range<usize>, lines: &mut Lines, row: &mut [f32]| {
+            let w = xs.len();
+            match (&malvar, &difference, lines) {
+                (Some(m), _, Some(lines)) => m.row(y, xs, lines, row),
+                (_, Some(d), Some(lines)) => d.row(y, lines, row),
+                _ if cpp == 3 => {
+                    for (s, out) in row.chunks_exact_mut(w).enumerate() {
+                        levels(y, xs.clone(), s, &mul[s..=s], out);
+                    }
+                }
+                _ => {
+                    levels(y, xs, 0, &[1.0], &mut row[..w]);
+                    row.copy_within(..w, w);
+                    row.copy_within(..w, 2 * w);
                 }
             }
         };
-        // A warp reads anywhere in the image, so it needs it whole; without one each row
-        // goes straight on to colour. Warped rows are made as the colour pass takes them.
-        let whole = self.warp.as_ref().map(|_| rows(aw * 3, &fill));
         let warper = self
             .warp
             .as_ref()
-            .zip(whole.as_deref())
-            .map(|(warp, rgb)| (rgb, opcodes::Warper::new(rgb, aw, ah, warp)));
+            .and_then(|warp| opcodes::Warper::new(aw, ah, warp));
 
         let to_srgb = color::srgb_from_camera(self.xyz_to_cam.as_ref());
         // With a profile's hue/saturation map, look table or tone curve: camera to linear
@@ -139,7 +137,7 @@ impl Raw {
         let to_prophoto = color::prophoto_from_srgb();
         let into = color::mul(&to_prophoto, &to_srgb);
         let back = color::inverse(&to_prophoto).unwrap_or(color::IDENTITY);
-        let curve = color::srgb_curve();
+        let curve: &[u8; color::CURVE_SIZE] = &color::SRGB_CURVE;
         let top = (color::CURVE_SIZE - 1) as f32;
         let (cx, cy, cw, ch) = self.crop;
         let (cx, cy, cw, ch) = (cx as usize, cy as usize, cw as usize, ch as usize);
@@ -147,64 +145,147 @@ impl Raw {
             return Err("RAW default crop leaves the active area".into());
         }
         let mut pixels = vec![0u8; cw * ch * 3];
-        pixels
-            .par_chunks_exact_mut((cw * 3).max(1))
-            .enumerate()
-            .for_each_init(
-                || vec![0.0f32; aw * 3],
-                |line, (r, out)| {
-                    let y = cy + r;
-                    let row = match &warper {
-                        Some((_, Some(warper))) => {
-                            warper.row(y, line);
-                            &line[cx * 3..(cx + cw) * 3]
-                        }
-                        Some((rgb, None)) => &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3],
-                        None => {
-                            fill(y, line);
-                            &line[cx * 3..(cx + cw) * 3]
-                        }
-                    };
-                    let (rows8, rest) = row.as_chunks::<24>();
-                    let (outs8, outs_rest) = out.as_chunks_mut::<24>();
-                    // Eight pixels at a time, lane for lane the arithmetic below.
-                    for (px, o) in rows8.iter().zip(outs8) {
-                        let v: [f32x8; 3] = std::array::from_fn(|k| {
-                            f32x8::from(std::array::from_fn::<f32, 8, _>(|l| px[l * 3 + k]))
-                        });
-                        let rgb = match &lattice {
-                            Some(lattice) => {
-                                color::apply8(&back, lattice.apply8(color::apply8(&into, v)))
-                            }
-                            None => color::apply8(&to_srgb, v),
-                        };
-                        let at = rgb.map(|v| {
-                            (color::clamp8(v, 0.0, 1.0) * f32x8::splat(top) + f32x8::splat(0.5))
-                                .trunc_int()
-                                .to_array()
-                        });
-                        for (l, o) in o.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                            *o = std::array::from_fn(|k| curve[at[k][l] as usize]);
-                        }
-                    }
-                    for (px, o) in rest
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .zip(outs_rest.as_chunks_mut::<3>().0)
-                    {
-                        let rgb = match &lattice {
-                            Some(lattice) => {
-                                color::apply(&back, lattice.apply(color::apply(&into, *px)))
-                            }
-                            None => color::apply(&to_srgb, *px),
-                        };
-                        for (o, v) in o.iter_mut().zip(rgb) {
-                            *o = curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize];
-                        }
+        // A row's colour: from its red, green and blue to sRGB.
+        let encode = |planes: [&[f32]; 3], out: &mut [u8]| {
+            let [r, g, b] = planes.map(|p| p.as_chunks::<8>());
+            let (outs8, outs_rest) = out.as_chunks_mut::<24>();
+            // Eight pixels at a time, lane for lane the arithmetic below.
+            for (((r, g), b), o) in r.0.iter().zip(g.0).zip(b.0).zip(outs8) {
+                let v = [r, g, b].map(|p| f32x8::from(*p));
+                let rgb = match &lattice {
+                    Some(lattice) => color::apply8(&back, lattice.apply8(color::apply8(&into, v))),
+                    None => color::apply8(&to_srgb, v),
+                };
+                // NaN becomes 0 or stays itself, and either looks up entry 0.
+                let at = rgb.map(|v| {
+                    let v = v.fast_max(f32x8::ZERO).fast_min(f32x8::ONE);
+                    (v * f32x8::splat(top) + f32x8::splat(0.5))
+                        .fast_trunc_int()
+                        .to_array()
+                });
+                for (l, o) in o.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    *o = std::array::from_fn(|k| curve[at[k][l] as usize % color::CURVE_SIZE]);
+                }
+            }
+            for (x, o) in outs_rest.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let px = [r.1[x], g.1[x], b.1[x]];
+                let rgb = match &lattice {
+                    Some(lattice) => color::apply(&back, lattice.apply(color::apply(&into, px))),
+                    None => color::apply(&to_srgb, px),
+                };
+                for (o, v) in o.iter_mut().zip(rgb) {
+                    *o = curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize];
+                }
+            }
+        };
+        let bands = pixels.par_chunks_mut((cw * 3 * BAND).max(1)).enumerate();
+        let Some(warper) = &warper else {
+            bands.for_each_init(
+                || (vec![0.0f32; aw * 3], lines()),
+                |(line, lines), (k, band)| {
+                    for (y, out) in (cy + k * BAND..).zip(band.chunks_exact_mut(cw * 3)) {
+                        fill(y, 0..aw, lines, line);
+                        encode([0, 1, 2].map(|c| &line[c * aw + cx..][..cw]), out);
                     }
                 },
             );
+            return Ok(Rgb8 {
+                width: cw,
+                height: ch,
+                pixels,
+            });
+        };
+        // A warp reads anywhere in the image, but tiles of its rows only near one another: each
+        // has made just the part of the image it reads. One that reads too much for that needs
+        // the image whole, as does the demosaic that makes whole rows.
+        let make_whole = || -> Result<Vec<f32>> {
+            // The warp counts samples in 32 bits.
+            if i32::try_from(aw * 3 * ah).is_err() {
+                return Err("RAW image is too large to warp".into());
+            }
+            let mut whole = vec![0.0f32; aw * 3 * ah];
+            whole
+                .par_chunks_mut(aw * 3 * BAND)
+                .enumerate()
+                .for_each_init(lines, |lines, (k, band)| {
+                    for (y, row) in (k * BAND..).zip(band.chunks_exact_mut(aw * 3)) {
+                        fill(y, 0..aw, lines, row);
+                    }
+                });
+            Ok(whole)
+        };
+        let develop = |whole: Option<Vec<f32>>, pixels: &mut [u8]| {
+            pixels
+                .par_chunks_mut((cw * 3 * BAND).max(1))
+                .enumerate()
+                .try_for_each_init(
+                    || {
+                        let lands: [opcodes::Landings; BAND] =
+                            std::array::from_fn(|_| <_>::default());
+                        (lands, lines(), Vec::new(), [0.0f32; TILE * 3])
+                    },
+                    |(lands, lines, part, line), (k, band)| {
+                        for left in (0..cw).step_by(TILE) {
+                            let xs = cx + left..cx + cw.min(left + TILE);
+                            let rows = band.chunks_exact_mut(cw * 3).zip(&mut *lands);
+                            let mut from = [(usize::MAX, 0); 2];
+                            for (y, (_, lands)) in (cy + k * BAND..).zip(rows) {
+                                let lands = warper.lands(y, xs.clone(), lands);
+                                for ((start, end), b) in from.iter_mut().zip(lands) {
+                                    (*start, *end) = (b.start.min(*start), b.end.max(*end));
+                                }
+                            }
+                            let [across, down] = from.map(|(start, end)| start..end);
+                            // The demosaic starts at an even column.
+                            let across = across.start / 2 * 2..across.end;
+                            let from = if let Some(whole) = &whole {
+                                opcodes::Part {
+                                    data: whole,
+                                    x: 0,
+                                    y: 0,
+                                    w: aw,
+                                }
+                            } else {
+                                let w = across.len();
+                                if w * down.len() > PART {
+                                    return None;
+                                }
+                                part.resize(w * down.len() * 3, 0.0f32);
+                                if let Some(lines) = lines {
+                                    lines.reset();
+                                }
+                                for (y, row) in down.clone().zip(part.chunks_exact_mut(w * 3)) {
+                                    fill(y, across.clone(), lines, row);
+                                }
+                                opcodes::Part {
+                                    data: part,
+                                    x: across.start,
+                                    y: down.start,
+                                    w,
+                                }
+                            };
+                            let w = xs.len();
+                            for (out, lands) in band.chunks_exact_mut(cw * 3).zip(&*lands) {
+                                let line = &mut line[..w * 3];
+                                warper.row(lands, from, line);
+                                encode(
+                                    [0, 1, 2].map(|c| &line[c * w..][..w]),
+                                    &mut out[left * 3..][..w * 3],
+                                );
+                            }
+                        }
+                        Some(())
+                    },
+                )
+        };
+        if develop(
+            difference.is_some().then(make_whole).transpose()?,
+            &mut pixels,
+        )
+        .is_none()
+        {
+            develop(Some(make_whole()?), &mut pixels);
+        }
         Ok(Rgb8 {
             width: cw,
             height: ch,
@@ -212,6 +293,15 @@ impl Raw {
         })
     }
 }
+
+/// Rows to a job: a demosaic makes a few more, those its first ones read.
+const BAND: usize = 32;
+
+/// Columns to a tile of a warped image: what a tile reads then stays in a core's cache.
+const TILE: usize = 128;
+
+/// The most pixels of the image a tile has made for itself.
+const PART: usize = 1 << 18;
 
 /// Output level, as a fraction of white, below which a lift stays linear.
 const KNEE: f32 = 0.75;
@@ -235,14 +325,27 @@ fn exposed(x: f32, lift: f32) -> f32 {
     (1.0 - (1.0 - knee) * (1.0 - z) / (1.0 + (m - 1.0) * z)) as f32
 }
 
-/// [`exposed`] eight at a time: lanes past the knee take the scalar curve.
+/// [`exposed`] eight at a time, lane by lane the same arithmetic.
 fn exposed8(x: f32x8, lift: f32) -> f32x8 {
     let y = x * f32x8::splat(lift);
     if lift <= 1.0 || y.simd_le(f32x8::splat(KNEE)).all() {
         return y;
     }
-    let x = x.to_array();
-    f32x8::from(std::array::from_fn::<f32, 8, _>(|l| exposed(x[l], lift)))
+    let (xs, lift, knee) = (x.to_array(), f64::from(lift), f64::from(KNEE));
+    let one = f64x4::splat(1.0);
+    let start = knee / lift;
+    let m = (lift - knee) / (1.0 - knee);
+    let rolled = |from: usize| {
+        let x = f64x4::from(std::array::from_fn::<f64, 4, _>(|l| {
+            f64::from(xs[from + l])
+        }));
+        let z = (x - f64x4::splat(start)) / f64x4::splat(1.0 - start);
+        let above = f64x4::splat(1.0 - knee) * (one - z) / (one + f64x4::splat(m - 1.0) * z);
+        (one - above).to_array().map(|v| v as f32)
+    };
+    let ([a, b, c, d], [e, f, g, h]) = (rolled(0), rolled(4));
+    let past = f32x8::from([a, b, c, d, e, f, g, h]);
+    y.simd_le(f32x8::splat(KNEE)).select(y, past)
 }
 
 /// White-balance gains from the camera neutral, the smallest one, so no channel is

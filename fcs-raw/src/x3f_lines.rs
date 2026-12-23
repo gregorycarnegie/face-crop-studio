@@ -8,6 +8,8 @@
 use vstd::bits::*;
 use vstd::prelude::*;
 
+use super::msb_bits::eight;
+
 verus! {
 
 /// Why a line could not be decoded.
@@ -87,10 +89,7 @@ impl<'a> Bits<'a> {
         let d = self.data;
         if byte + 8 <= d.len() {
             // Eight bytes in reach: one load, as the compiler reads these.
-            let word = (d[byte] as u64) << 56u64 | (d[byte + 1] as u64) << 48u64
-                | (d[byte + 2] as u64) << 40u64 | (d[byte + 3] as u64) << 32u64
-                | (d[byte + 4] as u64) << 24u64 | (d[byte + 5] as u64) << 16u64
-                | (d[byte + 6] as u64) << 8u64 | d[byte + 7] as u64;
+            let word = eight(d, byte);
             return (word << ((self.at % 8) as u64) >> 32u64) as u32;
         }
         let mut word: u64 = 0;

@@ -1,14 +1,14 @@
-//! VC-5's inverse wavelet, checked by tools/verus: every band read and every output write
-//! lies in its slice and no filter overflows, whatever geometry it is handed (a level that
-//! does not fit the one above it is refused).
+//! VC-5's inverse wavelet, its rows in parallel. tools/verus checks the filters over a row:
+//! every read and write lies in its slice and no filter overflows, whatever the coefficients.
 // Verus takes neither range patterns nor `?`; it reads plain comparisons and matches.
 #![allow(
     clippy::manual_range_contains,
     clippy::manual_clamp,
-    clippy::question_mark,
     clippy::too_many_arguments
 )]
 
+#[cfg(not(verus_only))]
+use rayon::prelude::*;
 use vstd::prelude::*;
 
 verus! {
@@ -110,227 +110,100 @@ fn half(v: i32) -> (h: i32)
     v >> 1u32
 }
 
-/// The SDK's `InvertSpatialQuant16s` (or its `Descale` twin) on dequantised bands of `w` x
-/// `h`: the vertical inverse, then the horizontal into `ow` x `oh`. `None` unless the bands
-/// hold `w * h` values, `w` and `h` are at least 3, and the output is the level above
-/// (`ow` is `2 * w` or one less, `oh` at most `2 * h`).
-pub fn invert(
-    ll: &[i16],
-    lh: &[i16],
-    hl: &[i16],
-    hh: &[i16],
-    w: usize,
-    h: usize,
-    ow: usize,
-    oh: usize,
-    descale: bool,
-) -> (out: Option<Vec<i16>>)
+/// The vertical inverse at row `r` of `n`: `even` and `odd`, the lines above and below it, from
+/// the lowpass rows at `pick(r, n)` and the highpass row. Nothing unless all are as long.
+pub fn vertical(
+    a: &[i16],
+    b: &[i16],
+    c: &[i16],
+    high: &[i16],
+    r: usize,
+    n: usize,
+    even: &mut [i16],
+    odd: &mut [i16],
+)
+    requires
+        r < n,
     ensures
-        out matches Some(v) ==> v.len() == ow * oh,
+        final(even).len() == old(even).len(),
+        final(odd).len() == old(odd).len(),
 {
-    let n = match w.checked_mul(h) {
-        Some(n) => n,
-        None => return None,
-    };
-    if w < 3 || h < 3 || ll.len() != n || lh.len() != n || hl.len() != n || hh.len() != n {
-        return None;
+    let w = even.len();
+    if a.len() != w || b.len() != w || c.len() != w || high.len() != w || odd.len() != w {
+        return;
     }
-    proof {
-        assert(w <= n / 3) by (nonlinear_arith)
-            requires
-                n == w * h,
-                3 <= h,
-        ;
-        assert(h <= n / 3) by (nonlinear_arith)
-            requires
-                n == w * h,
-                3 <= w,
-        ;
-    }
-    if ow > 2 * w || 2 * w > ow + 1 || oh > 2 * h {
-        return None;
-    }
-    let total = match ow.checked_mul(oh) {
-        Some(t) => t,
-        None => return None,
-    };
-    let mut out = zeros(total);
-    // The vertical inverse of a row: low and high halves of its even then its odd line.
-    let (mut even_low, mut odd_low) = (zeros(w), zeros(w));
-    let (mut even_high, mut odd_high) = (zeros(w), zeros(w));
-    let mut r: usize = 0;
-    while r < h
+    let mut x: usize = 0;
+    while x < w
         invariant
-            3 <= w,
-            3 <= h,
-            h <= n / 3,
-            n == w * h,
-            ll.len() == n,
-            lh.len() == n,
-            hl.len() == n,
-            hh.len() == n,
-            ow <= 2 * w,
-            2 * w <= ow + 1,
-            oh <= 2 * h,
-            total == ow * oh,
-            out.len() == total,
-            even_low.len() == w,
-            odd_low.len() == w,
-            even_high.len() == w,
-            odd_high.len() == w,
-        decreases h - r,
+            r < n,
+            a.len() == w,
+            b.len() == w,
+            c.len() == w,
+            high.len() == w,
+            even.len() == w,
+            odd.len() == w,
+            w == old(even).len(),
+            w == old(odd).len(),
+        decreases w - x,
     {
-        let (i0, i1, i2) = pick(r, h);
-        let mut c: usize = 0;
-        while c < w
-            invariant
-                3 <= w,
-                3 <= h,
-                n == w * h,
-                ll.len() == n,
-                lh.len() == n,
-                hl.len() == n,
-                hh.len() == n,
-                r < h,
-                i0 < h,
-                i1 < h,
-                i2 < h,
-                even_low.len() == w,
-                odd_low.len() == w,
-                even_high.len() == w,
-                odd_high.len() == w,
-            decreases w - c,
-        {
-            proof {
-                assert(i0 * w + c < n) by (nonlinear_arith)
-                    requires
-                        i0 < h,
-                        c < w,
-                        n == w * h,
-                ;
-                assert(i1 * w + c < n) by (nonlinear_arith)
-                    requires
-                        i1 < h,
-                        c < w,
-                        n == w * h,
-                ;
-                assert(i2 * w + c < n) by (nonlinear_arith)
-                    requires
-                        i2 < h,
-                        c < w,
-                        n == w * h,
-                ;
-                assert(r * w + c < n) by (nonlinear_arith)
-                    requires
-                        r < h,
-                        c < w,
-                        n == w * h,
-                ;
-            }
-            let (even, odd) = taps(
-                ll[i0 * w + c] as i32,
-                ll[i1 * w + c] as i32,
-                ll[i2 * w + c] as i32,
-                hl[r * w + c] as i32,
-                r,
-                h,
-            );
-            even_low.set(c, clamp_pixel(half(even)));
-            odd_low.set(c, clamp_pixel(half(odd)));
-            let (even, odd) = taps(
-                lh[i0 * w + c] as i32,
-                lh[i1 * w + c] as i32,
-                lh[i2 * w + c] as i32,
-                hh[r * w + c] as i32,
-                r,
-                h,
-            );
-            even_high.set(c, clamp_pixel(half(even)));
-            odd_high.set(c, clamp_pixel(half(odd)));
-            c += 1;
-        }
-        let mut part: usize = 0;
-        while part < 2
-            invariant
-                3 <= w,
-                r < h,
-                h <= usize::MAX / 3,
-                ow <= 2 * w,
-                2 * w <= ow + 1,
-                oh <= 2 * h,
-                total == ow * oh,
-                out.len() == total,
-                even_low.len() == w,
-                odd_low.len() == w,
-                even_high.len() == w,
-                odd_high.len() == w,
-            decreases 2 - part,
-        {
-            let y = 2 * r + part;
-            if y < oh {
-                proof {
-                    assert((y + 1) * ow <= total) by (nonlinear_arith)
-                        requires
-                            y < oh,
-                            total == ow * oh,
-                    ;
-                    assert((y + 1) * ow == y * ow + ow) by (nonlinear_arith);
-                }
-                let at = y * ow;
-                let (low, high) = if part == 0 {
-                    (&even_low, &even_high)
-                } else {
-                    (&odd_low, &odd_high)
-                };
-                let mut c: usize = 0;
-                while c < w
-                    invariant
-                        3 <= w,
-                        part < 2,
-                        ow <= 2 * w,
-                        2 * w <= ow + 1,
-                        at + ow <= total,
-                        out.len() == total,
-                        low.len() == w,
-                        high.len() == w,
-                    decreases w - c,
-                {
-                    let (i0, i1, i2) = pick(c, w);
-                    let (even, odd) = taps(
-                        low[i0] as i32,
-                        low[i1] as i32,
-                        low[i2] as i32,
-                        high[c] as i32,
-                        c,
-                        w,
-                    );
-                    out.set(at + 2 * c, finish(even, descale));
-                    if 2 * c + 1 < ow {
-                        out.set(at + 2 * c + 1, finish(odd, descale));
-                    }
-                    c += 1;
-                }
-            }
-            part += 1;
-        }
-        r += 1;
+        let (e, o) = taps(a[x] as i32, b[x] as i32, c[x] as i32, high[x] as i32, r, n);
+        even[x] = clamp_pixel(half(e));
+        odd[x] = clamp_pixel(half(o));
+        x += 1;
     }
-    Some(out)
 }
 
-fn zeros(n: usize) -> (v: Vec<i16>)
+/// The horizontal inverse of a line: its low and high halves into `out`, whose length is
+/// twice theirs or one less. Nothing unless the lengths fit and the halves have the three
+/// columns the filter reads.
+pub fn horizontal(low: &[i16], high: &[i16], out: &mut [i16], descale: bool)
     ensures
-        v.len() == n,
+        final(out).len() == old(out).len(),
 {
-    let mut v: Vec<i16> = Vec::with_capacity(n);
-    while v.len() < n
-        invariant
-            v.len() <= n,
-        decreases n - v.len(),
-    {
-        v.push(0);
+    let w = low.len();
+    let ow = out.len();
+    if w < 3 || high.len() != w || w > usize::MAX / 2 || ow > 2 * w || 2 * w > ow + 1 {
+        return;
     }
-    v
+    let mut c: usize = 0;
+    while c < w
+        invariant
+            3 <= w <= usize::MAX / 2,
+            low.len() == w,
+            high.len() == w,
+            out.len() == ow,
+            ow == old(out).len(),
+            2 * w <= ow + 1,
+        decreases w - c,
+    {
+        // The columns between the first and last share one filter: a loop without a test.
+        let ghost start = c;
+        while 1 <= c && c < w - 1
+            invariant
+                3 <= w <= usize::MAX / 2,
+                start <= c <= w - 1,
+                low.len() == w,
+                high.len() == w,
+                out.len() == ow,
+                ow == old(out).len(),
+                2 * w <= ow + 1,
+            decreases w - c,
+        {
+            let (a, b, d) = (low[c - 1] as i32, low[c] as i32, low[c + 1] as i32);
+            let (even, odd) = taps(a, b, d, high[c] as i32, c, w);
+            out[2 * c] = finish(even, descale);
+            out[2 * c + 1] = finish(odd, descale);
+            c += 1;
+        }
+        let (i0, i1, i2) = pick(c, w);
+        let (a, b, d) = (low[i0] as i32, low[i1] as i32, low[i2] as i32);
+        let (even, odd) = taps(a, b, d, high[c] as i32, c, w);
+        out[2 * c] = finish(even, descale);
+        if 2 * c + 1 < ow {
+            out[2 * c + 1] = finish(odd, descale);
+        }
+        c += 1;
+    }
 }
 
 /// A horizontal output: doubled when descaling, else halved into 14 bits.
@@ -353,3 +226,69 @@ fn finish(v: i32, descale: bool) -> i16
 }
 
 } // verus!
+
+/// The SDK's `InvertSpatialQuant16s` (or its `Descale` twin) on dequantised bands of `w` x
+/// `h`: the vertical inverse, then the horizontal into `ow` x `oh`.
+#[cfg(not(verus_only))]
+pub struct Inverse<'a> {
+    bands: [&'a [i16]; 4],
+    size: (usize, usize),
+    out: (usize, usize),
+    descale: bool,
+}
+
+#[cfg(not(verus_only))]
+impl<'a> Inverse<'a> {
+    /// `None` unless the bands hold `w * h` values, `w` and `h` are at least 3, and the output
+    /// is the level above (`ow` is `2 * w` or one less, `oh` at most `2 * h`).
+    pub fn new(
+        bands: [&'a [i16]; 4],
+        (w, h): (usize, usize),
+        (ow, oh): (usize, usize),
+        descale: bool,
+    ) -> Option<Self> {
+        let n = w.checked_mul(h)?;
+        if w < 3 || h < 3 || bands.iter().any(|band| band.len() != n) {
+            return None;
+        }
+        if ow > 2 * w || 2 * w > ow + 1 || oh > 2 * h {
+            return None;
+        }
+        Some(Self {
+            bands,
+            size: (w, h),
+            out: (ow, oh),
+            descale,
+        })
+    }
+
+    /// Rows `2 * r` and the next of the output into `out`, which may lack the last. `lines` is
+    /// for its own use.
+    pub fn pair(&self, r: usize, lines: &mut Vec<i16>, out: &mut [i16]) {
+        let ([ll, lh, hl, hh], (w, h)) = (self.bands, self.size);
+        lines.resize(4 * w, 0);
+        let (even, odd) = lines.split_at_mut(2 * w);
+        let ((even_low, even_high), (odd_low, odd_high)) =
+            (even.split_at_mut(w), odd.split_at_mut(w));
+        let row = |r: usize| r * w..(r + 1) * w;
+        let (i0, i1, i2) = pick(r, h);
+        for (low, high, even, odd) in [(ll, hl, even_low, odd_low), (lh, hh, even_high, odd_high)] {
+            let [a, b, c] = [i0, i1, i2].map(|i| &low[row(i)]);
+            vertical(a, b, c, &high[row(r)], r, h, even, odd);
+        }
+        for (out, line) in out.chunks_mut(self.out.0).zip(lines.chunks(2 * w)) {
+            let (low, high) = line.split_at(w);
+            horizontal(low, high, out, self.descale);
+        }
+    }
+
+    /// The whole output.
+    pub fn all(&self) -> Option<Vec<i16>> {
+        let (ow, oh) = self.out;
+        let mut out = vec![0; ow.checked_mul(oh)?];
+        out.par_chunks_mut(2 * ow)
+            .enumerate()
+            .for_each_init(Vec::new, |lines, (r, out)| self.pair(r, lines, out));
+        Some(out)
+    }
+}

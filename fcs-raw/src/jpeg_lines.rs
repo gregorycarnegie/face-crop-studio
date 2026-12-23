@@ -5,6 +5,7 @@
 #![allow(clippy::manual_range_contains, clippy::question_mark)]
 
 use super::huffman::{Bits, Huffman};
+use super::msb_bits::extend;
 use super::tiles;
 #[allow(unused_imports)]
 use vstd::arithmetic::div_mod::*;
@@ -35,12 +36,14 @@ pub fn difference(table: &Huffman, bits: &mut Bits, dng_1_0: bool) -> (r: Result
         final(bits).inv(),
         r matches Ok(d) ==> -32768 < d <= 32768,
 {
-    // Most differences fit one 12-bit prefix lookup, code and extra bits together.
+    // Most differences fit 16 bits, code and extra bits together.
     let window = bits.peek16();
-    let e = table.diff_entry(window);
-    if e != 0 {
-        bits.consume((e % 16) as u32);
-        return Ok((e / 16) as i32 - 2048);
+    assert((window >> 4u16) < 4096) by (bit_vector);
+    let e = table.steps()[(window >> 4u16) as usize];
+    if e != 0 && e % 64 <= 16 {
+        bits.consume((e % 64) as u32);
+        let rest = (window as u64) << 48u64 << ((e / 1024) as u64);
+        return Ok(extend(rest, ((e / 64) % 16) as u32));
     }
     let symbol = match table.decode_symbol(bits) {
         Some(s) => s,

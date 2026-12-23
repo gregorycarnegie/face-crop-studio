@@ -669,26 +669,23 @@ fn quad_tiles(tiff: &Tiff, layout: &Layout, w: usize, h: usize) -> Result<Option
         return Ok(None);
     }
     let mut data = vec![0u16; w * h];
-    let across = layout.across;
-    // A row of tiles a band of the image: bands and the tiles in each decode in parallel.
-    in_bands(
-        &mut data,
-        th * w,
-        across,
-        |t| jpeg::decode_lossless(tile(t)?, tw * th..=tw * th, false),
-        |out, t, samples| {
-            let x0 = t % across * tw;
-            for (q, quad) in samples.as_chunks::<4>().0.iter().enumerate() {
-                let (qx, qy) = (q % (tw / 2), q / (tw / 2));
-                for (c, &v) in quad.iter().enumerate() {
-                    let (x, y) = (x0 + qx * 2 + c % 2, qy * 2 + c / 2);
-                    if x < w && y * w + x < out.len() {
-                        out[y * w + x] = v;
+    layout.each_tile(&mut data, 1, |t, lines, scratch| {
+        jpeg::lossless_runs(tile(t)?, tw * th..=tw * th, false, scratch, |at, run| {
+            let rows = lines.chunks_mut(2).skip(at / (2 * tw));
+            for (quads, pair) in run.chunks_exact(2 * tw).zip(rows) {
+                for (c, line) in pair.iter_mut().enumerate() {
+                    let ends = quads
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|q| [q[2 * c], q[2 * c + 1]]);
+                    for (out, two) in line.chunks_mut(2).zip(ends) {
+                        out.copy_from_slice(&two[..out.len()]);
                     }
                 }
             }
-        },
-    )?;
+        })
+    })?;
     Ok(Some(data))
 }
 
@@ -950,76 +947,68 @@ impl Packing {
     }
 
     pub(crate) fn unpack_row(self, row: &[u8], w: usize, bits: u32) -> Option<Vec<u16>> {
-        Some(match self {
-            Packing::Le16 => row
-                .get(..w * 2)?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| u16::from_le_bytes(b))
-                .collect(),
-            Packing::Be16 => row
-                .get(..w * 2)?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| u16::from_be_bytes(b))
-                .collect(),
+        let mut out = vec![0; w];
+        self.unpack_into(row, bits, &mut out)?;
+        Some(out)
+    }
+
+    /// Fill `out` with the samples that `row` starts with.
+    fn unpack_into(self, row: &[u8], bits: u32, out: &mut [u16]) -> Option<()> {
+        let w = out.len();
+        match self {
+            Packing::Le16 => out
+                .iter_mut()
+                .zip(row.get(..w * 2)?.as_chunks::<2>().0)
+                .for_each(|(v, &b)| *v = u16::from_le_bytes(b)),
+            Packing::Be16 => out
+                .iter_mut()
+                .zip(row.get(..w * 2)?.as_chunks::<2>().0)
+                .for_each(|(v, &b)| *v = u16::from_be_bytes(b)),
             Packing::Lsb => {
                 let mut bytes = row.get(..self.row_bytes(w, bits)?)?.iter();
-                let (mut acc, mut have, mut out) = (0u64, 0, Vec::with_capacity(w));
-                while out.len() < w {
+                let (mut acc, mut have) = (0u64, 0);
+                for v in out {
                     while have < bits {
                         acc |= u64::from(*bytes.next()?) << have;
                         have += 8;
                     }
-                    out.push((acc & ((1 << bits) - 1)) as u16);
+                    *v = (acc & ((1 << bits) - 1)) as u16;
                     acc >>= bits;
                     have -= bits;
                 }
-                out
             }
             Packing::Msb => {
-                let n = geometry::row_bytes(w, bits as usize)?;
-                packed::unpack(row.get(..n)?, n, 1, w, bits)?
+                let row = row.get(..self.row_bytes(w, bits)?)?;
+                return packed::unpack_row(row, bits, out).then_some(());
             }
             Packing::Msb32 => {
-                let n = self.row_bytes(w, bits)?;
-                let swapped: Vec<u8> = row
-                    .get(..n)?
-                    .as_chunks::<4>()
+                let mut row = row.get(..self.row_bytes(w, bits)?)?.to_vec();
+                row.as_chunks_mut::<4>()
                     .0
-                    .iter()
-                    .flat_map(|&[a, b, c, d]| [d, c, b, a])
-                    .collect();
-                packed::unpack(&swapped, n, 1, w, bits)?
+                    .iter_mut()
+                    .for_each(|b| b.reverse());
+                return packed::unpack_row(&row, bits, out).then_some(());
             }
             Packing::Mipi => {
                 // A group: as many samples as their low bits fill one byte.
                 let group = (8 / bits.checked_sub(8).filter(|&low| low > 0)?) as usize;
                 let low = bits - 8;
                 let bytes = row.get(..w.div_ceil(group) * (group + 1))?;
-                let mut out = Vec::with_capacity(w);
-                for g in bytes.chunks_exact(group + 1) {
+                for (g, out) in bytes.chunks_exact(group + 1).zip(out.chunks_mut(group)) {
                     let tail = g[group];
-                    for (k, &high) in g[..group].iter().enumerate() {
+                    for (k, (v, &high)) in out.iter_mut().zip(&g[..group]).enumerate() {
                         let lo = (tail >> (k as u32 * low)) & ((1 << low) - 1);
-                        out.push(u16::from(high) << low | u16::from(lo));
+                        *v = u16::from(high) << low | u16::from(lo);
                     }
                 }
-                out.truncate(w);
-                out
             }
             Packing::Msb16 => {
-                let n = self.row_bytes(w, bits)?;
-                let swapped: Vec<u8> = row
-                    .get(..n)?
-                    .as_chunks::<2>()
+                let mut row = row.get(..self.row_bytes(w, bits)?)?.to_vec();
+                row.as_chunks_mut::<2>()
                     .0
-                    .iter()
-                    .flat_map(|&[a, b]| [b, a])
-                    .collect();
-                packed::unpack(&swapped, n, 1, w, bits)?
+                    .iter_mut()
+                    .for_each(|b| b.reverse());
+                return packed::unpack_row(&row, bits, out).then_some(());
             }
             Packing::LsbPadded | Packing::MsbPadded => {
                 let n = self.row_bytes(w, bits)?;
@@ -1034,9 +1023,10 @@ impl Packing {
                 } else {
                     Packing::Msb
                 };
-                inner.unpack_row(&bare, w, bits)?
+                return inner.unpack_into(&bare, bits, out);
             }
-        })
+        }
+        Some(())
     }
 }
 
@@ -1126,10 +1116,18 @@ pub(crate) fn unpack_among(
             })
             .collect()
     };
-    let (best, sampled) = candidates
-        .iter()
-        .filter_map(|&(packing, stride)| Some(((packing, stride), bands(packing, stride)?)))
-        .min_by_key(|(_, bands)| bands.iter().map(|v| rough_score(v, w, band)).sum::<u64>())
+    let scored: Vec<_> = candidates
+        .par_iter()
+        .filter_map(|&(packing, stride)| {
+            let bands = bands(packing, stride)?;
+            let score = bands.iter().map(|v| rough_score(v, w, band)).sum::<u64>();
+            Some(((packing, stride), bands, score))
+        })
+        .collect();
+    // The first of the best, whichever was done first.
+    let (best, sampled, _) = scored
+        .into_iter()
+        .min_by_key(|&(_, _, score)| score)
         .ok_or_else(short)?;
     if refuse_noise
         && sampled
@@ -1164,8 +1162,7 @@ pub(crate) fn unpack_as(
         .enumerate()
         .try_for_each(|(y, line)| {
             let row = bytes.get(y.checked_mul(stride)?..)?;
-            line.copy_from_slice(&packing.unpack_row(row, w, bits)?);
-            Some(())
+            packing.unpack_into(row, bits, line)
         })
         .ok_or_else(short)?;
     Ok(out)
@@ -1506,6 +1503,14 @@ fn canon_lossless(
         );
     }
     let height = total / width;
+    if total / 8 > stream.len() {
+        return Err("CR2 claims more samples than its data can hold".into());
+    }
+    if luma == 1
+        && let Some(data) = in_slices(stream, &widths, width, total)
+    {
+        return canon_image(tiff, ifd0, data, width, height);
+    }
     let samples = jpeg::decode_lossless(stream, total..=total, false)?;
     // Slice by slice, each its rows top to bottom, back into the image's rows.
     let mut starts = Vec::with_capacity(widths.len());
@@ -1538,6 +1543,34 @@ fn canon_lossless(
             white: None,
         });
     }
+    canon_image(tiff, ifd0, data, width, height)
+}
+
+/// The image of an undamaged stream, slice by slice, each its rows top to bottom, put where it
+/// belongs as it is read.
+fn in_slices(stream: &[u8], widths: &[usize], width: usize, total: usize) -> Option<Vec<u16>> {
+    // No camera's are narrow, and each row of each is kept track of.
+    widths.iter().all(|&w| w >= 64).then_some(())?;
+    let mut data = vec![0u16; total];
+    let mut slices: Vec<Vec<&mut [u16]>> = Vec::new();
+    slices.resize_with(widths.len(), || Vec::with_capacity(total / width));
+    for mut row in data.chunks_exact_mut(width) {
+        for (slice, &w) in slices.iter_mut().zip(widths) {
+            slice.push(row.split_off_mut(..w)?);
+        }
+    }
+    jpeg::lossless_into(stream, total, slices.into_iter().flatten())?;
+    Some(data)
+}
+
+/// What a CR2's maker note says of its whole frame's samples.
+fn canon_image(
+    tiff: &Tiff,
+    ifd0: &Ifd,
+    data: Vec<u16>,
+    width: usize,
+    height: usize,
+) -> Result<Image> {
     let (area, black) = match maker_note_ifd(tiff, ifd0)
         .and_then(|note| tiff.get(&note, CANON_SENSOR_INFO).ok()?)
     {
@@ -1652,7 +1685,7 @@ fn panasonic_image(
             // whole samples in 128-bit words with blocks swapped at 0x2008, 0x1ff8 or not at
             // all and rows aligned to words or not. Of the ways the data is long enough for,
             // whichever reads smoothest over the first rows is right.
-            type Decode<'d> = Box<dyn Fn(usize) -> Vec<u16> + 'd>;
+            type Decode<'d> = Box<dyn Fn(usize) -> Vec<u16> + Sync + 'd>;
             let mut decoders: Vec<Decode> = Vec::new();
             // The codec takes 16 bytes per 14 pixels, whole samples 16 per 128/bits: a way of
             // reading that needs more data than the file has is not this file's.
@@ -1687,10 +1720,17 @@ fn panasonic_image(
                 }
             }
             let rows = h.min(96);
-            let (best, sample) = decoders
-                .iter()
-                .map(|d| (d, d(rows)))
-                .min_by_key(|(_, v)| rough_score(v, w, rows))
+            let scored: Vec<_> = decoders
+                .par_iter()
+                .map(|d| {
+                    let v = d(rows);
+                    let score = rough_score(&v, w, rows);
+                    (d, v, score)
+                })
+                .collect();
+            let (best, sample, _) = scored
+                .into_iter()
+                .min_by_key(|&(_, _, score)| score)
                 .ok_or_else(|| {
                     format!("Panasonic raw format {format} at {bits} bits is not supported yet")
                 })?;
@@ -1884,22 +1924,36 @@ fn filter_of(image: &Image) -> [u8; 4] {
     let (ax, ay, aw, ah) = image.area;
     let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
     // Sums of a, b, a², b² and ab for each diagonal pair.
-    let (mut main, mut anti) = ([0f64; 5], [0f64; 5]);
-    let add = |s: &mut [f64; 5], a: u16, b: u16| {
-        let (a, b) = (f64::from(a), f64::from(b));
+    let add = |s: &mut [u64; 5], a: u16, b: u16| {
+        let (a, b) = (u64::from(a), u64::from(b));
         for (acc, v) in s.iter_mut().zip([a, b, a * a, b * b, a * b]) {
             *acc += v;
         }
     };
-    let mut n = 0f64;
-    for y in (ay..ay + ah.saturating_sub(1)).step_by(2 * (ah / 128).max(1)) {
-        for x in (ax..ax + aw.saturating_sub(1)).step_by(2) {
-            let q = |dy: usize, dx: usize| image.data[(y + dy) * image.width + x + dx];
-            add(&mut main, q(0, 0), q(1, 1));
-            add(&mut anti, q(0, 1), q(1, 0));
-            n += 1.0;
-        }
-    }
+    let step = 2 * (ah / 128).max(1);
+    let rows = ah.saturating_sub(1).div_ceil(step);
+    let n = (rows * aw.saturating_sub(1).div_ceil(2)) as f64;
+    let [main, anti] = (0..rows)
+        .into_par_iter()
+        .map(|k| {
+            let row = |dy: usize| &image.data[(ay + k * step + dy) * image.width + ax..][..aw];
+            let mut sums = [[0u64; 5]; 2];
+            let quads = row(0)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(row(1).as_chunks::<2>().0);
+            for (&[a, b], &[c, d]) in quads {
+                add(&mut sums[0], a, d);
+                add(&mut sums[1], b, c);
+            }
+            sums
+        })
+        .reduce(
+            || [[0; 5]; 2],
+            |a, b| std::array::from_fn(|k| std::array::from_fn(|i| a[k][i] + b[k][i])),
+        )
+        .map(|sums| sums.map(|v| v as f64));
     let corr = |[a, b, aa, bb, ab]: [f64; 5]| {
         let cov = ab - a * b / n;
         cov / ((aa - a * a / n) * (bb - b * b / n))
@@ -1964,13 +2018,12 @@ pub(crate) fn finish_fitted(image: Image, previews: &fit::Previews, orientation:
     let cfa = image.cfa.or(guess.map(Cfa::bayer));
     let (ax, ay, aw, ah) = image.area;
     let white = image.white.unwrap_or_else(|| {
-        let mut top = 0u16;
-        for y in ay as usize..(ay + ah) as usize {
-            for &v in &image.data[(y * image.width + ax as usize) * cpp..][..aw as usize * cpp] {
-                top = top.max(v);
-            }
-        }
-        f32::from(top)
+        let rows = (ay as usize..(ay + ah) as usize).into_par_iter();
+        let top = rows.map(|y| {
+            let row = &image.data[(y * image.width + ax as usize) * cpp..][..aw as usize * cpp];
+            row.iter().fold(0, |top, &v| v.max(top))
+        });
+        f32::from(top.max().unwrap_or(0))
     });
     let black = image.black.unwrap_or([0.0; 4]);
     let mut raw = Raw {
@@ -2005,7 +2058,8 @@ pub(crate) fn finish_fitted(image: Image, previews: &fit::Previews, orientation:
         },
         partial: false,
     };
-    let fit = |raw: &Raw| previews.fit(raw);
+    let mut taken = Vec::new();
+    let mut fit = |raw: &Raw| previews.fit(raw, &mut taken);
     let mut fitted = fit(&raw);
     if let Some(guess) = guess {
         // The filter was read from the samples: keep whichever reading fits the preview
@@ -2920,6 +2974,7 @@ pub(crate) mod tests {
             tile_w: 4,
             tile_h: 4,
             across: 2,
+            height: 4,
             offsets: vec![0.0, at as f64],
             counts: vec![at as f64, (bytes.len() - at) as f64],
         };

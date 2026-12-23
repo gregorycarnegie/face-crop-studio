@@ -288,6 +288,114 @@ pub fn reconstruct_row(
     }
 }
 
+/// Turn a row of differences from the sample `n` before into samples, modulo 2^16; the first
+/// `n` are samples already.
+pub fn add_left(row: &mut [u16], n: usize)
+    requires
+        n >= 1,
+    ensures
+        final(row).len() == old(row).len(),
+        forall|k: int| 0 <= k < n && k < old(row).len() ==> final(row)[k] == #[trigger] old(row)[k],
+        forall|k: int| n <= k < old(row).len() ==> final(row)[k] as int
+            == (final(row)[k - n] + #[trigger] old(row)[k]) % 65536,
+{
+    // Compiled apart for each, the pixel before staying in registers.
+    match n {
+        1 => add_left_by::<1>(row),
+        2 => add_left_by::<2>(row),
+        3 => add_left_by::<3>(row),
+        4 => add_left_by::<4>(row),
+        _ => add_left_from(row, n, n),
+    }
+}
+
+/// [`add_left`] for pixels of `N`.
+fn add_left_by<const N: usize>(row: &mut [u16])
+    requires
+        N >= 1,
+    ensures
+        final(row).len() == old(row).len(),
+        forall|k: int| 0 <= k < N && k < old(row).len() ==> final(row)[k] == #[trigger] old(row)[k],
+        forall|k: int| N <= k < old(row).len() ==> final(row)[k] as int
+            == (final(row)[k - N] + #[trigger] old(row)[k]) % 65536,
+{
+    if row.len() < N {
+        return;
+    }
+    let mut last: [u16; N] = [0; N];
+    let mut j: usize = 0;
+    while j < N
+        invariant
+            j <= N <= row.len(),
+            forall|i: int| 0 <= i < j ==> last[i] == #[trigger] row[i],
+        decreases N - j,
+    {
+        last[j] = row[j];
+        j += 1;
+    }
+    let mut k = N;
+    while k <= row.len() - N
+        invariant
+            1 <= N <= k <= row.len(),
+            row.len() == old(row).len(),
+            forall|i: int| 0 <= i < N ==> #[trigger] last[i] == row[k - N + i],
+            forall|j: int| 0 <= j < N ==> row[j] == #[trigger] old(row)[j],
+            forall|j: int| N <= j < k ==> row[j] as int
+                == (row[j - N] + #[trigger] old(row)[j]) % 65536,
+            forall|j: int| k <= j < row.len() ==> row[j] == #[trigger] old(row)[j],
+        decreases row.len() - k,
+    {
+        let mut j: usize = 0;
+        while j < N
+            invariant
+                1 <= N <= k,
+                k + N <= row.len(),
+                j <= N,
+                row.len() == old(row).len(),
+                forall|i: int| 0 <= i < j ==> #[trigger] last[i] == row[k + i],
+                forall|i: int| j <= i < N ==> #[trigger] last[i] == row[k - N + i],
+                forall|j: int| 0 <= j < N ==> row[j] == #[trigger] old(row)[j],
+                forall|i: int| N <= i < k + j ==> row[i] as int
+                    == (row[i - N] + #[trigger] old(row)[i]) % 65536,
+                forall|i: int| k + j <= i < row.len() ==> row[i] == #[trigger] old(row)[i],
+            decreases N - j,
+        {
+            last[j] = last[j].wrapping_add(row[k + j]);
+            row[k + j] = last[j];
+            j += 1;
+        }
+        k += N;
+    }
+    add_left_from(row, N, k);
+}
+
+/// [`add_left`] of a row done up to sample `from`.
+fn add_left_from(row: &mut [u16], n: usize, from: usize)
+    requires
+        1 <= n <= from,
+    ensures
+        final(row).len() == old(row).len(),
+        forall|k: int| 0 <= k < from && k < old(row).len() ==> final(row)[k] == #[trigger] old(row)[k],
+        forall|k: int| from <= k < old(row).len() ==> final(row)[k] as int
+            == (final(row)[k - n] + #[trigger] old(row)[k]) % 65536,
+{
+    let mut k = from;
+    while k < row.len()
+        invariant
+            1 <= n <= from <= k,
+            row.len() == old(row).len(),
+            forall|j: int| 0 <= j < from && j < row.len() ==> row[j] == #[trigger] old(row)[j],
+            forall|j: int| from <= j < k && j < row.len() ==> row[j] as int
+                == (row[j - n] + #[trigger] old(row)[j]) % 65536,
+            forall|j: int| k <= j < row.len() ==> row[j] == #[trigger] old(row)[j],
+        decreases row.len() - k,
+    {
+        let v = row[k - n].wrapping_add(row[k]);
+        row[k] = v;
+        k += 1;
+    }
+}
+
 }
 
 #[cfg(test)]

@@ -2,16 +2,33 @@
 //! and Sony share, and Nikon's difference codes, checked by tools/verus. It reads zeros past
 //! the end of its data, never leaves the data, and nothing in it overflows.
 
+// Verus takes no range patterns, and its lookups here are of whole tables.
+#![allow(clippy::manual_range_contains, clippy::ptr_arg)]
+
 #[allow(unused_imports)]
 use vstd::bits::*;
 use vstd::prelude::*;
 
 verus! {
 
+/// The eight bytes of `data` at `at`, the first the highest. Of a slice of eight and by
+/// halves, as the compiler sees one load in that.
+#[inline(always)]
+pub fn eight(data: &[u8], at: usize) -> u64
+    requires
+        at + 8 <= data.len(),
+{
+    let d = &data[at..at + 8];
+    let high = (d[0] as u32) << 24u32 | (d[1] as u32) << 16u32 | (d[2] as u32) << 8u32 | d[3] as u32;
+    let low = (d[4] as u32) << 24u32 | (d[5] as u32) << 16u32 | (d[6] as u32) << 8u32 | d[7] as u32;
+    (high as u64) << 32u64 | low as u64
+}
+
 /// Bytes the reader may run past the end of its data, reading zeros.
 pub const SLACK: usize = 9;
 
 /// MSB-first bits with no byte stuffing, reading zeros past the end.
+#[derive(Clone, Copy)]
 pub struct Bits<'a> {
     /// The coded bytes.
     pub data: &'a [u8],
@@ -35,12 +52,16 @@ impl<'a> Bits<'a> {
     pub fn new(data: &'a [u8]) -> (b: Self)
         ensures
             b.wf(),
+            data.len() <= usize::MAX / 2 ==> b.data == data,
+            b.data.len() <= data.len(),
     {
         let data: &'a [u8] = if data.len() <= usize::MAX / 2 { data } else { &[] };
         Bits { data, pos: 0, buf: 0, count: 0 }
     }
 
-    fn fill(&mut self)
+    /// Buffer over 56 bits.
+    #[inline(always)]
+    pub fn fill(&mut self)
         requires
             old(self).wf(),
         ensures
@@ -54,16 +75,29 @@ impl<'a> Bits<'a> {
             // Eight bytes in reach: one load. Of byte `k`, only its top bits land in `buf`,
             // under `count`, where the next fill ORs the same byte again.
             let d = self.data;
-            let word = (d[p] as u64) << 56u64 | (d[p + 1] as u64) << 48u64
-                | (d[p + 2] as u64) << 40u64 | (d[p + 3] as u64) << 32u64
-                | (d[p + 4] as u64) << 24u64 | (d[p + 5] as u64) << 16u64
-                | (d[p + 6] as u64) << 8u64 | d[p + 7] as u64;
+            let word = eight(d, p);
             let k = (56 - c) / 8 + 1;
             self.buf |= word >> (c as u64);
             self.pos = p + k as usize;
             self.count = c + 8 * k;
-            return;
+        } else {
+            // A copy goes by address, that the reader itself may stay in registers.
+            let mut end = *self;
+            end.fill_at_end();
+            *self = end;
         }
+    }
+
+    /// [`Bits::fill`] a byte at a time.
+    #[inline(never)]
+    fn fill_at_end(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).count > 56,
+            final(self).data == old(self).data,
+    {
         while self.count <= 56
             invariant
                 self.wf(),
@@ -92,6 +126,31 @@ impl<'a> Bits<'a> {
             self.fill();
         }
         (self.buf >> 48u64) as u16
+    }
+
+    /// The next difference and its code, under a table as [`steps`] makes; `None`, and nothing
+    /// consumed, where that has no entry.
+    #[inline(always)]
+    pub fn difference(&mut self, steps: &Vec<u16>) -> (d: Option<i32>)
+        requires
+            old(self).wf(),
+            steps_ok(steps@),
+        ensures
+            final(self).wf(),
+            final(self).data == old(self).data,
+            d matches Some(d) ==> -32768 < d < 32768,
+    {
+        if self.count < 32 {
+            self.fill();
+        }
+        let buf = self.buf;
+        assert((buf >> 52u64) < 4096) by (bit_vector);
+        let e = steps[(buf >> 52u64) as usize];
+        if e == 0 {
+            return None;
+        }
+        self.consume((e % 64) as u32);
+        Some(extend(buf << ((e / 1024) as u64), ((e / 64) % 16) as u32))
     }
 
     /// Drop `n` bits already buffered (by a peek).
@@ -143,6 +202,80 @@ impl<'a> Bits<'a> {
     {
         self.pos.saturating_sub(self.count as usize / 8) > self.data.len()
     }
+}
+
+/// What 12 bits say of the difference they begin, in a table of codes for each 12 bits: its
+/// code's length times 1024, the number of its bits that follow times 64, and both together;
+/// or 0 when the code is longer, bad, or not one a lossless JPEG has.
+pub open spec fn step_ok(e: u16) -> bool {
+    e != 0 ==> 1 <= e / 1024 <= 12 && e % 64 == e / 1024 + (e / 64) % 16
+}
+
+/// A table of what every 12 bits say.
+pub open spec fn steps_ok(steps: Seq<u16>) -> bool {
+    &&& steps.len() == 4096
+    &&& forall|i: int| 0 <= i < 4096 ==> step_ok(#[trigger] steps[i])
+}
+
+/// An entry as [`step_ok`] has them: a code of `len` bits, `s` after it.
+pub fn packed(len: u32, s: u32) -> (e: u16)
+    requires
+        1 <= len <= 12,
+        s <= 15,
+    ensures
+        step_ok(e),
+{
+    let e = len * 1024 + s * 64 + (len + s);
+    assert(e / 1024 == len && (e / 64) % 16 == s && e % 64 == len + s && e < 65536) by (nonlinear_arith)
+        requires e == len * 1024 + s * 64 + (len + s), 1 <= len <= 12, s <= 15;
+    e as u16
+}
+
+/// The table of `codes`, for each 12 bits the length of the code they begin with, 0 for none,
+/// and how many bits follow it.
+pub fn steps(codes: &Vec<(u8, u8)>) -> (t: Vec<u16>)
+    requires
+        codes.len() == 4096,
+    ensures
+        steps_ok(t@),
+{
+    let mut t: Vec<u16> = Vec::with_capacity(4096);
+    while t.len() < 4096
+        invariant
+            codes.len() == 4096,
+            t.len() <= 4096,
+            forall|j: int| 0 <= j < t.len() ==> step_ok(#[trigger] t[j]),
+        decreases 4096 - t.len(),
+    {
+        let (len, s) = codes[t.len()];
+        let fits = 1 <= len && len <= 12 && s <= 15;
+        t.push(if fits { packed(len as u32, s as u32) } else { 0 });
+    }
+    t
+}
+
+/// The difference `rest` begins with, as T.81 Annex H codes one of `s` bits: those that begin
+/// with a 0 are the negative ones.
+#[inline(always)]
+pub fn extend(rest: u64, s: u32) -> (d: i32)
+    requires
+        s <= 15,
+    ensures
+        -32768 < d < 32768,
+{
+    let v = ((rest >> 1u64) >> ((63 - s) as u64)) as u32;
+    proof {
+        assert((((rest >> 1u64) >> ((63 - s) as u64)) as u32) < 32768) by (bit_vector)
+            requires s <= 15;
+        assert(1 <= (1u32 << s) <= 32768) by (bit_vector)
+            requires s <= 15;
+    }
+    let full = (1u32 << s) - 1;
+    let mask = ((rest >> 63u64) as u32).wrapping_sub(1);
+    let low = full & mask;
+    assert(low <= full) by (bit_vector)
+        requires low == full & mask;
+    v as i32 - low as i32
 }
 
 /// Nikon's difference of category `n` that dropped `shift` low bits, which read back as a
