@@ -30,6 +30,8 @@ jxl-oxide = { version = "0.12.6", default-features = false }
 rayon = "1.12.0"
 # Erased in normal builds; tools/verus checks the `verus!` blocks against it.
 vstd = "=0.0.0-2026-12-13-1030"
+# Eight-wide f32 for develop's per-pixel colour, lane for lane the scalar arithmetic.
+wide = "1.8.0"
 # Pure-Rust baseline JPEG for lossy DNG tiles, so the whole decoder fuzzes without C stubs.
 zune-jpeg = "0.5.15"
 

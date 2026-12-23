@@ -3,6 +3,7 @@
 
 use crate::{Raw, Result, color, demosaic, opcodes};
 use rayon::prelude::*;
+use wide::f32x8;
 
 /// An 8-bit sRGB image, interleaved RGB, row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,19 +48,47 @@ impl Raw {
                 .for_each(|(y, row)| fill(y, row));
             out
         };
-        let mosaic = |y: usize, x: usize| match self.cfa {
-            Some(cfa) => level(y, x, 0, mul[usize::from(cfa.at(y, x))]),
-            None => 0.0,
+        // Row `y` of the mosaic, sample by sample as `level` gives it, eight at a time: the
+        // row's black levels go into `out` first, then each becomes its sample's level.
+        let mosaic = |y: usize, out: &mut [f32]| {
+            let Some(cfa) = self.cfa else {
+                out.fill(0.0);
+                return;
+            };
+            self.black.row(y, 0, cpp, out);
+            let (cw, _) = cfa.size();
+            let gains: Vec<f32> = (0..cw).map(|x| mul[usize::from(cfa.at(y, x))]).collect();
+            let mut g = 0;
+            let mut gain = || {
+                let v = gains[g];
+                g = if g + 1 == cw { 0 } else { g + 1 };
+                v
+            };
+            let src = &self.data[((ay + y) * self.width + ax) * cpp..];
+            let white = self.white[0];
+            let (outs, rest) = out.as_chunks_mut::<8>();
+            let mut x = 0;
+            for o in outs {
+                let v = std::array::from_fn::<f32, 8, _>(|l| f32::from(src[(x + l) * cpp]));
+                let (v, b) = (f32x8::from(v), f32x8::from(*o));
+                let k = f32x8::from(std::array::from_fn::<f32, 8, _>(|_| gain()));
+                let range = (f32x8::splat(white) - b).max(f32x8::splat(1.0));
+                let z = color::clamp8((v - b) / range * k, 0.0, 1.0);
+                *o = exposed8(z, lift).to_array();
+                x += 8;
+            }
+            for o in rest {
+                let (v, b) = (f32::from(src[x * cpp]), *o);
+                let range = (white - b).max(1.0);
+                *o = exposed(((v - b) / range * gain()).clamp(0.0, 1.0), lift);
+                x += 1;
+            }
         };
         let bayer = self.cfa.and_then(|cfa| cfa.as_bayer());
         let malvar = bayer.map(|b| demosaic::Malvar::new(aw, ah, b, mosaic));
         // Other patterns read the plane whole.
         let plane: Vec<f32> = match (self.cfa, bayer) {
-            (Some(_), None) => rows(aw, &|y, row| {
-                row.iter_mut()
-                    .enumerate()
-                    .for_each(|(x, o)| *o = mosaic(y, x))
-            }),
+            (Some(_), None) => rows(aw, &mosaic),
             _ => Vec::new(),
         };
         let difference = match (&self.cfa, bayer) {
@@ -83,11 +112,13 @@ impl Raw {
             }
         };
         // A warp reads anywhere in the image, so it needs it whole; without one each row
-        // goes straight on to colour.
-        let warped = self
+        // goes straight on to colour. Warped rows are made as the colour pass takes them.
+        let whole = self.warp.as_ref().map(|_| rows(aw * 3, &fill));
+        let warper = self
             .warp
             .as_ref()
-            .map(|warp| opcodes::warp(&rows(aw * 3, &fill), aw, ah, warp));
+            .zip(whole.as_deref())
+            .map(|(warp, rgb)| (rgb, opcodes::Warper::new(rgb, aw, ah, warp)));
 
         let to_srgb = color::srgb_from_camera(self.xyz_to_cam.as_ref());
         // With a profile's hue/saturation map, look table or tone curve: camera to linear
@@ -123,18 +154,44 @@ impl Raw {
                 || vec![0.0f32; aw * 3],
                 |line, (r, out)| {
                     let y = cy + r;
-                    let row = match &warped {
-                        Some(rgb) => &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3],
+                    let row = match &warper {
+                        Some((_, Some(warper))) => {
+                            warper.row(y, line);
+                            &line[cx * 3..(cx + cw) * 3]
+                        }
+                        Some((rgb, None)) => &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3],
                         None => {
                             fill(y, line);
                             &line[cx * 3..(cx + cw) * 3]
                         }
                     };
-                    for (px, o) in row
+                    let (rows8, rest) = row.as_chunks::<24>();
+                    let (outs8, outs_rest) = out.as_chunks_mut::<24>();
+                    // Eight pixels at a time, lane for lane the arithmetic below.
+                    for (px, o) in rows8.iter().zip(outs8) {
+                        let v: [f32x8; 3] = std::array::from_fn(|k| {
+                            f32x8::from(std::array::from_fn::<f32, 8, _>(|l| px[l * 3 + k]))
+                        });
+                        let rgb = match &lattice {
+                            Some(lattice) => {
+                                color::apply8(&back, lattice.apply8(color::apply8(&into, v)))
+                            }
+                            None => color::apply8(&to_srgb, v),
+                        };
+                        let at = rgb.map(|v| {
+                            (color::clamp8(v, 0.0, 1.0) * f32x8::splat(top) + f32x8::splat(0.5))
+                                .trunc_int()
+                                .to_array()
+                        });
+                        for (l, o) in o.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                            *o = std::array::from_fn(|k| curve[at[k][l] as usize]);
+                        }
+                    }
+                    for (px, o) in rest
                         .as_chunks::<3>()
                         .0
                         .iter()
-                        .zip(out.as_chunks_mut::<3>().0)
+                        .zip(outs_rest.as_chunks_mut::<3>().0)
                     {
                         let rgb = match &lattice {
                             Some(lattice) => {
@@ -176,6 +233,16 @@ fn exposed(x: f32, lift: f32) -> f32 {
     let z = (x - start) / (1.0 - start);
     let m = (lift - knee) / (1.0 - knee);
     (1.0 - (1.0 - knee) * (1.0 - z) / (1.0 + (m - 1.0) * z)) as f32
+}
+
+/// [`exposed`] eight at a time: lanes past the knee take the scalar curve.
+fn exposed8(x: f32x8, lift: f32) -> f32x8 {
+    let y = x * f32x8::splat(lift);
+    if lift <= 1.0 || y.simd_le(f32x8::splat(KNEE)).all() {
+        return y;
+    }
+    let x = x.to_array();
+    f32x8::from(std::array::from_fn::<f32, 8, _>(|l| exposed(x[l], lift)))
 }
 
 /// White-balance gains from the camera neutral, the smallest one, so no channel is

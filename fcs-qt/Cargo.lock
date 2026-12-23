@@ -1478,6 +1478,7 @@ dependencies = [
  "jxl-oxide",
  "rayon",
  "vstd",
+ "wide",
  "zune-jpeg",
 ]
 

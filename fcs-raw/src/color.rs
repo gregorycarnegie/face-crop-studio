@@ -1,6 +1,8 @@
 //! Colour: 3x3 matrices, chromaticity and colour temperature, Bradford adaptation, camera to
 //! sRGB, and the sRGB transfer curve.
 
+use wide::{f32x4, f32x8, i32x8};
+
 /// A 3x3 matrix, row by row.
 pub type Matrix = [[f32; 3]; 3];
 
@@ -49,6 +51,19 @@ pub fn lerp(a: &Matrix, b: &Matrix, g: f32) -> Matrix {
 
 pub fn apply(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2])
+}
+
+/// [`apply`] to eight colours at once: lane by lane the same sums, in the same order.
+pub fn apply8(m: &Matrix, v: [f32x8; 3]) -> [f32x8; 3] {
+    let s = f32x8::splat;
+    std::array::from_fn(|r| s(m[r][0]) * v[0] + s(m[r][1]) * v[1] + s(m[r][2]) * v[2])
+}
+
+/// [`f32::clamp`] lane by lane, to the bit: NaN stays NaN and -0.0 stays -0.0.
+pub fn clamp8(x: f32x8, lo: f32, hi: f32) -> f32x8 {
+    let (lo, hi) = (f32x8::splat(lo), f32x8::splat(hi));
+    let x = x.simd_lt(lo).select(lo, x);
+    x.simd_gt(hi).select(hi, x)
 }
 
 /// The inverse, or `None` for a (nearly) singular matrix.
@@ -317,7 +332,8 @@ const LATTICE: usize = 65;
 /// Each axis is indexed by the square root of its channel, giving darks as many points as
 /// lights.
 pub struct Lattice {
-    table: Vec<[f32; 3]>,
+    /// Each entry padded to four, so a corner is one load.
+    table: Vec<[f32; 4]>,
 }
 
 impl Lattice {
@@ -331,7 +347,8 @@ impl Lattice {
         for r in 0..LATTICE {
             for g in 0..LATTICE {
                 for b in 0..LATTICE {
-                    table.push(f([at(r), at(g), at(b)]));
+                    let [r, g, b] = f([at(r), at(g), at(b)]);
+                    table.push([r, g, b, 0.0]);
                 }
             }
         }
@@ -348,17 +365,51 @@ impl Lattice {
         let base = (i[0] * L + i[1]) * L + i[2];
         // The eight corners lie within one span of the table: one bounds check.
         let t = &self.table[base..base + L2 + L + 2];
+        let t = |k: usize| [t[k][0], t[k][1], t[k][2]];
         let lerp = |a: [f32; 3], b: [f32; 3], f: f32| -> [f32; 3] {
             std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
         };
         // Along blue, then green, then red.
-        let g0 = lerp(lerp(t[0], t[1], f[2]), lerp(t[L], t[L + 1], f[2]), f[1]);
+        let g0 = lerp(lerp(t(0), t(1), f[2]), lerp(t(L), t(L + 1), f[2]), f[1]);
         let g1 = lerp(
-            lerp(t[L2], t[L2 + 1], f[2]),
-            lerp(t[L2 + L], t[L2 + L + 1], f[2]),
+            lerp(t(L2), t(L2 + 1), f[2]),
+            lerp(t(L2 + L), t(L2 + L + 1), f[2]),
             f[1],
         );
         lerp(g0, g1, f[0])
+    }
+
+    /// [`Lattice::apply`] to eight colours at once, to the bit: the arithmetic runs eight
+    /// wide, the corners are fetched lane by lane.
+    pub fn apply8(&self, rgb: [f32x8; 3]) -> [f32x8; 3] {
+        const L: usize = LATTICE;
+        const L2: usize = LATTICE * LATTICE;
+        let p = rgb.map(|c| clamp8(c, 0.0, 1.0).sqrt() * f32x8::splat((L - 1) as f32));
+        // NaN truncates to 0, as `as usize` takes it.
+        let i = p.map(|x| x.trunc_int().min(i32x8::splat(L as i32 - 2)));
+        let f: [f32x8; 3] = std::array::from_fn(|k| p[k] - i[k].round_float());
+        let base =
+            ((i[0] * i32x8::splat(L as i32) + i[1]) * i32x8::splat(L as i32) + i[2]).to_array();
+        let f = f.map(f32x8::to_array);
+        let mut out = [[0.0f32; 8]; 3];
+        // Lane by lane, the three channels four wide (the fourth is padding).
+        for (lane, &b) in base.iter().enumerate() {
+            let t = &self.table[b as usize..b as usize + L2 + L + 2];
+            let c = |k: usize| f32x4::from(t[k]);
+            let [f0, f1, f2] = [0, 1, 2].map(|k| f32x4::splat(f[k][lane]));
+            let lerp = |a: f32x4, b: f32x4, f: f32x4| a + (b - a) * f;
+            let g0 = lerp(lerp(c(0), c(1), f2), lerp(c(L), c(L + 1), f2), f1);
+            let g1 = lerp(
+                lerp(c(L2), c(L2 + 1), f2),
+                lerp(c(L2 + L), c(L2 + L + 1), f2),
+                f1,
+            );
+            let v = lerp(g0, g1, f0).to_array();
+            for k in 0..3 {
+                out[k][lane] = v[k];
+            }
+        }
+        out.map(f32x8::from)
     }
 }
 

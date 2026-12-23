@@ -145,6 +145,16 @@ impl Black {
         base + self.rows.get(row).copied().unwrap_or(0.0)
             + self.cols.get(col).copied().unwrap_or(0.0)
     }
+
+    /// [`Black::at`] along row `row`, a column to each of `out`, without a division each.
+    pub fn row(&self, row: usize, s: usize, cpp: usize, out: &mut [f32]) {
+        let (rr, rc) = self.repeat;
+        let levels = &self.levels[(row % rr) * rc * cpp..];
+        let down = self.rows.get(row).copied().unwrap_or(0.0);
+        for ((col, o), c) in out.iter_mut().enumerate().zip((0..rc).cycle()) {
+            *o = levels[c * cpp + s] + down + self.cols.get(col).copied().unwrap_or(0.0);
+        }
+    }
 }
 
 /// Whether `bytes` is a DNG: a TIFF whose first directory has DNGVersion.
@@ -1047,6 +1057,24 @@ mod tests {
     use crate::jpeg::tests::encode;
     use googletest::prelude::*;
     use rstest::rstest;
+
+    #[gtest]
+    fn black_row_matches_at() {
+        let black = Black {
+            repeat: (2, 3),
+            levels: (0..12).map(|v| v as f32 * 10.0).collect(),
+            rows: vec![0.5, 1.5, 2.5],
+            cols: vec![0.25, 0.75, 1.25, 1.75],
+        };
+        for row in 0..4 {
+            for s in 0..2 {
+                let mut out = [0.0; 7];
+                black.row(row, s, 2, &mut out);
+                let want: Vec<f32> = (0..7).map(|col| black.at(row, col, s, 2)).collect();
+                expect_that!(out.to_vec(), eq(&want), "row {row} sample {s}");
+            }
+        }
+    }
 
     /// One directory entry to write: tag, TIFF type and values (bytes for BYTE/UNDEFINED,
     /// numerator-denominator pairs for RATIONAL).

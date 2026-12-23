@@ -7,6 +7,7 @@
 //! samples, then red and blue as green plus the nearby difference from green.
 
 use rayon::prelude::*;
+use wide::f32x8;
 
 /// A colour filter's repeating pattern (0 red, 1 green, 2 blue), row by row from the
 /// active area's top-left corner: 2x2 for Bayer sensors, 6x6 for X-Trans.
@@ -81,7 +82,9 @@ pub fn by_difference(plane: &[f32], width: usize, height: usize, cfa: &Cfa) -> V
 /// (0 red, 1 green, 2 blue, row by row) into interleaved RGB clamped to [0, 1].
 #[cfg(test)]
 pub fn malvar(plane: &[f32], width: usize, height: usize, cfa: [u8; 4]) -> Vec<f32> {
-    let m = Malvar::new(width, height, cfa, |y, x| plane[y * width + x]);
+    let m = Malvar::new(width, height, cfa, |y, row: &mut [f32]| {
+        row.copy_from_slice(&plane[y * width..(y + 1) * width])
+    });
     all_rows(width, height, |y, row| m.row(y, row))
 }
 
@@ -236,6 +239,13 @@ impl<'a> Difference<'a> {
     }
 }
 
+// Which of Malvar's sums a channel takes, in `row`'s eight-wide loop.
+const ROW: usize = 0;
+const COL: usize = 1;
+const CENTRE: usize = 2;
+const GREEN: usize = 3;
+const OPPOSITE: usize = 4;
+
 /// Malvar's demosaic ([`malvar`]) a row at a time, from the plane padded once.
 pub struct Malvar {
     padded: Vec<f32>,
@@ -244,15 +254,15 @@ pub struct Malvar {
 }
 
 impl Malvar {
-    /// From the plane's samples as `sample` gives them at row and column.
+    /// From the plane's rows as `row` fills them.
     pub fn new(
         width: usize,
         height: usize,
         cfa: [u8; 4],
-        sample: impl Fn(usize, usize) -> f32 + Sync,
+        row: impl Fn(usize, &mut [f32]) + Sync,
     ) -> Self {
         Malvar {
-            padded: pad(width, height, sample),
+            padded: pad(width, height, row),
             width,
             cfa,
         }
@@ -261,7 +271,58 @@ impl Malvar {
     /// Row `y`'s interleaved RGB.
     pub fn row(&self, y: usize, out: &mut [f32]) {
         let (pw, padded, cfa) = (self.width + 4, &self.padded, self.cfa);
-        for (x, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let (eights, _) = out.as_chunks_mut::<24>();
+        let done = eights.len() * 8;
+        // Eight pixels at a time, every lane working both sites' sums as the loop below
+        // does, then taking its own: a row's sites alternate by column, from an even one.
+        let sources = [0, 1].map(|p| {
+            let colour = cfa[(y & 1) * 2 + p];
+            if colour == 1 {
+                if cfa[(y & 1) * 2 + (1 - p)] == 0 {
+                    [ROW, CENTRE, COL]
+                } else {
+                    [COL, CENTRE, ROW]
+                }
+            } else if colour == 0 {
+                [CENTRE, GREEN, OPPOSITE]
+            } else {
+                [OPPOSITE, GREEN, CENTRE]
+            }
+        });
+        let even =
+            f32x8::from([0, 1, 2, 3, 4, 5, 6, 7].map(|l| if l % 2 == 0 { -1.0 } else { 1.0 }))
+                .simd_lt(f32x8::ZERO);
+        for (chunk, px) in eights.iter_mut().enumerate() {
+            let at = (y + 2) * pw + chunk * 8 + 2;
+            let v = |dy: isize, dx: isize| {
+                let i = (at as isize + dy * pw as isize + dx) as usize;
+                f32x8::from(&padded[i..i + 8])
+            };
+            let s = f32x8::splat;
+            let centre = v(0, 0);
+            let cross_far = v(-2, 0) + v(2, 0) + v(0, -2) + v(0, 2);
+            let diagonal = v(-1, -1) + v(-1, 1) + v(1, -1) + v(1, 1);
+            let along_row =
+                (s(5.0) * centre + s(4.0) * (v(0, -1) + v(0, 1)) - (v(0, -2) + v(0, 2)) - diagonal
+                    + s(0.5) * (v(-2, 0) + v(2, 0)))
+                    / s(8.0);
+            let along_col =
+                (s(5.0) * centre + s(4.0) * (v(-1, 0) + v(1, 0)) - (v(-2, 0) + v(2, 0)) - diagonal
+                    + s(0.5) * (v(0, -2) + v(0, 2)))
+                    / s(8.0);
+            let cross = v(-1, 0) + v(1, 0) + v(0, -1) + v(0, 1);
+            let green = (s(4.0) * centre + s(2.0) * cross - cross_far) / s(8.0);
+            let opposite = (s(6.0) * centre + s(2.0) * diagonal - s(1.5) * cross_far) / s(8.0);
+            let sums = [along_row, along_col, centre, green, opposite];
+            let rgb: [[f32; 8]; 3] = std::array::from_fn(|k| {
+                let pick = even.select(sums[sources[0][k]], sums[sources[1][k]]);
+                crate::color::clamp8(pick, 0.0, 1.0).to_array()
+            });
+            for (l, o) in px.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *o = [rgb[0][l], rgb[1][l], rgb[2][l]];
+            }
+        }
+        for (x, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate().skip(done) {
             let at = (y + 2) * pw + x + 2;
             let v = |dy: isize, dx: isize| padded[(at as isize + dy * pw as isize + dx) as usize];
             let centre = v(0, 0);
@@ -300,9 +361,9 @@ impl Malvar {
     }
 }
 
-/// `plane` with two reflected pixels on every side. Reflecting about the edge pixel keeps
-/// every padded pixel's filter colour that of its position.
-fn pad(width: usize, height: usize, sample: impl Fn(usize, usize) -> f32 + Sync) -> Vec<f32> {
+/// The plane whose rows `fill` gives, with two reflected pixels on every side. Reflecting
+/// about the edge pixel keeps every padded pixel's filter colour that of its position.
+fn pad(width: usize, height: usize, fill: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
     let reflect = |i: isize, n: usize| -> usize {
         let n = n as isize;
         let r = if i < 0 {
@@ -316,15 +377,16 @@ fn pad(width: usize, height: usize, sample: impl Fn(usize, usize) -> f32 + Sync)
     };
     let pw = width + 4;
     let mut padded = vec![0.0f32; pw * (height + 4)];
-    padded
-        .par_chunks_exact_mut(pw)
-        .enumerate()
-        .for_each(|(py, row)| {
-            let sy = reflect(py as isize - 2, height);
-            for (px, o) in row.iter_mut().enumerate() {
-                *o = sample(sy, reflect(px as isize - 2, width));
+    padded.par_chunks_exact_mut(pw).enumerate().for_each_init(
+        || vec![0.0f32; width],
+        |line, (py, row)| {
+            fill(reflect(py as isize - 2, height), line);
+            row[2..2 + width].copy_from_slice(line);
+            for px in [0, 1, width + 2, width + 3] {
+                row[px] = line[reflect(px as isize - 2, width)];
             }
-        });
+        },
+    );
     padded
 }
 
@@ -466,7 +528,7 @@ mod tests {
     fn padding_reflects_about_the_edge_pixels() {
         // A 5x3 plane numbered row by row; two reflected pixels on every side.
         let plane: Vec<f32> = (0..15).map(|v| v as f32).collect();
-        let padded = pad(5, 3, |y, x| plane[y * 5 + x]);
+        let padded = pad(5, 3, |y, row| row.copy_from_slice(&plane[y * 5..y * 5 + 5]));
         let row = |r: usize| padded[r * 9..(r + 1) * 9].to_vec();
         assert_that!(row(2), eq(&[2.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0]));
         // Row -2 reflects to row 2, row -1 to row 1, and row 3 (past the bottom) to row 1.

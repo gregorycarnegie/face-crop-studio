@@ -433,47 +433,110 @@ fn fix_pixels(stage: &mut Stage, mask: &[bool]) {
     }
 }
 
-/// The demosaiced `w` x `h` RGB image corrected for distortion: each pixel taken, between
-/// its four nearest, from where the lens put it.
-pub(crate) fn warp(rgb: &[f32], w: usize, h: usize, warp: &Warp) -> Vec<f32> {
-    let (cx, cy) = (warp.centre[0] * w as f64, warp.centre[1] * h as f64);
-    let far = [
-        (0.0, 0.0),
-        (w as f64, 0.0),
-        (0.0, h as f64),
-        (w as f64, h as f64),
-    ]
-    .iter()
-    .map(|(x, y)| (x - cx).hypot(y - cy))
-    .fold(0.0, f64::max);
-    if w == 0 || h == 0 || !far.is_finite() || far <= 0.0 {
-        return rgb.to_vec();
+/// A sample's corners (x0, y0, x1, y1) and its weights across and down.
+type Lands = (usize, usize, usize, usize, f32, f32);
+
+/// The corners and weights of the sample at (`sx`, `sy`), held to the `w` x `h` image.
+fn corners(sx: f64, sy: f64, w: usize, h: usize) -> Lands {
+    let (sx, sy) = (sx.clamp(0.0, (w - 1) as f64), sy.clamp(0.0, (h - 1) as f64));
+    let (x0, y0) = (sx as usize, sy as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    (
+        x0,
+        y0,
+        x1,
+        y1,
+        (sx - x0 as f64) as f32,
+        (sy - y0 as f64) as f32,
+    )
+}
+
+/// The demosaiced `w` x `h` RGB image corrected for distortion, a row at a time: each pixel
+/// taken, between its four nearest, from where the lens put it.
+pub(crate) struct Warper<'a> {
+    rgb: &'a [f32],
+    w: usize,
+    h: usize,
+    warp: &'a Warp,
+    /// The centre and the distance from it to the farthest corner, in pixels.
+    centre: (f64, f64),
+    far: f64,
+    /// Whether each channel's plane matches the one before, bit for bit (so it lands where
+    /// that one does).
+    shared: [bool; 3],
+    /// Each column's distance from the centre across, as a fraction of `far`.
+    across: Vec<f64>,
+}
+
+impl<'a> Warper<'a> {
+    /// `None` when the image or its centre leaves no distance to scale by: it stays as it is.
+    pub(crate) fn new(rgb: &'a [f32], w: usize, h: usize, warp: &'a Warp) -> Option<Self> {
+        let (cx, cy) = (warp.centre[0] * w as f64, warp.centre[1] * h as f64);
+        let far = [
+            (0.0, 0.0),
+            (w as f64, 0.0),
+            (0.0, h as f64),
+            (w as f64, h as f64),
+        ]
+        .iter()
+        .map(|(x, y)| (x - cx).hypot(y - cy))
+        .fold(0.0, f64::max);
+        if w == 0 || h == 0 || !far.is_finite() || far <= 0.0 {
+            return None;
+        }
+        let plane = |c: usize| warp.planes[c.min(warp.planes.len() - 1)];
+        let same =
+            |a: [f64; 6], b: [f64; 6]| a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
+        Some(Warper {
+            rgb,
+            w,
+            h,
+            warp,
+            centre: (cx, cy),
+            far,
+            shared: [false, same(plane(0), plane(1)), same(plane(1), plane(2))],
+            across: (0..w).map(|x| (x as f64 + 0.5 - cx) / far).collect(),
+        })
     }
-    let mut out = vec![0.0; rgb.len()];
-    out.par_chunks_exact_mut(w * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for x in 0..w {
-                let (dx, dy) = ((x as f64 + 0.5 - cx) / far, (y as f64 + 0.5 - cy) / far);
-                let r2 = dx * dx + dy * dy;
-                for c in 0..3 {
-                    let [k0, k1, k2, k3, t0, t1] = warp.planes[c.min(warp.planes.len() - 1)];
+
+    /// Row `y`, interleaved RGB, into `row`.
+    pub(crate) fn row(&self, y: usize, row: &mut [f32]) {
+        let (w, h, rgb, far) = (self.w, self.h, self.rgb, self.far);
+        let (cx, cy) = self.centre;
+        let dy = (y as f64 + 0.5 - cy) / far;
+        for (x, &dx) in self.across.iter().enumerate() {
+            let r2 = dx * dx + dy * dy;
+            let mut lands = (0, 0, 0, 0, 0.0f32, 0.0f32);
+            for c in 0..3 {
+                if !self.shared[c] {
+                    let [k0, k1, k2, k3, t0, t1] =
+                        self.warp.planes[c.min(self.warp.planes.len() - 1)];
                     let radial = k0 + r2 * (k1 + r2 * (k2 + r2 * k3));
                     let sx = dx * radial + 2.0 * t0 * dx * dy + t1 * (r2 + 2.0 * dx * dx);
                     let sy = dy * radial + t0 * (r2 + 2.0 * dy * dy) + 2.0 * t1 * dx * dy;
                     // Back from where the pixel centre lands to sample indices.
-                    let (sx, sy) = (cx + sx * far - 0.5, cy + sy * far - 0.5);
-                    let (sx, sy) = (sx.clamp(0.0, (w - 1) as f64), sy.clamp(0.0, (h - 1) as f64));
-                    let (x0, y0) = (sx as usize, sy as usize);
-                    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-                    let (fx, fy) = ((sx - x0 as f64) as f32, (sy - y0 as f64) as f32);
-                    let at = |yy: usize, xx: usize| rgb[(yy * w + xx) * 3 + c];
-                    let top = at(y0, x0) + (at(y0, x1) - at(y0, x0)) * fx;
-                    let bottom = at(y1, x0) + (at(y1, x1) - at(y1, x0)) * fx;
-                    row[x * 3 + c] = top + (bottom - top) * fy;
+                    lands = corners(cx + sx * far - 0.5, cy + sy * far - 0.5, w, h);
                 }
+                let (x0, y0, x1, y1, fx, fy) = lands;
+                let at = |yy: usize, xx: usize| rgb[(yy * w + xx) * 3 + c];
+                let top = at(y0, x0) + (at(y0, x1) - at(y0, x0)) * fx;
+                let bottom = at(y1, x0) + (at(y1, x1) - at(y1, x0)) * fx;
+                row[x * 3 + c] = top + (bottom - top) * fy;
             }
-        });
+        }
+    }
+}
+
+/// The whole of [`Warper`]'s image.
+#[cfg(test)]
+pub(crate) fn warp(rgb: &[f32], w: usize, h: usize, warp: &Warp) -> Vec<f32> {
+    let Some(warper) = Warper::new(rgb, w, h, warp) else {
+        return rgb.to_vec();
+    };
+    let mut out = vec![0.0; rgb.len()];
+    out.par_chunks_exact_mut(w * 3)
+        .enumerate()
+        .for_each(|(y, row)| warper.row(y, row));
     out
 }
 
