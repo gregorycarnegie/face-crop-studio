@@ -69,7 +69,7 @@ fcs-video = { path = "fcs-video" }
 anyhow = "1.0.105"
 env_logger = "0.11.13"
 log = "0.4.35"
-thiserror = "2.0.23"
+thiserror = "2.0.24"
 
 # CLI
 clap = { version = "4.6.10", features = ["derive"] }
