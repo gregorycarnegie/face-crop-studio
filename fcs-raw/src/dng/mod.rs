@@ -23,6 +23,7 @@ pub(crate) const NEW_SUBFILE_TYPE: u16 = 254;
 pub(crate) const PLANAR_CONFIGURATION: u16 = 284;
 pub(crate) const SAMPLE_FORMAT: u16 = 339;
 pub(crate) const DNG_VERSION: u16 = 50706;
+pub(crate) const UNIQUE_CAMERA_MODEL: u16 = 50708;
 pub(crate) const CFA_LAYOUT: u16 = 50711;
 pub(crate) const LINEARIZATION_TABLE: u16 = 50712;
 pub(crate) const BLACK_LEVEL_REPEAT_DIM: u16 = 50713;
@@ -210,7 +211,12 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             _ => 0.0,
         })
     };
-    let exposure = (ev(BASELINE_EXPOSURE)? + ev(BASELINE_EXPOSURE_OFFSET)?).clamp(-16.0, 16.0);
+    let mut exposure = (ev(BASELINE_EXPOSURE)? + ev(BASELINE_EXPOSURE_OFFSET)?).clamp(-16.0, 16.0);
+    // Blackmagic's cameras ask for +2 to +4 EV on data already well exposed.
+    let model = tiff.bytes_of(&ifd0, UNIQUE_CAMERA_MODEL).ok().flatten();
+    if model.is_some_and(|m| m.starts_with(b"Blackmagic")) {
+        exposure = exposure.min(1.0);
+    }
     let orientation = tiff.uint_or(&ifd0, ORIENTATION, 1)?;
     Ok(Raw {
         width: w,

@@ -74,7 +74,7 @@ fn build(mut fields: Vec<Field>, tiles: &[Vec<u8>], tiled: bool, little: bool) -
     };
     let encode = |f: &Field| -> Vec<u8> {
         let width = match f.1 {
-            1 | 7 => 1,
+            1 | 2 | 7 => 1,
             3 => 2,
             _ => 4,
         };
@@ -794,6 +794,26 @@ fn signed(tag: u16, n: i32, d: i32) -> Field {
 #[case::no_value(vec![Field(BASELINE_EXPOSURE, 10, vec![])], 0.0)]
 #[case::a_zero_denominator(vec![signed(BASELINE_EXPOSURE, 1, 0)], 0.0)]
 fn baseline_exposure_is_read_with_its_offset(#[case] extra: Vec<Field>, #[case] ev: f32) {
+    assert_that!(
+        decode(&cfa_dng(12, true, extra).0).unwrap().exposure,
+        eq(ev)
+    );
+}
+
+#[rstest]
+#[case::held("Blackmagic URSA 4K\0", 4, 1.0)]
+#[case::already_low("Blackmagic URSA 4K\0", -1, -1.0)]
+#[case::another_maker("Sigma fp\0", 4, 4.0)]
+fn a_blackmagic_cameras_exposure_is_held_to_1_ev(
+    #[case] model: &str,
+    #[case] asked: i32,
+    #[case] ev: f32,
+) {
+    let model = model.bytes().map(u32::from).collect();
+    let extra = vec![
+        Field(UNIQUE_CAMERA_MODEL, 2, model),
+        signed(BASELINE_EXPOSURE, asked, 1),
+    ];
     assert_that!(
         decode(&cfa_dng(12, true, extra).0).unwrap().exposure,
         eq(ev)

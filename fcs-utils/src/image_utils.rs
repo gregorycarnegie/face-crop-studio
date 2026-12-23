@@ -89,9 +89,7 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         std::fs::read(path).with_context(|| format!("failed to open image {}", path.display()))?;
     // A panic on a file nobody has tried yet must cost that file, not the batch.
     let decoded = std::panic::catch_unwind(|| -> fcs_raw::Result<_> {
-        let mut raw = fcs_raw::decode(&bytes)?;
-        // Blackmagic DNGs ask for +2 to +4 EV on data already well exposed.
-        raw.exposure = raw.exposure.min(1.0);
+        let raw = fcs_raw::decode(&bytes)?;
         Ok((raw.develop()?, raw.orientation, raw.partial))
     });
     let (developed, orientation, partial) = decoded

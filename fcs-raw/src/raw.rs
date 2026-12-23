@@ -43,8 +43,8 @@ pub struct Raw {
     pub tone_curve: Option<Vec<[f32; 2]>>,
     /// The exposure to develop at, in EV: BaselineExposure plus the profile's
     /// BaselineExposureOffset. Set it before [`Raw::develop`] to override what the file
-    /// asks for: `0.0` develops as LibRaw and rawler do, and `exposure.min(1.0)` tames the
-    /// +2 to +4 EV some cinema cameras (Blackmagic) declare on data already well exposed.
+    /// asks for: `0.0` develops as LibRaw and rawler do. A Blackmagic camera's is held to +1,
+    /// as they declare +2 to +4 EV on data already well exposed.
     pub exposure: f32,
     /// A lens distortion correction to apply after demosaicing (the DNG's
     /// WarpRectilinear opcode), if the file asks for one.
