@@ -180,9 +180,10 @@ fn floor_half(a: i32, b: i32) -> (h: i32)
     }
 }
 
-/// Rebuild row `row` of a lossless JPEG in `out` from its decoded differences: each sample
-/// becomes its [`predicted`] value plus its difference, modulo 2^16. Earlier samples, which
-/// the predictions read, and every other row are left alone.
+/// Rebuild row `row` of a lossless JPEG in `out` from its decoded differences, from
+/// `diffs[at]` on: each sample becomes its [`predicted`] value plus its difference, modulo
+/// 2^16. Earlier samples, which the predictions read, and every other row are left alone.
+#[allow(clippy::too_many_arguments)]
 pub fn reconstruct_row(
     out: &mut [u16],
     row: usize,
@@ -191,17 +192,18 @@ pub fn reconstruct_row(
     predictor: u8,
     initial: u16,
     diffs: &[i32],
+    at: usize,
 )
     requires
         1 <= n <= stride,
-        diffs.len() == stride,
+        at + stride <= diffs.len(),
         (row + 1) * stride <= old(out).len(),
-        forall|k: int| 0 <= k < stride ==> -32768 < #[trigger] diffs[k] <= 32768,
+        forall|k: int| 0 <= k < stride ==> -32768 < #[trigger] diffs[at + k] <= 32768,
     ensures
         final(out).len() == old(out).len(),
         forall|k: int| 0 <= k < stride ==> #[trigger] final(out)[row * stride + k] as int
             == (predicted(final(out)@, row as int, k, n as int, stride as int, predictor,
-                initial as int) + diffs[k]) % 65536,
+                initial as int) + diffs[at + k]) % 65536,
         forall|j: int| 0 <= j < old(out).len() && (j < row * stride || j >= (row + 1) * stride)
             ==> #[trigger] final(out)[j] == old(out)[j],
 {
@@ -214,14 +216,14 @@ pub fn reconstruct_row(
         invariant
             out.len() == old(out).len(),
             1 <= n <= stride,
-            diffs.len() == stride,
+            at + stride <= diffs.len(),
             base == row * stride,
             base + stride <= out.len(),
-            forall|q: int| 0 <= q < stride ==> -32768 < #[trigger] diffs[q] <= 32768,
+            forall|q: int| 0 <= q < stride ==> -32768 < #[trigger] diffs[at + q] <= 32768,
             k <= stride,
             forall|j: int| 0 <= j < k ==> #[trigger] out[base + j] as int
                 == (predicted(out@, row as int, j, n as int, stride as int, predictor,
-                    initial as int) + diffs[j]) % 65536,
+                    initial as int) + diffs[at + j]) % 65536,
             forall|j: int| 0 <= j < out.len() && (j < base || j >= base + k)
                 ==> #[trigger] out[j] == old(out)[j],
         decreases stride - k,
@@ -264,11 +266,11 @@ pub fn reconstruct_row(
                 initial as int));
         }
         // Adding 2 * 2^16 makes the sum non-negative without changing it modulo 2^16.
-        let v = ((p + diffs[k] + 131072) as u32 % 65536) as u16;
+        let v = ((p + diffs[at + k] + 131072) as u32 % 65536) as u16;
         let ghost before = out@;
         out[i] = v;
         proof {
-            assert(v as int == (p + diffs[k as int]) % 65536);
+            assert(v as int == (p + diffs[at + k as int]) % 65536);
             // Every prediction reads only samples before its own, which this write left alone.
             assert forall|j: int| 0 <= j <= k implies #[trigger]
                 predicted(out@, row as int, j, n as int, stride as int, predictor, initial as int)
@@ -276,7 +278,7 @@ pub fn reconstruct_row(
                     initial as int) by {}
             assert forall|j: int| 0 <= j < k + 1 implies #[trigger] out[base + j] as int
                 == (predicted(out@, row as int, j, n as int, stride as int, predictor,
-                    initial as int) + diffs[j]) % 65536 by {
+                    initial as int) + diffs[at + j]) % 65536 by {
                 if j < k {
                     assert(out[base + j] == before[base + j]);
                 }
@@ -335,8 +337,8 @@ mod tests {
         // Two rows of two 1-component samples; the second row exercises the 2-D predictors.
         for predictor in 1..=7 {
             let mut out = vec![0; 4];
-            reconstruct_row(&mut out, 0, 2, 1, predictor, 128, &[-108, 2]); // 20, 22
-            reconstruct_row(&mut out, 1, 2, 1, predictor, 128, &[1, 0]); // 21, then predicted
+            reconstruct_row(&mut out, 0, 2, 1, predictor, 128, &[-108, 2], 0); // 20, 22
+            reconstruct_row(&mut out, 1, 2, 1, predictor, 128, &[1, 0], 0); // 21, then predicted
             assert_eq!(out[..3], [20, 22, 21], "predictor {predictor}");
             // a = 21 (left), b = 22 (above), c = 20 (above left)
             let predicted = match predictor {
@@ -357,7 +359,7 @@ mod tests {
         );
         // Wrapping modulo 2^16 and the 32768 difference.
         let mut out = vec![0; 2];
-        reconstruct_row(&mut out, 0, 2, 1, 1, 32768, &[32768, -1]);
+        reconstruct_row(&mut out, 0, 2, 1, 1, 32768, &[32768, -1], 0);
         assert_eq!(out, [0, 65535]);
     }
 }

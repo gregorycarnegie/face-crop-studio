@@ -35,6 +35,13 @@ pub fn difference(table: &Huffman, bits: &mut Bits, dng_1_0: bool) -> (r: Result
         final(bits).inv(),
         r matches Ok(d) ==> -32768 < d <= 32768,
 {
+    // Most differences fit one 12-bit prefix lookup, code and extra bits together.
+    let window = bits.peek16();
+    let e = table.diff_entry(window);
+    if e != 0 {
+        bits.consume((e % 16) as u32);
+        return Ok((e / 16) as i32 - 2048);
+    }
     let symbol = match table.decode_symbol(bits) {
         Some(s) => s,
         None => return Err(Fault::Code),
@@ -70,82 +77,136 @@ pub fn difference(table: &Huffman, bits: &mut Bits, dng_1_0: bool) -> (r: Result
     }
 }
 
-/// Decode the rows of `out` from one restart interval (or the whole scan), component `k` of
-/// a pixel from `tables[k % n]`: its first row is predicted as a scan's first row is.
-pub fn rows(
+/// The differences of as many `stride`-sample rows as `diffs` holds, read in turn from
+/// `bits`: component `k` of a pixel from `tables[k % n]`. An image without columns has none.
+pub fn diff_rows(
     bits: &mut Bits,
     tables: &[&Huffman],
-    out: &mut [u16],
+    diffs: &mut Vec<i32>,
     stride: usize,
-    predictor: u8,
-    initial: u16,
     dng_1_0: bool,
 ) -> (r: Result<(), Fault>)
     requires
         old(bits).inv(),
         forall|i: int| 0 <= i < tables.len() ==> (#[trigger] tables[i]).wf(),
+        forall|k: int| 0 <= k < old(diffs).len() ==> -32768 < #[trigger] old(diffs)[k] <= 32768,
     ensures
         final(bits).inv(),
-        final(out).len() == old(out).len(),
+        final(diffs).len() == old(diffs).len(),
+        forall|k: int| 0 <= k < final(diffs).len() ==> -32768 < #[trigger] final(diffs)[k] <= 32768,
 {
     let n = tables.len();
-    // An image without columns has no rows to decode.
     if n == 0 || stride < n {
         return Ok(());
     }
-    let mut diffs: Vec<i32> = Vec::with_capacity(stride);
-    while diffs.len() < stride
-        invariant
-            diffs.len() <= stride,
-            forall|k: int| 0 <= k < diffs.len() ==> -32768 < #[trigger] diffs[k] <= 32768,
-        decreases stride - diffs.len(),
-    {
-        diffs.push(0);
-    }
-    let count = out.len() / stride;
+    let count = diffs.len() / stride;
     let mut row: usize = 0;
+    let mut base: usize = 0;
     while row < count
         invariant
             bits.inv(),
             forall|i: int| 0 <= i < tables.len() ==> (#[trigger] tables[i]).wf(),
             1 <= n <= stride,
             n == tables.len(),
-            diffs.len() == stride,
-            forall|k: int| 0 <= k < stride ==> -32768 < #[trigger] diffs[k] <= 32768,
-            out.len() == old(out).len(),
-            count == out.len() / stride,
+            diffs.len() == old(diffs).len(),
+            forall|k: int| 0 <= k < diffs.len() ==> -32768 < #[trigger] diffs[k] <= 32768,
+            count == diffs.len() / stride,
+            row <= count,
+            base == row * stride,
         decreases count - row,
     {
+        proof {
+            lemma_fundamental_div_mod(diffs.len() as int, stride as int);
+            assert(base + stride <= diffs.len()) by (nonlinear_arith)
+                requires row < count, count == diffs.len() / stride, stride > 0, base == row * stride,
+                    diffs.len() == stride * (diffs.len() / stride) + diffs.len() % stride,
+                    diffs.len() % stride >= 0;
+        }
         let mut k: usize = 0;
+        // Component `k % n`, counted rather than divided for on every sample.
+        let mut c: usize = 0;
         while k < stride
             invariant
                 bits.inv(),
                 forall|i: int| 0 <= i < tables.len() ==> (#[trigger] tables[i]).wf(),
                 1 <= n <= stride,
                 n == tables.len(),
-                diffs.len() == stride,
-                forall|j: int| 0 <= j < stride ==> -32768 < #[trigger] diffs[j] <= 32768,
-                out.len() == old(out).len(),
+                c < n,
+                base + stride <= diffs.len(),
+                diffs.len() == old(diffs).len(),
+                forall|j: int| 0 <= j < diffs.len() ==> -32768 < #[trigger] diffs[j] <= 32768,
             decreases stride - k,
         {
-            let d = match difference(tables[k % n], bits, dng_1_0) {
+            let d = match difference(tables[c], bits, dng_1_0) {
                 Ok(d) => d,
                 Err(e) => return Err(e),
             };
-            diffs.set(k, d);
+            diffs.set(base + k, d);
             k += 1;
+            c = if c + 1 == n { 0 } else { c + 1 };
         }
         proof {
+            assert((row + 1) * stride == base + stride) by (nonlinear_arith)
+                requires base == row * stride;
+        }
+        row += 1;
+        base += stride;
+    }
+    Ok(())
+}
+
+/// Rebuild the rows of `out` from row `first` on, as many as `diffs` holds differences for,
+/// `n` components to a pixel.
+pub fn reconstruct_rows(
+    out: &mut [u16],
+    first: usize,
+    stride: usize,
+    n: usize,
+    predictor: u8,
+    initial: u16,
+    diffs: &Vec<i32>,
+)
+    requires
+        forall|k: int| 0 <= k < diffs.len() ==> -32768 < #[trigger] diffs[k] <= 32768,
+    ensures
+        final(out).len() == old(out).len(),
+{
+    if stride < n || n == 0 {
+        return;
+    }
+    let count = diffs.len() / stride;
+    let rows = out.len() / stride;
+    if first > rows || count > rows - first {
+        return;
+    }
+    let mut r: usize = 0;
+    while r < count
+        invariant
+            1 <= n <= stride,
+            out.len() == old(out).len(),
+            rows == out.len() / stride,
+            first + count <= rows,
+            count == diffs.len() / stride,
+            forall|k: int| 0 <= k < diffs.len() ==> -32768 < #[trigger] diffs[k] <= 32768,
+            r <= count,
+        decreases count - r,
+    {
+        proof {
+            lemma_fundamental_div_mod(diffs.len() as int, stride as int);
             lemma_fundamental_div_mod(out.len() as int, stride as int);
-            assert((row + 1) * stride <= out.len()) by (nonlinear_arith)
-                requires row < count, count == out.len() / stride, stride > 0,
+            assert(r * stride + stride <= diffs.len() && 0 <= r * stride) by (nonlinear_arith)
+                requires r < count, count == diffs.len() / stride, stride > 0,
+                    diffs.len() == stride * (diffs.len() / stride) + diffs.len() % stride,
+                    diffs.len() % stride >= 0;
+            assert((first + r + 1) * stride <= out.len()) by (nonlinear_arith)
+                requires first + r < rows, rows == out.len() / stride, stride > 0,
                     out.len() == stride * (out.len() / stride) + out.len() % stride,
                     out.len() % stride >= 0;
         }
-        tiles::reconstruct_row(out, row, stride, n, predictor, initial, diffs.as_slice());
-        row += 1;
+        let at = r * stride;
+        tiles::reconstruct_row(out, first + r, stride, n, predictor, initial, diffs.as_slice(), at);
+        r += 1;
     }
-    Ok(())
 }
 
 /// Decode a subsampled scan predicted from the left (predictor 1): each MCU is `luma` luma

@@ -48,6 +48,22 @@ impl<'a> Bits<'a> {
             final(self).count > 56,
             final(self).data == old(self).data,
     {
+        let c = self.count;
+        let p = self.pos;
+        if c <= 56 && p + 8 <= self.data.len() {
+            // Eight bytes in reach: one load. Of byte `k`, only its top bits land in `buf`,
+            // under `count`, where the next fill ORs the same byte again.
+            let d = self.data;
+            let word = (d[p] as u64) << 56u64 | (d[p + 1] as u64) << 48u64
+                | (d[p + 2] as u64) << 40u64 | (d[p + 3] as u64) << 32u64
+                | (d[p + 4] as u64) << 24u64 | (d[p + 5] as u64) << 16u64
+                | (d[p + 6] as u64) << 8u64 | d[p + 7] as u64;
+            let k = (56 - c) / 8 + 1;
+            self.buf |= word >> (c as u64);
+            self.pos = p + k as usize;
+            self.count = c + 8 * k;
+            return;
+        }
         while self.count <= 56
             invariant
                 self.wf(),
@@ -69,10 +85,12 @@ impl<'a> Bits<'a> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).count > 56,
+            final(self).count >= 16,
             final(self).data == old(self).data,
     {
-        self.fill();
+        if self.count < 16 {
+            self.fill();
+        }
         (self.buf >> 48u64) as u16
     }
 
@@ -105,7 +123,9 @@ impl<'a> Bits<'a> {
             assert(0u32 < (1u32 << 0u32)) by (bit_vector);
             return 0;
         }
-        self.fill();
+        if self.count < n {
+            self.fill();
+        }
         let buf = self.buf;
         let v = (buf >> ((64 - n) as u64)) as u32;
         proof {

@@ -204,7 +204,7 @@ fn decode(
                         continue;
                     }
                     let bits = &mut Bits::new(coded);
-                    jpeg_lines::rows(
+                    decode_rows(
                         bits,
                         &comp_tables,
                         chunk,
@@ -224,6 +224,47 @@ fn decode(
             _ => {} // APPn, COM, DQT and the like
         }
     }
+}
+
+/// Decode the rows of `out` from one restart interval (or the whole scan). The differences
+/// are one chain, but a band of rows needs only the rows above it to be rebuilt: rebuild one
+/// band while the next is read. Both halves are proved in jpeg_lines.rs.
+fn decode_rows(
+    bits: &mut Bits,
+    tables: &[&Huffman],
+    out: &mut [u16],
+    stride: usize,
+    predictor: u8,
+    initial: u16,
+    dng_1_0: bool,
+) -> std::result::Result<(), Fault> {
+    const BAND: usize = 32;
+    let n = tables.len();
+    let count = out.len() / stride.max(1);
+    let mut read = |first: usize, diffs: &mut Vec<i32>| {
+        diffs.resize(BAND.min(count - first) * stride, 0);
+        jpeg_lines::diff_rows(bits, tables, diffs, stride, dng_1_0)
+    };
+    let (mut diffs, mut next) = (Vec::new(), Vec::new());
+    if count > 0 {
+        read(0, &mut diffs)?;
+    }
+    for first in (0..count).step_by(BAND) {
+        let after = first + BAND;
+        let (got, ()) = rayon::join(
+            || {
+                if after < count {
+                    read(after, &mut next)
+                } else {
+                    Ok(())
+                }
+            },
+            || jpeg_lines::reconstruct_rows(out, first, stride, n, predictor, initial, &diffs),
+        );
+        got?;
+        std::mem::swap(&mut diffs, &mut next);
+    }
+    Ok(())
 }
 
 /// What a difference fault means in a lossless JPEG.

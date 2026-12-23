@@ -8,8 +8,11 @@
 use crate::camera::{self, Image};
 use crate::cr3_lines::Lines;
 use crate::cr3_wavelet;
+use crate::dng::DEFAULT_TONE_CURVE;
+use crate::fit;
 use crate::tiff::Tiff;
 use crate::{Cfa, Raw, Result};
+use rayon::prelude::*;
 
 const CANON_UUID: [u8; 16] = [
     0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
@@ -491,33 +494,62 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let tiles = tiles(sample, &h)?;
     let mut data = vec![0u16; h.width * h.height];
     let (pw, ph) = (h.width / 2, h.height / 2);
+    // Each tile's left edge and width, in plane samples.
+    let mut x0 = 0;
+    let spans: Vec<(usize, usize)> = tiles
+        .iter()
+        .map(|_| {
+            let tw = (h.tile_width / 2).min(pw - x0);
+            x0 += tw;
+            (x0 - tw, tw)
+        })
+        .collect();
+    let previews: Vec<&[u8]> = tracks
+        .iter()
+        .map(|&(_, s)| s)
+        .filter(|s| s.starts_with(&[0xff, 0xd8]))
+        .collect();
+    let previews = fit::Previews::new(&previews, &[], &DEFAULT_TONE_CURVE);
+    // Every plane of every tile is coded apart: all decode in parallel, with the preview
+    // the colour is fitted to.
+    let (decoded, ()) = rayon::join(
+        || {
+            tiles
+                .par_iter()
+                .zip(&spans)
+                .enumerate()
+                .map(|(t, (tile, &(_, tw)))| -> Result<Vec<(Vec<i32>, usize)>> {
+                    let seams = (t > 0, t + 1 < tiles.len());
+                    let qp = if h.v2 && h.levels > 0 {
+                        let (map, qw, qh) = qp_map(tile.qp, tw, ph)?;
+                        Some((level_steps(&map, qw, qh, ph)?, qw))
+                    } else {
+                        None
+                    };
+                    Ok(tile
+                        .planes
+                        .par_iter()
+                        .map(|bands| {
+                            tile_plane(
+                                bands,
+                                tw,
+                                ph,
+                                h.levels,
+                                seams,
+                                qp.as_ref().map(|(s, _)| s),
+                                qp.as_ref().map_or(1, |&(_, qw)| qw),
+                            )
+                        })
+                        .collect())
+                })
+                .collect::<Vec<_>>()
+        },
+        || previews.prefetch(),
+    );
     // Whether damage cost any rows, and how far down the most whole tile reaches.
     let (mut partial, mut reach) = (false, 0);
-    let mut x0 = 0;
-    for (t, tile) in tiles.iter().enumerate() {
-        let tw = (h.tile_width / 2).min(pw - x0);
-        let seams = (t > 0, t + 1 < tiles.len());
-        let qp = if h.v2 && h.levels > 0 {
-            let (map, qw, qh) = qp_map(tile.qp, tw, ph)?;
-            Some((level_steps(&map, qw, qh, ph)?, qw))
-        } else {
-            None
-        };
-        let planes: Vec<(Vec<i32>, usize)> = tile
-            .planes
-            .iter()
-            .map(|bands| {
-                tile_plane(
-                    bands,
-                    tw,
-                    ph,
-                    h.levels,
-                    seams,
-                    qp.as_ref().map(|(s, _)| s),
-                    qp.as_ref().map_or(1, |&(_, qw)| qw),
-                )
-            })
-            .collect();
+    for (planes, &(x0, tw)) in decoded.into_iter().zip(&spans) {
+        let planes = planes?;
         let mut rows = ph;
         for (p, (samples, good)) in planes.iter().enumerate() {
             rows = rows.min(*good);
@@ -538,7 +570,6 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
                 row[2 * x0..2 * (x0 + tw)].fill(0);
             }
         }
-        x0 += tw;
     }
     let mut cfa = [0u8; 4];
     for (p, colour) in [0u8, 1, 1, 2].into_iter().enumerate() {
@@ -582,12 +613,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         black,
         white: None,
     };
-    let previews: Vec<&[u8]> = tracks
-        .iter()
-        .map(|&(_, s)| s)
-        .filter(|s| s.starts_with(&[0xff, 0xd8]))
-        .collect();
-    let raw = camera::finish(image, &previews, orientation);
+    let raw = camera::finish_fitted(image, &previews, orientation);
     Ok(Raw { partial, ..raw })
 }
 

@@ -2,6 +2,7 @@
 //! the default crop, camera to sRGB colour and the sRGB transfer curve.
 
 use crate::{Raw, Result, color, demosaic, opcodes};
+use rayon::prelude::*;
 
 /// An 8-bit sRGB image, interleaved RGB, row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,9 +17,7 @@ pub struct Rgb8 {
 
 impl Raw {
     /// Develop into 8-bit sRGB, not yet oriented: apply [`Raw::orientation`] to display it.
-    ///
-    /// shortcut: one thread; band the rows across threads when single-image latency
-    /// matters more than batch throughput.
+    /// Rows go to rayon's pool, which an app developing many images at once shares.
     pub fn develop(&self) -> Result<Rgb8> {
         let (ax, ay, aw, ah) = self.active_area;
         let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
@@ -40,31 +39,55 @@ impl Raw {
             let range = (self.white[s] - black).max(1.0);
             exposed(((v - black) / range * gain).clamp(0.0, 1.0), lift)
         };
-        let rgb: Vec<f32> = match self.cfa {
-            Some(cfa) => {
-                let plane: Vec<f32> = (0..ah)
-                    .flat_map(|y| (0..aw).map(move |x| (y, x)))
-                    .map(|(y, x)| level(y, x, 0, mul[usize::from(cfa.at(y, x))]))
-                    .collect();
-                match cfa.as_bayer() {
-                    Some(bayer) => demosaic::malvar(&plane, aw, ah, bayer),
-                    None => demosaic::by_difference(&plane, aw, ah, &cfa),
+        // `per_row` samples of each of the area's rows, row `y` as `fill` gives it.
+        let rows = |per_row: usize, fill: &(dyn Fn(usize, &mut [f32]) + Sync)| {
+            let mut out = vec![0.0f32; per_row * ah];
+            out.par_chunks_exact_mut(per_row.max(1))
+                .enumerate()
+                .for_each(|(y, row)| fill(y, row));
+            out
+        };
+        let mosaic = |y: usize, x: usize| match self.cfa {
+            Some(cfa) => level(y, x, 0, mul[usize::from(cfa.at(y, x))]),
+            None => 0.0,
+        };
+        let bayer = self.cfa.and_then(|cfa| cfa.as_bayer());
+        let malvar = bayer.map(|b| demosaic::Malvar::new(aw, ah, b, mosaic));
+        // Other patterns read the plane whole.
+        let plane: Vec<f32> = match (self.cfa, bayer) {
+            (Some(_), None) => rows(aw, &|y, row| {
+                row.iter_mut()
+                    .enumerate()
+                    .for_each(|(x, o)| *o = mosaic(y, x))
+            }),
+            _ => Vec::new(),
+        };
+        let difference = match (&self.cfa, bayer) {
+            (Some(cfa), None) => Some(demosaic::Difference::new(&plane, aw, ah, cfa)),
+            _ => None,
+        };
+        // A row of the area's RGB: demosaiced, or the samples themselves.
+        let fill = |y: usize, row: &mut [f32]| {
+            if let Some(m) = &malvar {
+                m.row(y, row);
+            } else if let Some(d) = &difference {
+                d.row(y, row);
+            } else {
+                for (i, o) in row.iter_mut().enumerate() {
+                    *o = if cpp == 3 {
+                        level(y, i / 3, i % 3, mul[i % 3])
+                    } else {
+                        level(y, i / 3, 0, 1.0)
+                    };
                 }
             }
-            None if cpp == 3 => (0..ah)
-                .flat_map(|y| (0..aw * 3).map(move |i| (y, i)))
-                .map(|(y, i)| level(y, i / 3, i % 3, mul[i % 3]))
-                .collect(),
-            None => (0..ah)
-                .flat_map(|y| (0..aw).map(move |x| (y, x)))
-                .flat_map(|(y, x)| [level(y, x, 0, 1.0); 3])
-                .collect(),
         };
-
-        let rgb = match &self.warp {
-            Some(warp) => opcodes::warp(&rgb, aw, ah, warp),
-            None => rgb,
-        };
+        // A warp reads anywhere in the image, so it needs it whole; without one each row
+        // goes straight on to colour.
+        let warped = self
+            .warp
+            .as_ref()
+            .map(|warp| opcodes::warp(&rows(aw * 3, &fill), aw, ah, warp));
 
         let to_srgb = color::srgb_from_camera(self.xyz_to_cam.as_ref());
         // With a profile's hue/saturation map, look table or tone curve: camera to linear
@@ -92,19 +115,39 @@ impl Raw {
         if cx + cw > aw || cy + ch > ah {
             return Err("RAW default crop leaves the active area".into());
         }
-        let mut pixels = Vec::with_capacity(cw * ch * 3);
-        for y in cy..cy + ch {
-            let row = &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3];
-            for px in row.as_chunks::<3>().0 {
-                let rgb = match &lattice {
-                    Some(lattice) => color::apply(&back, lattice.apply(color::apply(&into, *px))),
-                    None => color::apply(&to_srgb, *px),
-                };
-                for v in rgb {
-                    pixels.push(curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize]);
-                }
-            }
-        }
+        let mut pixels = vec![0u8; cw * ch * 3];
+        pixels
+            .par_chunks_exact_mut((cw * 3).max(1))
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; aw * 3],
+                |line, (r, out)| {
+                    let y = cy + r;
+                    let row = match &warped {
+                        Some(rgb) => &rgb[(y * aw + cx) * 3..(y * aw + cx + cw) * 3],
+                        None => {
+                            fill(y, line);
+                            &line[cx * 3..(cx + cw) * 3]
+                        }
+                    };
+                    for (px, o) in row
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .zip(out.as_chunks_mut::<3>().0)
+                    {
+                        let rgb = match &lattice {
+                            Some(lattice) => {
+                                color::apply(&back, lattice.apply(color::apply(&into, *px)))
+                            }
+                            None => color::apply(&to_srgb, *px),
+                        };
+                        for (o, v) in o.iter_mut().zip(rgb) {
+                            *o = curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize];
+                        }
+                    }
+                },
+            );
         Ok(Rgb8 {
             width: cw,
             height: ch,

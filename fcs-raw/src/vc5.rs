@@ -29,6 +29,7 @@
 use crate::Result;
 use crate::vc5_lines::{self, Codebook, Fault};
 use crate::x3f_lines::Bits;
+use rayon::prelude::*;
 
 /// The DNG compression code of a VC-5 tile.
 pub(crate) const COMPRESSION: u32 = 9;
@@ -320,14 +321,19 @@ impl Stream {
             p => Err(format!("VC-5 prescale {p} is not supported")),
         };
         let (cw, ch) = (w / 2, h / 2);
-        let mut components = Vec::with_capacity(CHANNELS);
-        for mut levels in self.wavelets {
-            for level in (1..WAVELETS).rev() {
-                let (ow, oh) = (levels[level - 1].width, levels[level - 1].height);
-                levels[level - 1].bands[0] = invert(&levels[level], ow, oh, descale(level)?)?;
-            }
-            components.push(invert(&levels[0], cw, ch, descale(0)?)?);
-        }
+        // The channels invert apart, in parallel; the first (in order) to fail says why.
+        let components: Vec<Result<Vec<i16>>> = self
+            .wavelets
+            .into_par_iter()
+            .map(|mut levels| {
+                for level in (1..WAVELETS).rev() {
+                    let (ow, oh) = (levels[level - 1].width, levels[level - 1].height);
+                    levels[level - 1].bands[0] = invert(&levels[level], ow, oh, descale(level)?)?;
+                }
+                invert(&levels[0], cw, ch, descale(0)?)
+            })
+            .collect();
+        let components = components.into_iter().collect::<Result<Vec<_>>>()?;
         Ok(mosaic(&components, cw, ch, red_first))
     }
 }
@@ -348,7 +354,7 @@ fn dequantize(v: i16, quant: i32) -> i16 {
 fn invert(wavelet: &Wavelet, ow: usize, oh: usize, descale: bool) -> Result<Vec<i16>> {
     let [ll, lh, hl, hh] = &wavelet.bands;
     let dq =
-        |band: &[i16], q: i32| -> Vec<i16> { band.iter().map(|&v| dequantize(v, q)).collect() };
+        |band: &[i16], q: i32| -> Vec<i16> { band.par_iter().map(|&v| dequantize(v, q)).collect() };
     // Proved in vc5_wavelet.rs; `prepare` makes each level fit the one above.
     crate::vc5_wavelet::invert(
         ll,

@@ -36,6 +36,7 @@
 pub(crate) use crate::raf_lines::XTRANS;
 use crate::raf_lines::{self, BLOCK, Fault};
 use crate::{Error, Result};
+use rayon::prelude::*;
 
 fn corrupt(why: &str) -> Error {
     Error::from(format!("Fujifilm compressed RAF: {why}"))
@@ -172,16 +173,20 @@ pub(crate) fn decode(
     }
     let partial = decoded.iter().any(|(_, rows)| *rows < height);
     let mut output = vec![0; n];
-    for (i, (stripe, (data, _))) in stripes.iter().zip(&decoded).enumerate() {
-        for (row, samples) in output
-            .chunks_exact_mut(width)
-            .zip(data.chunks_exact(stripe.width))
-        {
-            row.get_mut(i * BLOCK..i * BLOCK + stripe.width)
-                .ok_or_else(|| corrupt("invalid stripe placement"))?
-                .copy_from_slice(samples);
-        }
-    }
+    output
+        .par_chunks_exact_mut(width)
+        .enumerate()
+        .try_for_each(|(y, row)| {
+            for (i, (stripe, (data, _))) in stripes.iter().zip(&decoded).enumerate() {
+                let Some(samples) = data.get(y * stripe.width..(y + 1) * stripe.width) else {
+                    continue;
+                };
+                row.get_mut(i * BLOCK..i * BLOCK + stripe.width)
+                    .ok_or_else(|| corrupt("invalid stripe placement"))?
+                    .copy_from_slice(samples);
+            }
+            Ok::<(), Error>(())
+        })?;
     let complete = |j: usize| decoded.get(j).is_some_and(|(_, rows)| *rows == height);
     for (i, (stripe, (_, rows))) in stripes.iter().zip(&decoded).enumerate() {
         if *rows == height {

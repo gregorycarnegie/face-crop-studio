@@ -5,6 +5,7 @@
 //! they commute with it; its warp waits for [`warp`] after demosaicing.
 
 use crate::{Black, Cfa, Result};
+use rayon::prelude::*;
 
 const WARP_RECTILINEAR: u32 = 1;
 const FIX_VIGNETTE_RADIAL: u32 = 3;
@@ -105,37 +106,12 @@ impl Stage<'_> {
         ((self.area.1 + y) * self.width + self.area.0 + x) * self.cpp + s
     }
 
-    fn range(&self, y: usize, x: usize, s: usize) -> (f32, f32) {
-        match self.levels {
-            Some((black, white)) => {
-                let b = black.at(y, x, s, self.cpp);
-                (b, (white[s] - b).max(1.0))
-            }
-            None => (0.0, 65535.0),
-        }
-    }
-
-    fn get(&self, y: usize, x: usize, s: usize) -> f32 {
-        let (black, range) = self.range(y, x, s);
-        (f32::from(self.data[self.index(y, x, s)]) - black) / range
-    }
-
-    fn set(&mut self, y: usize, x: usize, s: usize, v: f32) {
-        let (black, range) = self.range(y, x, s);
-        let i = self.index(y, x, s);
-        self.data[i] = (black + v * range).round().clamp(0.0, 65535.0) as u16;
-    }
-
-    fn plane(&self, y: usize, x: usize, s: usize) -> usize {
-        self.cfa.map_or(s, |c| usize::from(c.at(y, x)))
-    }
-
     /// Applies `f` (given the sample's plane, its row and column, and its value) to the
     /// samples of the area an opcode's first eight values give.
     fn each_in_area(
         &mut self,
         r: &mut Reader,
-        mut f: impl FnMut(usize, usize, usize, f32) -> f32,
+        f: impl Fn(usize, usize, usize, f32) -> f32 + Sync,
     ) -> Option<()> {
         let [
             top,
@@ -147,22 +123,54 @@ impl Stage<'_> {
             row_pitch,
             col_pitch,
         ] = [(); 8].map(|_| r.u32().map(|v| v as usize));
-        let (_, _, w, h) = self.area;
+        let (ax, ay, w, h) = self.area;
         let (rows, cols) = (top?..bottom?.min(h), left?..right?.min(w));
         let planes = plane?..plane?.saturating_add(planes?);
         let (row_pitch, col_pitch) = (row_pitch?.max(1), col_pitch?.max(1));
-        for y in rows.step_by(row_pitch) {
-            for x in cols.clone().step_by(col_pitch) {
-                for s in 0..self.cpp {
-                    let p = self.plane(y, x, s);
-                    if planes.contains(&p) {
-                        let v = f(p - planes.start, y, x, self.get(y, x, s));
-                        self.set(y, x, s, v);
+        // Rows are independent: each thread reads and writes only its own sample, mapped to
+        // 0..1 by [`range`] and back.
+        let (cpp, cfa, levels) = (self.cpp, self.cfa, self.levels);
+        let row_len = (self.width * cpp).max(1);
+        self.data
+            .par_chunks_mut(row_len)
+            .enumerate()
+            .filter(|&(r, _)| {
+                r >= ay + rows.start
+                    && r < ay + rows.end
+                    && (r - ay - rows.start).is_multiple_of(row_pitch)
+            })
+            .for_each(|(r, row)| {
+                let y = r - ay;
+                for x in cols.clone().step_by(col_pitch) {
+                    for s in 0..cpp {
+                        let p = cfa.map_or(s, |c| usize::from(c.at(y, x)));
+                        if planes.contains(&p) {
+                            let (black, range) = range(levels, cpp, y, x, s);
+                            let i = (ax + x) * cpp + s;
+                            let v = f(p - planes.start, y, x, (f32::from(row[i]) - black) / range);
+                            row[i] = (black + v * range).round().clamp(0.0, 65535.0) as u16;
+                        }
                     }
                 }
-            }
-        }
+            });
         Some(())
+    }
+}
+
+/// A sample's black and its span to white, mapping it to 0..1.
+fn range(
+    levels: Option<(&Black, [f32; 3])>,
+    cpp: usize,
+    y: usize,
+    x: usize,
+    s: usize,
+) -> (f32, f32) {
+    match levels {
+        Some((black, white)) => {
+            let b = black.at(y, x, s, cpp);
+            (b, (white[s] - b).max(1.0))
+        }
+        None => (0.0, 65535.0),
     }
 }
 
@@ -322,10 +330,15 @@ fn gain_map(stage: &mut Stage, r: &mut Reader) -> Option<()> {
         let i = (f as usize).min(points.saturating_sub(2));
         (i, (f - i as f64) as f32)
     };
+    // Pixel centres, as fractions of the image: each row's and column's place on the grid.
+    let down: Vec<(usize, f32)> = (0..h)
+        .map(|y| along((y as f64 + 0.5) / h as f64, origin_v, spacing_v, points_v))
+        .collect();
+    let across: Vec<(usize, f32)> = (0..w)
+        .map(|x| along((x as f64 + 0.5) / w as f64, origin_h, spacing_h, points_h))
+        .collect();
     stage.each_in_area(r, |plane, y, x, v| {
-        // Pixel centres, as fractions of the image.
-        let (iv, fv) = along((y as f64 + 0.5) / h as f64, origin_v, spacing_v, points_v);
-        let (ih, fh) = along((x as f64 + 0.5) / w as f64, origin_h, spacing_h, points_h);
+        let ((iv, fv), (ih, fh)) = (down[y], across[x]);
         let mp = plane.min(map_planes - 1);
         let g = |dv: usize, dh: usize| {
             let (a, b) = ((iv + dv).min(points_v - 1), (ih + dh).min(points_h - 1));
@@ -357,16 +370,33 @@ fn vignette(stage: &mut Stage, r: &mut Reader) -> Option<()> {
     if !far.is_finite() || far <= 0.0 || k.iter().any(|v| !v.is_finite()) {
         return None;
     }
-    for y in 0..h {
-        for x in 0..w {
-            let r2 = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)) / (far * far);
-            let gain = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))));
-            for s in 0..stage.cpp {
-                let v = stage.get(y, x, s);
-                stage.set(y, x, s, v * gain as f32);
+    // Rows are independent: each thread reads and writes only its own sample, mapped to
+    // 0..1 by [`range`] and back.
+    let across: Vec<f64> = (0..w).map(|x| (x as f64 + 0.5 - cx).powi(2)).collect();
+    let (ax, ay) = (stage.area.0, stage.area.1);
+    let (cpp, levels) = (stage.cpp, stage.levels);
+    let row_len = (stage.width * cpp).max(1);
+    stage
+        .data
+        .par_chunks_mut(row_len)
+        .enumerate()
+        .filter(|&(r, _)| r >= ay && r < ay + h)
+        .for_each(|(r, row)| {
+            let y = r - ay;
+            let down = (y as f64 + 0.5 - cy).powi(2);
+            for (x, &dx2) in across.iter().enumerate() {
+                let r2 = (dx2 + down) / (far * far);
+                let gain = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))));
+                for s in 0..cpp {
+                    let (black, range) = range(levels, cpp, y, x, s);
+                    let i = (ax + x) * cpp + s;
+                    let v = (f32::from(row[i]) - black) / range;
+                    row[i] = (black + v * gain as f32 * range)
+                        .round()
+                        .clamp(0.0, 65535.0) as u16;
+                }
             }
-        }
-    }
+        });
     Some(())
 }
 
@@ -420,28 +450,30 @@ pub(crate) fn warp(rgb: &[f32], w: usize, h: usize, warp: &Warp) -> Vec<f32> {
         return rgb.to_vec();
     }
     let mut out = vec![0.0; rgb.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = ((x as f64 + 0.5 - cx) / far, (y as f64 + 0.5 - cy) / far);
-            let r2 = dx * dx + dy * dy;
-            for c in 0..3 {
-                let [k0, k1, k2, k3, t0, t1] = warp.planes[c.min(warp.planes.len() - 1)];
-                let radial = k0 + r2 * (k1 + r2 * (k2 + r2 * k3));
-                let sx = dx * radial + 2.0 * t0 * dx * dy + t1 * (r2 + 2.0 * dx * dx);
-                let sy = dy * radial + t0 * (r2 + 2.0 * dy * dy) + 2.0 * t1 * dx * dy;
-                // Back from where the pixel centre lands to sample indices.
-                let (sx, sy) = (cx + sx * far - 0.5, cy + sy * far - 0.5);
-                let (sx, sy) = (sx.clamp(0.0, (w - 1) as f64), sy.clamp(0.0, (h - 1) as f64));
-                let (x0, y0) = (sx as usize, sy as usize);
-                let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-                let (fx, fy) = ((sx - x0 as f64) as f32, (sy - y0 as f64) as f32);
-                let at = |yy: usize, xx: usize| rgb[(yy * w + xx) * 3 + c];
-                let top = at(y0, x0) + (at(y0, x1) - at(y0, x0)) * fx;
-                let bottom = at(y1, x0) + (at(y1, x1) - at(y1, x0)) * fx;
-                out[(y * w + x) * 3 + c] = top + (bottom - top) * fy;
+    out.par_chunks_exact_mut(w * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..w {
+                let (dx, dy) = ((x as f64 + 0.5 - cx) / far, (y as f64 + 0.5 - cy) / far);
+                let r2 = dx * dx + dy * dy;
+                for c in 0..3 {
+                    let [k0, k1, k2, k3, t0, t1] = warp.planes[c.min(warp.planes.len() - 1)];
+                    let radial = k0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+                    let sx = dx * radial + 2.0 * t0 * dx * dy + t1 * (r2 + 2.0 * dx * dx);
+                    let sy = dy * radial + t0 * (r2 + 2.0 * dy * dy) + 2.0 * t1 * dx * dy;
+                    // Back from where the pixel centre lands to sample indices.
+                    let (sx, sy) = (cx + sx * far - 0.5, cy + sy * far - 0.5);
+                    let (sx, sy) = (sx.clamp(0.0, (w - 1) as f64), sy.clamp(0.0, (h - 1) as f64));
+                    let (x0, y0) = (sx as usize, sy as usize);
+                    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+                    let (fx, fy) = ((sx - x0 as f64) as f32, (sy - y0 as f64) as f32);
+                    let at = |yy: usize, xx: usize| rgb[(yy * w + xx) * 3 + c];
+                    let top = at(y0, x0) + (at(y0, x1) - at(y0, x0)) * fx;
+                    let bottom = at(y1, x0) + (at(y1, x1) - at(y1, x0)) * fx;
+                    row[x * 3 + c] = top + (bottom - top) * fy;
+                }
             }
-        }
-    }
+        });
     out
 }
 

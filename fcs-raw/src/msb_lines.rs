@@ -50,7 +50,7 @@ fn filled<T: Copy>(n: usize, v: T) -> (out: Vec<T>)
 }
 
 /// `w * h`, when it can be counted and every row of it fits a quarter of the address space.
-fn area(w: usize, h: usize) -> (a: Option<usize>)
+pub fn area(w: usize, h: usize) -> (a: Option<usize>)
     ensures
         a matches Some(a) ==> a == w * h && h <= usize::MAX / 4,
 {
@@ -164,6 +164,63 @@ pub fn pentax_table(tag: &[u8], little: bool) -> (t: Option<Vec<(u8, u8)>>)
     Some(out)
 }
 
+/// Under `codes`, each 12-bit prefix whose code and difference bits both fit in it, packed as
+/// `(difference + 2048) * 16 + bits taken`; 0 where they do not fit.
+fn pentax_diffs(codes: &Vec<(u8, u8)>) -> (t: Vec<u16>)
+    requires
+        codes.len() == 4096,
+    ensures
+        t.len() == 4096,
+        forall|i: int| 0 <= i < 4096 ==> #[trigger] t[i] == 0 || 1 <= t[i] % 16 <= 12,
+{
+    let mut t: Vec<u16> = Vec::with_capacity(4096);
+    let mut i: usize = 0;
+    while i < 4096
+        invariant
+            codes.len() == 4096,
+            i <= 4096,
+            t.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] t[j] == 0 || 1 <= t[j] % 16 <= 12,
+        decreases 4096 - i,
+    {
+        let (l, m) = codes[i];
+        let len = l as u32;
+        let n = m as u32;
+        let mut e: u16 = 0;
+        if 1 <= len && len + n <= 12 {
+            let prefix = i as u32;
+            let d: i32 = if n == 0 {
+                0
+            } else {
+                assert(1 <= (1u32 << n) <= 2048 && 1 <= (1u32 << ((n - 1) as u32))
+                    && (1u32 << ((n - 1) as u32)) < (1u32 << n)) by (bit_vector)
+                    requires 1 <= n <= 11;
+                let mask = (1u32 << n) - 1;
+                let shift = 12 - len - n;
+                let v = (prefix >> shift) & mask;
+                assert(v <= mask) by (bit_vector)
+                    requires v == (prefix >> shift) & mask;
+                if v < (1u32 << (n - 1)) {
+                    v as i32 - (1u32 << n) as i32 + 1
+                } else {
+                    v as i32
+                }
+            };
+            let taken = len + n;
+            proof {
+                assert((d + 2048) * 16 + taken < 65536) by (nonlinear_arith)
+                    requires 1 <= taken <= 12, -2048 < d < 2048;
+            }
+            e = ((d + 2048) as u32 * 16 + taken) as u16;
+            assert(e % 16 == taken) by (nonlinear_arith)
+                requires e == (d + 2048) * 16 + taken, 1 <= taken <= 12, -2048 < d < 2048;
+        }
+        t.push(e);
+        i += 1;
+    }
+    t
+}
+
 /// Pentax's `w` x `h` samples under `codes`: each a difference from the sample two columns
 /// left, a row's first two from the same column two rows up.
 pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Result<Vec<u16>, Fault>)
@@ -176,6 +233,7 @@ pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Res
     let Some(total) = area(w, h) else {
         return Err(Fault::Size);
     };
+    let diffs = pentax_diffs(codes);
     let mut stream = Bits::new(data);
     let mut out: Vec<u16> = Vec::with_capacity(total);
     let mut up: [i32; 4] = [0, 0, 0, 0];
@@ -187,6 +245,8 @@ pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Res
             h <= usize::MAX / 4,
             codes.len() == 4096,
             forall|i: int| 0 <= i < 4096 ==> (#[trigger] codes[i]).0 <= 12 && codes[i].1 <= 15,
+            diffs.len() == 4096,
+            forall|i: int| 0 <= i < 4096 ==> #[trigger] diffs[i] == 0 || 1 <= diffs[i] % 16 <= 12,
             y <= h,
             out.len() == y * w,
         decreases h - y,
@@ -198,6 +258,8 @@ pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Res
                 stream.wf(),
                 codes.len() == 4096,
                 forall|i: int| 0 <= i < 4096 ==> (#[trigger] codes[i]).0 <= 12 && codes[i].1 <= 15,
+                diffs.len() == 4096,
+                forall|i: int| 0 <= i < 4096 ==> #[trigger] diffs[i] == 0 || 1 <= diffs[i] % 16 <= 12,
                 x <= w,
                 out.len() == y * w + x,
             decreases w - x,
@@ -206,13 +268,21 @@ pub fn pentax(data: &[u8], w: usize, h: usize, codes: &Vec<(u8, u8)>) -> (r: Res
             proof {
                 assert((window >> 4u16) < 4096) by (bit_vector);
             }
-            let (len, n) = codes[(window >> 4u16) as usize];
-            if len == 0 {
-                return Err(Fault::Code);
-            }
-            stream.consume(len as u32);
-            let Some(diff) = difference(&mut stream, n as u32, 0) else {
-                return Err(Fault::Code);
+            let prefix = (window >> 4u16) as usize;
+            let e = diffs[prefix];
+            let diff = if e != 0 {
+                stream.consume((e % 16) as u32);
+                (e / 16) as i32 - 2048
+            } else {
+                let (len, n) = codes[prefix];
+                if len == 0 {
+                    return Err(Fault::Code);
+                }
+                stream.consume(len as u32);
+                let Some(diff) = difference(&mut stream, n as u32, 0) else {
+                    return Err(Fault::Code);
+                };
+                diff
             };
             let v = if x < 2 {
                 let at = (y % 2) * 2 + x;
@@ -264,18 +334,16 @@ impl Carry {
         ensures
             2 <= n <= 16,
     {
+        // The fewest bits, from 2 + wide, that leave `m >> (n + wide)` zero, at most 16.
         let wide: u32 = if self.small < 3 { 2 } else { 0 };
-        let mut n = 2 + wide;
         let m = (self.magnitude & 0xffff) as u32;
-        while n < 16 && m >> (n + wide) != 0
-            invariant
-                2 <= n <= 16,
-                wide <= 2,
-            decreases 16 - n,
-        {
-            n += 1;
+        let lz = m.leading_zeros();
+        proof {
+            vstd::std_specs::bits::axiom_u32_leading_zeros(m);
         }
-        n
+        let used = 32 - lz;
+        let need = used.saturating_sub(wide);
+        if need > 16 { 16 } else if need < 2 + wide { 2 + wide } else { need }
     }
 
     /// Records a magnitude and its sign; gives the difference it codes.
@@ -283,7 +351,8 @@ impl Carry {
         self.magnitude = magnitude;
         let diff = (if negative { !magnitude } else { magnitude }).wrapping_add(self.average);
         self.average = diff.wrapping_mul(3).wrapping_add(self.average) >> 5i32;
-        self.small = if magnitude > 16 { 0 } else if self.small < i32::MAX { self.small + 1 } else { self.small };
+        let more = if self.small < i32::MAX { self.small + 1 } else { self.small };
+        self.small = if magnitude > 16 { 0 } else { more };
         diff
     }
 }
@@ -297,19 +366,15 @@ fn wrapping_abs(v: i32) -> i32 {
 pub fn olympus_predict(left: Option<i32>, up: Option<i32>, corner: Option<i32>) -> i32 {
     match (left, up, corner) {
         (Some(w), Some(n), Some(nw)) => {
+            // Every candidate computed and one picked: the comparisons follow the image, so
+            // branches on them mispredict.
             let dw = wrapping_abs(w.wrapping_sub(nw));
             let dn = wrapping_abs(n.wrapping_sub(nw));
-            if (w < nw && nw < n) || (n < nw && nw < w) {
-                if dw > 32 || dn > 32 {
-                    w.wrapping_add(n).wrapping_sub(nw)
-                } else {
-                    w.wrapping_add(n) >> 1i32
-                }
-            } else if dw > dn {
-                w
-            } else {
-                n
-            }
+            let between = ((w < nw) & (nw < n)) | ((n < nw) & (nw < w));
+            let steep = (dw > 32) | (dn > 32);
+            let across = if steep { w.wrapping_add(n).wrapping_sub(nw) } else { w.wrapping_add(n) >> 1i32 };
+            let along = if dw > dn { w } else { n };
+            if between { across } else { along }
         },
         (Some(w), None, _) => w,
         (None, Some(n), _) => n,
@@ -317,40 +382,52 @@ pub fn olympus_predict(left: Option<i32>, up: Option<i32>, corner: Option<i32>) 
     }
 }
 
-/// Olympus's `w` x `h` samples from the stream after its preamble.
-pub fn olympus(stream: &[u8], w: usize, h: usize) -> (r: Result<Vec<u16>, Fault>)
+/// The differences of rows `first..first + rows` of a `w`-wide Olympus image `h` rows high,
+/// read from `bits` into `lines`; `false` when a row in the first three quarters of the image
+/// ran past the data.
+pub fn olympus_lines(
+    bits: &mut Bits,
+    lines: &mut Vec<i32>,
+    w: usize,
+    first: usize,
+    rows: usize,
+    h: usize,
+) -> (ok: bool)
+    requires
+        old(bits).wf(),
+        old(lines).len() == w * rows,
+        h <= usize::MAX / 4,
+        first + rows <= h,
     ensures
-        r matches Ok(v) ==> v.len() == w * h,
+        final(bits).wf(),
+        final(bits).data == old(bits).data,
+        final(lines).len() == old(lines).len(),
 {
-    let Some(total) = area(w, h) else {
-        return Err(Fault::Size);
-    };
-    let mut bits = Bits::new(stream);
-    let mut out: Vec<i32> = filled(total, 0i32);
-    let mut y: usize = 0;
-    while y < h
+    let mut k: usize = 0;
+    while k < rows
         invariant
             bits.wf(),
-            total == w * h,
+            bits.data == old(bits).data,
+            lines.len() == w * rows,
+            lines.len() == old(lines).len(),
             h <= usize::MAX / 4,
-            y <= h,
-            out.len() == total,
-        decreases h - y,
+            first + rows <= h,
+            k <= rows,
+        decreases rows - k,
     {
-        let mut carry: [Carry; 2] = [Carry::new(), Carry::new()];
         proof {
-            lemma_row(y as int, w as int, h as int, total as int);
+            lemma_row(k as int, w as int, rows as int, (w * rows) as int);
         }
-        let row = y * w;
+        let base = k * w;
+        let mut carry: [Carry; 2] = [Carry::new(), Carry::new()];
         let mut x: usize = 0;
         while x < w
             invariant
                 bits.wf(),
-                total == w * h,
-                out.len() == total,
-                y < h,
-                row == y * w,
-                row + w <= total,
+                bits.data == old(bits).data,
+                lines.len() == w * rows,
+                lines.len() == old(lines).len(),
+                base + w <= w * rows,
                 x <= w,
             decreases w - x,
         {
@@ -382,38 +459,75 @@ pub fn olympus(stream: &[u8], w: usize, h: usize) -> (r: Result<Vec<u16>, Fault>
             let mut c = carry[x % 2];
             let diff = c.update(magnitude, negative);
             carry[x % 2] = c;
-            proof {
-                if y >= 2 {
-                    assert(row >= 2 * w) by (nonlinear_arith)
-                        requires row == y * w, y >= 2;
-                }
-            }
-            let left = if x >= 2 { Some(out[row + x - 2]) } else { None };
-            let above = if y >= 2 { Some(out[row - 2 * w + x]) } else { None };
-            let corner = if y >= 2 && x >= 2 { Some(out[row - 2 * w + x - 2]) } else { None };
-            let pred = olympus_predict(left, above, corner);
-            out.set(row + x, pred.wrapping_add(diff << 2i32 | low));
+            lines.set(base + x, diff << 2i32 | low);
             x += 1;
         }
-        if bits.overran() && y < h * 3 / 4 {
-            return Err(Fault::Short);
+        if bits.overran() && first + k < h * 3 / 4 {
+            return false;
         }
-        y += 1;
+        k += 1;
     }
-    let mut samples: Vec<u16> = Vec::with_capacity(total);
-    let mut i: usize = 0;
-    while i < total
+    true
+}
+
+/// Predicts rows `first..first + rows` of a `w`-wide Olympus image `out` from their
+/// differences in `lines`, each sample from its same-colour neighbours already in `out`.
+pub fn olympus_place(out: &mut Vec<i32>, lines: &Vec<i32>, w: usize, first: usize, rows: usize)
+    requires
+        w * (first + rows) <= old(out).len(),
+        first + rows <= usize::MAX,
+        lines.len() == w * rows,
+    ensures
+        final(out).len() == old(out).len(),
+{
+    let ghost total = out.len();
+    let mut k: usize = 0;
+    while k < rows
         invariant
             out.len() == total,
-            i <= total,
-            samples.len() == i,
-        decreases total - i,
+            w * (first + rows) <= total,
+            first + rows <= usize::MAX,
+            lines.len() == w * rows,
+            k <= rows,
+        decreases rows - k,
     {
-        let v = out[i];
-        samples.push(if v < 0 { 0 } else if v > 0xffff { 0xffff } else { v as u16 });
-        i += 1;
+        let y = first + k;
+        proof {
+            assert(y * w + w <= w * (first + rows) && 0 <= y * w) by (nonlinear_arith)
+                requires y == first + k, k < rows;
+            lemma_row(k as int, w as int, rows as int, (w * rows) as int);
+        }
+        let row = y * w;
+        let base = k * w;
+        proof {
+            if y >= 2 {
+                assert(row >= 2 * w) by (nonlinear_arith)
+                    requires row == y * w, y >= 2;
+            }
+        }
+        // The sample two left, kept from the last time round rather than read back.
+        let mut lefts: [i32; 2] = [0, 0];
+        let mut x: usize = 0;
+        while x < w
+            invariant
+                out.len() == total,
+                lines.len() == w * rows,
+                base + w <= w * rows,
+                row + w <= total,
+                y >= 2 ==> row >= 2 * w,
+                x <= w,
+            decreases w - x,
+        {
+            let left = if x >= 2 { Some(lefts[x % 2]) } else { None };
+            let above = if y >= 2 { Some(out[row - 2 * w + x]) } else { None };
+            let corner = if y >= 2 && x >= 2 { Some(out[row - 2 * w + x - 2]) } else { None };
+            let v = olympus_predict(left, above, corner).wrapping_add(lines[base + x]);
+            out.set(row + x, v);
+            lefts[x % 2] = v;
+            x += 1;
+        }
+        k += 1;
     }
-    Ok(samples)
 }
 
 // ---- Sony -----------------------------------------------------------------------------

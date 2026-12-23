@@ -8,6 +8,7 @@
 use crate::Result;
 use crate::huffman::Huffman;
 use crate::msb_lines::{Fault, sony_columns};
+use rayon::prelude::*;
 
 /// The column-scanned format's code, measured from corpus files as Nikon's were: JPEG
 /// categories under a canonical code with every bit inverted. The all-zero code never
@@ -82,17 +83,20 @@ pub(crate) fn decode(data: &[u8], w: usize, h: usize, curve: &[u16]) -> Result<V
         return Err("Sony compressed RAW is shorter than its rows".into());
     }
     let mut out = vec![0u16; w * h];
-    for (row, src) in out.chunks_exact_mut(w).zip(data.chunks_exact(w)) {
-        let runs = row.as_chunks_mut::<32>().0.iter_mut();
-        for (run, bytes) in runs.zip(src.as_chunks::<32>().0) {
-            for (parity, half) in bytes.as_chunks::<16>().0.iter().enumerate() {
-                let samples = block(half);
-                for (i, s) in samples.into_iter().enumerate() {
-                    run[2 * i + parity] = curve[usize::from(s) << 1];
+    // Rows are coded independently.
+    out.par_chunks_exact_mut(w)
+        .zip(data.par_chunks_exact(w))
+        .for_each(|(row, src)| {
+            let runs = row.as_chunks_mut::<32>().0.iter_mut();
+            for (run, bytes) in runs.zip(src.as_chunks::<32>().0) {
+                for (parity, half) in bytes.as_chunks::<16>().0.iter().enumerate() {
+                    let samples = block(half);
+                    for (i, s) in samples.into_iter().enumerate() {
+                        run[2 * i + parity] = curve[usize::from(s) << 1];
+                    }
                 }
             }
-        }
-    }
+        });
     Ok(out)
 }
 

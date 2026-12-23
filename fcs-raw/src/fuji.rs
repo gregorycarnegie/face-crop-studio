@@ -4,6 +4,8 @@
 //! from SuperCCD sensors, whose photosites lie on a grid turned 45 degrees.
 
 use crate::camera::{self, Image};
+use crate::dng::DEFAULT_TONE_CURVE;
+use crate::fit;
 use crate::rafc;
 use crate::tiff::Tiff;
 use crate::{Cfa, Raw, Result};
@@ -139,23 +141,30 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         .ok_or("Fujifilm RAW data lies outside the file")?;
     let xtrans = table.iter().any(|(t, _)| *t == XTRANS);
     let short = samples.len() < w * h * bits as usize / 8;
-    let mut partial = false;
     // Packed samples: most significant first in little-endian 32-bit words, but least
     // significant first in some 12-bit files (X-Pro1), so the two are compared.
-    let data = if short && samples.starts_with(b"IS") {
-        compressed_layout(&table, xtrans)?;
-        let data;
-        (data, partial) = rafc::decode(samples, w, h, bits, xtrans)?;
-        data
-    } else if short {
-        return Err("Fujifilm RAF data is compressed in a way fcs-raw does not read".into());
-    } else if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
-        let candidates = [camera::Packing::Msb32, camera::Packing::Lsb]
-            .map(|p| (p, crate::geometry::row_bytes(w, bits as usize).unwrap_or(0)));
-        camera::unpack_among(samples, w, h, bits, "Fujifilm", &candidates, false)?
-    } else {
-        camera::unpack_choose(samples, w, h, bits, "Fujifilm", !xtrans)?
+    let samples = || -> Result<(Vec<u16>, bool)> {
+        if short && samples.starts_with(b"IS") {
+            compressed_layout(&table, xtrans)?;
+            rafc::decode(samples, w, h, bits, xtrans)
+        } else if short {
+            Err("Fujifilm RAF data is compressed in a way fcs-raw does not read".into())
+        } else if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
+            let candidates = [camera::Packing::Msb32, camera::Packing::Lsb]
+                .map(|p| (p, crate::geometry::row_bytes(w, bits as usize).unwrap_or(0)));
+            let data = camera::unpack_among(samples, w, h, bits, "Fujifilm", &candidates, false)?;
+            Ok((data, false))
+        } else {
+            Ok((
+                camera::unpack_choose(samples, w, h, bits, "Fujifilm", !xtrans)?,
+                false,
+            ))
+        }
     };
+    // The preview the raw is fitted to decodes alongside it.
+    let fitting = fit::Previews::new(&previews, &[], &DEFAULT_TONE_CURVE);
+    let (data, ()) = rayon::join(samples, || fitting.prefetch());
+    let (data, partial) = data?;
     let crop = crop_of(&table, w, h);
     let black = camera::masked_black(&data, w, crop).or_else(|| {
         let v = tiff.get(&dir, RAF_BLACK).ok()??;
@@ -177,7 +186,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         black,
         white: None,
     };
-    let raw = camera::finish(image, &previews, orientation);
+    let raw = camera::finish_fitted(image, &fitting, orientation);
     Ok(Raw { partial, ..raw })
 }
 

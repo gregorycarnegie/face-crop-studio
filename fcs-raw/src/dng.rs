@@ -7,6 +7,7 @@ use crate::geometry::{self, Rect};
 use crate::opcodes::{self, Warp};
 use crate::tiff::{Ifd, Tiff};
 use crate::{Result, inflate, jpeg, packed, tiles, vc5};
+use rayon::prelude::*;
 
 const NEW_SUBFILE_TYPE: u16 = 254;
 const IMAGE_WIDTH: u16 = 256;
@@ -725,7 +726,6 @@ pub(crate) struct Layout {
     pub tile_w: usize,
     pub tile_h: usize,
     pub across: usize,
-    pub down: usize,
     pub offsets: Vec<f64>,
     pub counts: Vec<f64>,
 }
@@ -774,7 +774,6 @@ impl Layout {
             tile_w,
             tile_h,
             across,
-            down,
             offsets,
             counts,
         })
@@ -844,7 +843,10 @@ pub(crate) fn read_tiles(
         .ok_or("DNG is too large")?;
     let mut data = vec![0u16; total];
     let row_len = layout.tile_w * cpp;
-    for t in 0..layout.across * layout.down {
+    // One tile: its decoded samples, their row stride, and where they go.
+    // A tile's samples, their row stride, and where they go: x, y, rows and columns.
+    type Decoded = (Vec<u16>, usize, (usize, usize, usize, usize));
+    let decode = |t: usize| -> Result<Decoded> {
         let (start, len) = (layout.offsets[t] as usize, layout.counts[t] as usize);
         let tile = start
             .checked_add(len)
@@ -901,19 +903,30 @@ pub(crate) fn read_tiles(
             }
             c => return Err(format!("DNG compression {c} is not supported").into()),
         };
-        let offset = (y0 * width + x0) * cpp;
-        if !tiles::copy_rows(
-            &samples,
-            src_stride,
-            &mut data,
-            offset,
-            width * cpp,
-            rows,
-            cols,
-        ) {
-            return Err("DNG tile decoded smaller than its declared size".into());
-        }
-    }
+        Ok((samples, src_stride, (x0, y0, rows, cols)))
+    };
+    // Each band of tile rows owns its rows of `data`; its tiles decode in parallel too. The
+    // first error in tile order is the one reported, as when tiles decoded one by one.
+    let band_len = (layout.tile_h * width * cpp).max(1);
+    data.par_chunks_mut(band_len)
+        .enumerate()
+        .map(|(band, out)| -> Result<()> {
+            let tiles: Vec<_> = (band * layout.across..(band + 1) * layout.across)
+                .into_par_iter()
+                .map(decode)
+                .collect();
+            for tile in tiles {
+                let (samples, src_stride, (x0, y0, rows, cols)) = tile?;
+                let offset = ((y0 - band * layout.tile_h) * width + x0) * cpp;
+                if !tiles::copy_rows(&samples, src_stride, out, offset, width * cpp, rows, cols) {
+                    return Err("DNG tile decoded smaller than its declared size".into());
+                }
+            }
+            Ok(())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<()>>()?;
     Ok(data)
 }
 

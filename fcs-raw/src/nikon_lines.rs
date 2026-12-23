@@ -199,17 +199,25 @@ pub fn samples(
             decreases w - x,
         {
             let window = stream.peek16();
-            let Some((len, symbol)) = table.decode_window(window) else {
-                damaged = true;
-                break;
+            // A category without dropped bits is JPEG's difference: most fit one lookup.
+            let e = table.diff_entry(window);
+            let diff = if e != 0 {
+                stream.consume((e % 16) as u32);
+                Some((e / 16) as i32 - 2048)
+            } else {
+                match table.decode_window(window) {
+                    None => None,
+                    Some((len, symbol)) => {
+                        stream.consume(len);
+                        let (n, shift) = ((symbol & 15) as u32, (symbol >> 4) as u32);
+                        proof {
+                            assert((symbol & 15) <= 15 && (symbol >> 4) <= 15) by (bit_vector);
+                        }
+                        difference(&mut stream, n, shift)
+                    },
+                }
             };
-            stream.consume(len);
-            let (n, shift) = ((symbol & 15) as u32, (symbol >> 4) as u32);
-            proof {
-                assert((symbol & 15) <= 15 && (symbol >> 4) <= 15) by (bit_vector);
-            }
-            let Some(diff) = difference(&mut stream, n, shift)
-            else {
+            let Some(diff) = diff else {
                 damaged = true;
                 break;
             };

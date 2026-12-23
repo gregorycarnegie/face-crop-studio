@@ -6,6 +6,8 @@
 //! Other patterns (X-Trans) are demosaiced by colour difference: green from its nearest
 //! samples, then red and blue as green plus the nearby difference from green.
 
+use rayon::prelude::*;
+
 /// A colour filter's repeating pattern (0 red, 1 green, 2 blue), row by row from the
 /// active area's top-left corner: 2x2 for Bayer sensors, 6x6 for X-Trans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,74 +71,197 @@ impl Cfa {
 /// twice as much as diagonal ones, the next ring out if there are none), then red and blue
 /// as green plus the difference from green at that colour's samples within two pixels,
 /// nearer ones counting more.
+#[cfg(test)]
 pub fn by_difference(plane: &[f32], width: usize, height: usize, cfa: &Cfa) -> Vec<f32> {
-    let colour = |y: usize, x: usize| cfa.at(y, x);
-    let mean =
-        |y: usize, x: usize, radius: isize, want: u8, value: &dyn Fn(usize, usize) -> f32| {
-            let (mut sum, mut weight) = (0.0f32, 0.0f32);
-            for dy in -radius..=radius {
-                for dx in -radius..=radius {
-                    let (yy, xx) = (y as isize + dy, x as isize + dx);
-                    if (dy, dx) == (0, 0) || yy < 0 || xx < 0 {
-                        continue;
-                    }
-                    let (yy, xx) = (yy as usize, xx as usize);
-                    if yy >= height || xx >= width || colour(yy, xx) != want {
-                        continue;
-                    }
-                    let w = 1.0 / (dy * dy + dx * dx) as f32;
-                    sum += w * value(yy, xx);
-                    weight += w;
-                }
-            }
-            (weight > 0.0).then(|| sum / weight)
-        };
-    let sample = |y: usize, x: usize| plane[y * width + x];
-    let mut green = vec![0.0f32; width * height];
-    for y in 0..height {
-        for x in 0..width {
-            green[y * width + x] = if colour(y, x) == 1 {
-                sample(y, x)
-            } else {
-                mean(y, x, 1, 1, &sample)
-                    .or_else(|| mean(y, x, 2, 1, &sample))
-                    .unwrap_or(sample(y, x))
-            };
-        }
-    }
-    let difference = |y: usize, x: usize| sample(y, x) - green[y * width + x];
+    let d = Difference::new(plane, width, height, cfa);
+    all_rows(width, height, |y, row| d.row(y, row))
+}
+
+/// Demosaic `plane` (`width` x `height`, values in [0, 1]) under the 2x2 filter `cfa`
+/// (0 red, 1 green, 2 blue, row by row) into interleaved RGB clamped to [0, 1].
+#[cfg(test)]
+pub fn malvar(plane: &[f32], width: usize, height: usize, cfa: [u8; 4]) -> Vec<f32> {
+    let m = Malvar::new(width, height, cfa, |y, x| plane[y * width + x]);
+    all_rows(width, height, |y, row| m.row(y, row))
+}
+
+/// Every row of a `width` x `height` RGB image as `row` fills them, in parallel.
+#[cfg(test)]
+fn all_rows(width: usize, height: usize, row: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
     let mut out = vec![0.0f32; width * height * 3];
-    for y in 0..height {
+    out.par_chunks_exact_mut((width * 3).max(1))
+        .enumerate()
+        .for_each(|(y, r)| row(y, r));
+    out
+}
+
+/// The demosaic by colour difference ([`by_difference`]) a row at a time, its green found.
+pub struct Difference<'a> {
+    plane: &'a [f32],
+    green: Vec<f32>,
+    width: usize,
+    height: usize,
+    cfa: &'a Cfa,
+    /// Per pattern position, then radius (1 to 3) and colour: the neighbours [`Self::mean`]
+    /// weighs away from the image's edges, in its order, with their weights.
+    taps: Vec<[[Vec<Tap>; 3]; 3]>,
+}
+
+/// A neighbour's row and column offsets, and its weight.
+type Tap = (isize, isize, f32);
+
+impl<'a> Difference<'a> {
+    /// How far [`Self::mean`] reaches.
+    const REACH: usize = 3;
+
+    pub fn new(plane: &'a [f32], width: usize, height: usize, cfa: &'a Cfa) -> Self {
+        let (pw, ph) = cfa.size();
+        let taps = (0..pw * ph)
+            .map(|phase| {
+                let (py, px) = (phase / pw, phase % pw);
+                std::array::from_fn(|r| {
+                    let radius = r as isize + 1;
+                    std::array::from_fn(|want| {
+                        let mut taps = Vec::new();
+                        for dy in -radius..=radius {
+                            for dx in -radius..=radius {
+                                // Positions offset by whole patterns, so never negative.
+                                let (yy, xx) =
+                                    ((py + 6 * ph) as isize + dy, (px + 6 * pw) as isize + dx);
+                                if (dy, dx) != (0, 0)
+                                    && cfa.at(yy as usize, xx as usize) == want as u8
+                                {
+                                    taps.push((dy, dx, 1.0 / (dy * dy + dx * dx) as f32));
+                                }
+                            }
+                        }
+                        taps
+                    })
+                })
+            })
+            .collect();
+        let mut d = Difference {
+            plane,
+            green: Vec::new(),
+            width,
+            height,
+            cfa,
+            taps,
+        };
+        let sample = |y: usize, x: usize| plane[y * width + x];
+        let mut green = vec![0.0f32; width * height];
+        green
+            .par_chunks_exact_mut(width.max(1))
+            .enumerate()
+            .for_each(|(y, row)| {
+                for (x, g) in row.iter_mut().enumerate() {
+                    *g = if cfa.at(y, x) == 1 {
+                        sample(y, x)
+                    } else {
+                        d.mean(y, x, 1, 1, sample)
+                            .or_else(|| d.mean(y, x, 2, 1, sample))
+                            .unwrap_or(sample(y, x))
+                    };
+                }
+            });
+        d.green = green;
+        d
+    }
+
+    /// The `want` samples' `value` within `radius` of (`y`, `x`), weighted by inverse squared
+    /// distance, or `None` without any.
+    fn mean(
+        &self,
+        y: usize,
+        x: usize,
+        radius: isize,
+        want: u8,
+        value: impl Fn(usize, usize) -> f32,
+    ) -> Option<f32> {
+        let (mut sum, mut weight) = (0.0f32, 0.0f32);
+        let inside = y >= Self::REACH
+            && x >= Self::REACH
+            && y + Self::REACH < self.height
+            && x + Self::REACH < self.width;
+        if inside {
+            let (pw, ph) = self.cfa.size();
+            let phase = (y % ph) * pw + x % pw;
+            for &(dy, dx, w) in &self.taps[phase][radius as usize - 1][usize::from(want)] {
+                sum += w * value(y.wrapping_add_signed(dy), x.wrapping_add_signed(dx));
+                weight += w;
+            }
+            return (weight > 0.0).then(|| sum / weight);
+        }
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let (yy, xx) = (y as isize + dy, x as isize + dx);
+                if (dy, dx) == (0, 0) || yy < 0 || xx < 0 {
+                    continue;
+                }
+                let (yy, xx) = (yy as usize, xx as usize);
+                if yy >= self.height || xx >= self.width || self.cfa.at(yy, xx) != want {
+                    continue;
+                }
+                let w = 1.0 / (dy * dy + dx * dx) as f32;
+                sum += w * value(yy, xx);
+                weight += w;
+            }
+        }
+        (weight > 0.0).then(|| sum / weight)
+    }
+
+    /// Row `y`'s interleaved RGB.
+    pub fn row(&self, y: usize, out: &mut [f32]) {
+        let width = self.width;
+        let sample = |y: usize, x: usize| self.plane[y * width + x];
+        let difference = |y: usize, x: usize| sample(y, x) - self.green[y * width + x];
         for x in 0..width {
-            let g = green[y * width + x];
-            let own = colour(y, x);
+            let g = self.green[y * width + x];
+            let own = self.cfa.at(y, x);
             let mut rgb = [0.0f32, g, 0.0];
             for c in [0u8, 2] {
                 rgb[usize::from(c)] = if own == c {
                     sample(y, x)
                 } else {
-                    g + mean(y, x, 2, c, &difference)
-                        .or_else(|| mean(y, x, 3, c, &difference))
+                    g + self
+                        .mean(y, x, 2, c, difference)
+                        .or_else(|| self.mean(y, x, 3, c, difference))
                         .unwrap_or(0.0)
                 };
             }
-            for (o, v) in out[(y * width + x) * 3..][..3].iter_mut().zip(rgb) {
+            for (o, v) in out[x * 3..][..3].iter_mut().zip(rgb) {
                 *o = v.clamp(0.0, 1.0);
             }
         }
     }
-    out
 }
 
-/// Demosaic `plane` (`width` x `height`, values in [0, 1]) under the 2x2 filter `cfa`
-/// (0 red, 1 green, 2 blue, row by row) into interleaved RGB clamped to [0, 1].
-pub fn malvar(plane: &[f32], width: usize, height: usize, cfa: [u8; 4]) -> Vec<f32> {
-    let pw = width + 4;
-    let padded = pad(plane, width, height);
-    let mut out = vec![0.0f32; width * height * 3];
-    for y in 0..height {
-        let row = &mut out[y * width * 3..(y + 1) * width * 3];
-        for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+/// Malvar's demosaic ([`malvar`]) a row at a time, from the plane padded once.
+pub struct Malvar {
+    padded: Vec<f32>,
+    width: usize,
+    cfa: [u8; 4],
+}
+
+impl Malvar {
+    /// From the plane's samples as `sample` gives them at row and column.
+    pub fn new(
+        width: usize,
+        height: usize,
+        cfa: [u8; 4],
+        sample: impl Fn(usize, usize) -> f32 + Sync,
+    ) -> Self {
+        Malvar {
+            padded: pad(width, height, sample),
+            width,
+            cfa,
+        }
+    }
+
+    /// Row `y`'s interleaved RGB.
+    pub fn row(&self, y: usize, out: &mut [f32]) {
+        let (pw, padded, cfa) = (self.width + 4, &self.padded, self.cfa);
+        for (x, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let at = (y + 2) * pw + x + 2;
             let v = |dy: isize, dx: isize| padded[(at as isize + dy * pw as isize + dx) as usize];
             let centre = v(0, 0);
@@ -173,12 +298,11 @@ pub fn malvar(plane: &[f32], width: usize, height: usize, cfa: [u8; 4]) -> Vec<f
             }
         }
     }
-    out
 }
 
 /// `plane` with two reflected pixels on every side. Reflecting about the edge pixel keeps
 /// every padded pixel's filter colour that of its position.
-fn pad(plane: &[f32], width: usize, height: usize) -> Vec<f32> {
+fn pad(width: usize, height: usize, sample: impl Fn(usize, usize) -> f32 + Sync) -> Vec<f32> {
     let reflect = |i: isize, n: usize| -> usize {
         let n = n as isize;
         let r = if i < 0 {
@@ -192,15 +316,15 @@ fn pad(plane: &[f32], width: usize, height: usize) -> Vec<f32> {
     };
     let pw = width + 4;
     let mut padded = vec![0.0f32; pw * (height + 4)];
-    for (py, row) in padded.chunks_exact_mut(pw).enumerate() {
-        let sy = reflect(py as isize - 2, height);
-        let src = &plane[sy * width..(sy + 1) * width];
-        row[2..2 + width].copy_from_slice(src);
-        for k in 0..2 {
-            row[k] = src[reflect(k as isize - 2, width)];
-            row[width + 2 + k] = src[reflect((width + k) as isize, width)];
-        }
-    }
+    padded
+        .par_chunks_exact_mut(pw)
+        .enumerate()
+        .for_each(|(py, row)| {
+            let sy = reflect(py as isize - 2, height);
+            for (px, o) in row.iter_mut().enumerate() {
+                *o = sample(sy, reflect(px as isize - 2, width));
+            }
+        });
     padded
 }
 
@@ -342,7 +466,7 @@ mod tests {
     fn padding_reflects_about_the_edge_pixels() {
         // A 5x3 plane numbered row by row; two reflected pixels on every side.
         let plane: Vec<f32> = (0..15).map(|v| v as f32).collect();
-        let padded = pad(&plane, 5, 3);
+        let padded = pad(5, 3, |y, x| plane[y * 5 + x]);
         let row = |r: usize| padded[r * 9..(r + 1) * 9].to_vec();
         assert_that!(row(2), eq(&[2.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0]));
         // Row -2 reflects to row 2, row -1 to row 1, and row 3 (past the bottom) to row 1.

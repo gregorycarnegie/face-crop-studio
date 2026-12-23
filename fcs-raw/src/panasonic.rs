@@ -8,7 +8,24 @@ use crate::{Error, Result};
 // Proved in pana_lines.rs.
 #[cfg(test)]
 use crate::pana_lines::{BLOCK, Bits};
-pub(crate) use crate::pana_lines::{decode_packed, decode_v4, decode_v6};
+pub(crate) use crate::pana_lines::{decode_packed, decode_v4};
+use rayon::prelude::*;
+
+/// RawFormat 6, as [`crate::pana_lines::decode_v6`] decodes it, in parallel: each 16-byte
+/// block stands alone, so runs of whole blocks decode apart.
+pub(crate) fn decode_v6(data: &[u8], width: usize, height: usize, bits: u32) -> Vec<u16> {
+    const BLOCKS: usize = 4096;
+    let per_block = if bits == 12 { 14 } else { 11 };
+    let mut out = vec![0u16; width * height];
+    out.par_chunks_mut(BLOCKS * per_block)
+        .enumerate()
+        .for_each(|(k, run)| {
+            let (from, to) = (k * BLOCKS * 16, (k + 1) * BLOCKS * 16);
+            let bytes = &data[from.min(data.len())..to.min(data.len())];
+            run.copy_from_slice(&crate::pana_lines::decode_v6(bytes, run.len(), 1, bits));
+        });
+    out
+}
 
 /// A tag's array: a little-endian count, then that many words of `N` bytes.
 fn v8_array<const N: usize>(tag: &[u8]) -> Option<Vec<usize>> {

@@ -41,6 +41,7 @@ use crate::color::{self, Matrix};
 use crate::dng::{Black, DEFAULT_TONE_CURVE};
 use crate::x3f_lines::{self, Codes, Fault};
 use crate::{Raw, Result};
+use rayon::prelude::*;
 
 const MAGIC: &[u8] = b"FOVb";
 const IMAGE: &[u8] = b"SECi";
@@ -150,6 +151,42 @@ fn true_plane(
     x3f_lines::plane(codes, data, seed, rows, cols, out, first, width, step).map_err(fault)
 }
 
+/// The three TRUE planes, each `(rows, cols)` coded and `width` columns of each row kept,
+/// decoded in parallel; the first plane that fails gives the error.
+fn each_plane<'a>(
+    codes: &Codes,
+    plane: &(impl Fn(usize) -> std::result::Result<&'a [u8], &'static str> + Sync),
+    seeds: &[i32; 3],
+    shapes: [(usize, usize, usize); 3],
+) -> Result<[Vec<u16>; 3]> {
+    let one = |c: usize| -> Result<Vec<u16>> {
+        let (rows, cols, width) = shapes[c];
+        let mut out = vec![0u16; rows * width];
+        true_plane(
+            codes,
+            plane(c)?,
+            seeds[c],
+            (rows, cols),
+            &mut out,
+            0,
+            width,
+            1,
+        )?;
+        Ok(out)
+    };
+    let (a, (b, c)) = rayon::join(|| one(0), || rayon::join(|| one(1), || one(2)));
+    Ok([a?, b?, c?])
+}
+
+/// `planes` as the first samples of each pixel of `out`, three to a pixel.
+fn interleave(out: &mut [u16], planes: &[Vec<u16>]) {
+    for (c, p) in planes.iter().enumerate() {
+        for (px, &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(p) {
+            px[c] = v;
+        }
+    }
+}
+
 /// The TRUE engine's table: (code length, code in the byte's top bits) pairs up to a zero
 /// length, a code's value its place in the table. Returns the codes and the bytes read.
 fn true_codes(b: &[u8]) -> Result<(Codes, usize)> {
@@ -236,12 +273,9 @@ fn decode_true(
         }
         size_ok(w, h, max_pixels)?;
         size_ok(tw, th, max_pixels)?;
+        let [a, b, top] = each_plane(&codes, &plane, &seeds, [(h, w, w), (h, w, w), (th, tw, tw)])?;
         let mut low = vec![0u16; w * h * 3];
-        for (c, &seed) in seeds.iter().enumerate().take(2) {
-            true_plane(&codes, plane(c)?, seed, (h, w), &mut low, c, w, 3)?;
-        }
-        let mut top = vec![0u16; tw * th];
-        true_plane(&codes, plane(2)?, seeds[2], (th, tw), &mut top, 0, tw, 1)?;
+        interleave(&mut low, &[a, b]);
         return Ok(Layers {
             width: w,
             height: h,
@@ -250,13 +284,17 @@ fn decode_true(
         });
     }
     size_ok(cols, rows, max_pixels)?;
-    let mut out = vec![0u16; cols * rows * 3];
-    for (c, &(pc, pr)) in planes.iter().enumerate() {
-        if pr != rows || pc < cols {
-            return Err("X3F plane does not cover its image".into());
-        }
-        true_plane(&codes, plane(c)?, seeds[c], (pr, pc), &mut out, c, cols, 3)?;
+    if planes.iter().any(|&(pc, pr)| pr != rows || pc < cols) {
+        return Err("X3F plane does not cover its image".into());
     }
+    let decoded = each_plane(
+        &codes,
+        &plane,
+        &seeds,
+        planes.map(|(pc, pr)| (pr, pc, cols)),
+    )?;
+    let mut out = vec![0u16; cols * rows * 3];
+    interleave(&mut out, &decoded);
     Ok(Layers {
         width: cols,
         height: rows,
@@ -690,6 +728,7 @@ fn expand_quattro(low: &Layers, (tw, top): (usize, &[u16]), k: [f32; 2]) -> Vec<
     };
     // Per lower layer, the half-size layer less k times the top's average.
     let rest: Vec<[f32; 2]> = (0..w * h)
+        .into_par_iter()
         .map(|i| {
             let t = avg(i % w, i / w);
             [0, 1].map(|c| f32::from(low.data[3 * i + c]) - k[c] * t)
@@ -702,21 +741,22 @@ fn expand_quattro(low: &Layers, (tw, top): (usize, &[u16]), k: [f32; 2]) -> Vec<
         (i, (i + 1).min(n - 1), s - i as f32)
     };
     let mut out = vec![0u16; ow * oh * 3];
-    for y in 0..oh {
-        let (y0, y1, fy) = taps(y, h);
-        for x in 0..ow {
-            let (x0, x1, fx) = taps(x, w);
-            let t = f32::from(top[y * tw + x]);
-            let px = &mut out[(y * ow + x) * 3..][..3];
-            for c in 0..2 {
-                let at = |xx: usize, yy: usize| rest[yy * w + xx][c];
-                let up = (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy)
-                    + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy;
-                px[c] = (up + k[c] * t).round().clamp(0.0, 65535.0) as u16;
+    out.par_chunks_exact_mut(ow * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let (y0, y1, fy) = taps(y, h);
+            for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let (x0, x1, fx) = taps(x, w);
+                let t = f32::from(top[y * tw + x]);
+                for c in 0..2 {
+                    let at = |xx: usize, yy: usize| rest[yy * w + xx][c];
+                    let up = (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy)
+                        + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy;
+                    px[c] = (up + k[c] * t).round().clamp(0.0, 65535.0) as u16;
+                }
+                px[2] = top[y * tw + x];
             }
-            px[2] = top[y * tw + x];
-        }
-    }
+        });
     out
 }
 

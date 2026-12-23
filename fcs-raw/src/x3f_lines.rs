@@ -84,6 +84,15 @@ impl<'a> Bits<'a> {
             self.wf(),
     {
         let byte = self.at / 8;
+        let d = self.data;
+        if byte + 8 <= d.len() {
+            // Eight bytes in reach: one load, as the compiler reads these.
+            let word = (d[byte] as u64) << 56u64 | (d[byte + 1] as u64) << 48u64
+                | (d[byte + 2] as u64) << 40u64 | (d[byte + 3] as u64) << 32u64
+                | (d[byte + 4] as u64) << 24u64 | (d[byte + 5] as u64) << 16u64
+                | (d[byte + 6] as u64) << 8u64 | d[byte + 7] as u64;
+            return (word << ((self.at % 8) as u64) >> 32u64) as u32;
+        }
         let mut word: u64 = 0;
         let mut k: usize = 0;
         while k < 8
@@ -256,6 +265,31 @@ pub fn diff(codes: &Codes, bits: &mut Bits) -> (r: Result<i32, Fault>)
         final(bits).wf(),
         final(bits).data == old(bits).data,
 {
+    // A short code and its bits in one window: most differences.
+    let next = bits.peek();
+    proof {
+        assert(next >> 20u32 < 4096) by (bit_vector);
+    }
+    let (len, value) = codes.short[(next >> 20u32) as usize];
+    let (l, n) = (len as u32, value as u32);
+    if 1 <= l && 1 <= n && n <= 32 - l && n <= 31 {
+        if !bits.skip((l + n) as usize) {
+            return Err(Fault::Short);
+        }
+        let back = 32 - n;
+        let v = (next << l) >> back;
+        proof {
+            assert(v < (1u32 << n) && v < 0x8000_0000u32) by (bit_vector)
+                requires v == (next << l) >> back, back + n == 32u32, 1 <= n <= 31, 1 <= l <= 12;
+            assert(1 <= (1u32 << n) && (1u32 << n) - 1 <= 0x7fff_ffffu32) by (bit_vector)
+                requires 1 <= n <= 31;
+        }
+        return if v >> (n - 1) == 0 {
+            Ok(v as i32 - ((1u32 << n) - 1) as i32)
+        } else {
+            Ok(v as i32)
+        };
+    }
     let n = match codes.get(bits) {
         Ok(n) => n as u32,
         Err(e) => return Err(e),

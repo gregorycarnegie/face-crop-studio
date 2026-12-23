@@ -231,20 +231,23 @@ impl<'a> Bits<'a> {
         }
     }
 
-    /// The next 16 bits, without taking them.
+    /// The next 16 bits, without taking them. The buffer is refilled only once it runs short,
+    /// so a code and its extra bits usually come out of one refill.
     pub fn peek16(&mut self) -> (w: u16)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).buffered() >= 57,
+            final(self).buffered() >= 16,
             final(self).consumed() == old(self).consumed(),
             final(self).data() == old(self).data(),
             final(self).stream().subrange(0, old(self).stream().len() as int) == old(self).stream(),
             old(self).stream().len() <= final(self).stream().len(),
             w == bits_of(final(self).stream(), final(self).consumed(), 16),
     {
-        self.refill();
+        if self.count < 16 {
+            self.refill();
+        }
         let shift = self.count - 16;
         proof {
             lemma_prefix(self.data@, self.delivered@);
@@ -298,7 +301,9 @@ impl<'a> Bits<'a> {
             old(self).stream().len() <= final(self).stream().len(),
             v == bits_of(final(self).stream(), old(self).consumed(), n as nat),
     {
-        self.refill();
+        if self.count < n {
+            self.refill();
+        }
         let shift = self.count - n;
         proof {
             lemma_prefix(self.data@, self.delivered@);
@@ -361,6 +366,42 @@ pub struct Huffman {
     max_code: [i32; 17],
     offset: [i32; 17],
     symbols: Vec<u8>,
+    /// Per 11-bit prefix: `len * 256 + symbol` for the code of at most that many
+    /// bits the prefix begins with, or 0 when its code is longer (or there is none).
+    fast: Vec<u16>,
+    /// Per 12-bit prefix: a lossless JPEG difference that the prefix holds whole, its code
+    /// and extra bits together, as [`diff_ok`] packs it, or 0 when they run longer.
+    diffs: Vec<u16>,
+}
+
+/// A packed difference `e`: 0, or `(d + 2048) * 16` plus how many bits (1 to 12) code
+/// and extra bits take, for a difference `d` in (-2048, 2048).
+pub open spec fn diff_ok(e: u16) -> bool {
+    e != 0 ==> 1 <= e % 16 <= 12 && 1 <= e / 16 <= 4095
+}
+
+/// How many 11-bit prefixes [`Huffman::decode_window`] looks codes up by.
+pub open spec fn fast_size() -> int {
+    2048
+}
+
+/// The `len`-bit codes of two windows agree when the windows share their first
+/// 11 bits and `len` is no longer than that.
+proof fn lemma_same_prefix(w: int, v: int, len: int)
+    requires
+        0 <= w,
+        0 <= v,
+        1 <= len <= 11,
+        w / 32 == v / 32,
+    ensures
+        code_at(w, len) == code_at(v, len),
+{
+    lemma_pow2_adds(5, (11 - len) as nat);
+    lemma_pow2_pos(5);
+    lemma_pow2_pos((11 - len) as nat);
+    assert(pow2(5) == 32) by { lemma2_to64(); }
+    lemma_div_denominator(w, 32, pow2((11 - len) as nat) as int);
+    lemma_div_denominator(v, 32, pow2((11 - len) as nat) as int);
 }
 
 impl Huffman {
@@ -373,6 +414,21 @@ impl Huffman {
     }
 
     pub closed spec fn wf(&self) -> bool {
+        &&& self.core_wf()
+        &&& self.fast@.len() == fast_size()
+        &&& forall|i: int| 0 <= i < fast_size() ==> #[trigger] self.entry_ok(i, self.fast@[i])
+        &&& self.diffs@.len() == 4096
+        &&& forall|i: int| 0 <= i < 4096 ==> diff_ok(#[trigger] self.diffs@[i])
+    }
+
+    /// Entry `e` for prefix `i` is a miss, or the length (at most 11) and symbol
+    /// of the code a window beginning with `i` decodes to.
+    pub closed spec fn entry_ok(&self, i: int, e: u16) -> bool {
+        e != 0 ==> 1 <= e / 256 <= 11 && self.decodes(i * 32, (e / 256) as int, (e % 256) as u8)
+    }
+
+    /// The table searched by code length, without its prefix lookup.
+    pub closed spec fn core_wf(&self) -> bool {
         &&& forall|len: int| 1 <= len <= 16 ==> #[trigger] self.max_code[len] == if self.counts@[len - 1] == 0 {
             -1
         } else {
@@ -462,7 +518,87 @@ impl Huffman {
             kept.push(symbols[i]);
             i += 1;
         }
-        Some(Huffman { counts: Ghost(counts@), max_code, offset, symbols: kept })
+        let core = Huffman { counts: Ghost(counts@), max_code, offset, symbols: kept, fast: Vec::new(), diffs: Vec::new() };
+        let mut fast: Vec<u16> = Vec::new();
+        let mut i: usize = 0;
+        while i < 2048
+            invariant
+                core.core_wf(),
+                i <= 2048,
+                fast@.len() == i,
+                forall|j: int| 0 <= j < i ==> #[trigger] core.entry_ok(j, fast@[j]),
+            decreases 2048 - i,
+        {
+            assert((i << 5usize) == i * 32 && i * 32 < 65536) by (bit_vector)
+                requires i < 2048;
+            let window = (i << 5usize) as u16;
+            let e: u16 = match core.search(window) {
+                Some((len, symbol)) if len <= 11 => {
+                    let e = (len as u16) * 256 + symbol as u16;
+                    assert(e / 256 == len && e % 256 == symbol) by (nonlinear_arith)
+                        requires e == len * 256 + symbol, 1 <= len <= 11, symbol < 256;
+                    e
+                },
+                _ => 0,
+            };
+            fast.push(e);
+            i += 1;
+        }
+        // T.81's difference for a code and its extra bits within a 12-bit prefix: `s` bits
+        // after a code for category `s`, the lower half of them negative. The code comes from
+        // the prefix's first 11 bits, so 12-bit codes are left to the search.
+        let mut diffs: Vec<u16> = Vec::new();
+        let mut i: usize = 0;
+        while i < 4096
+            invariant
+                fast@.len() == 2048,
+                i <= 4096,
+                diffs@.len() == i,
+                forall|j: int| 0 <= j < i ==> diff_ok(#[trigger] diffs@[j]),
+            decreases 4096 - i,
+        {
+            let f = fast[i / 2];
+            let len = (f / 256) as u32;
+            let s = (f % 256) as u32;
+            let mut e: u16 = 0;
+            if 1 <= len && s <= 15 && len + s <= 12 {
+                assert((i << 4usize) == i * 16 && i * 16 < 65536) by (bit_vector)
+                    requires i < 4096;
+                let window = (i << 4usize) as u32;
+                let d: i32 = if s == 0 {
+                    0
+                } else {
+                    assert(1 <= (1u32 << s) <= 2048 && 1 <= (1u32 << ((s - 1) as u32))
+                        && (1u32 << ((s - 1) as u32)) < (1u32 << s)) by (bit_vector)
+                        requires 1 <= s <= 11;
+                    let mask = (1u32 << s) - 1;
+                    let shift = 16 - len - s;
+                    let v = (window >> shift) & mask;
+                    assert(v <= mask) by (bit_vector)
+                        requires v == (window >> shift) & mask;
+                    if v < (1u32 << (s - 1)) {
+                        v as i32 - (1u32 << s) as i32 + 1
+                    } else {
+                        v as i32
+                    }
+                };
+                let taken = len + s;
+                proof {
+                    assert((d + 2048) * 16 + taken < 65536) by (nonlinear_arith)
+                        requires 1 <= taken <= 12, -2048 < d < 2048;
+                }
+                e = ((d + 2048) as u32 * 16 + taken) as u16;
+                assert(e % 16 == taken && e / 16 == d + 2048) by (nonlinear_arith)
+                    requires e == (d + 2048) * 16 + taken, 1 <= taken <= 12, -2048 < d < 2048;
+            }
+            diffs.push(e);
+            i += 1;
+        }
+        let table = Huffman { fast, diffs, ..core };
+        assert forall|j: int| 0 <= j < fast_size() implies #[trigger] table.entry_ok(j, table.fast@[j]) by {
+            assert(core.entry_ok(j, table.fast@[j]));
+        }
+        Some(table)
     }
 
     /// The length and symbol of the code that `window` begins with, or `None` if it begins
@@ -475,13 +611,64 @@ impl Huffman {
             r is None ==> forall|l: int| 1 <= l <= 16 ==> !is_code(self.counts(), l,
                 #[trigger] code_at(window as int, l)),
     {
+        proof {
+            lemma_u16_shr_is_div(window, 5u16);
+            lemma2_to64();
+        }
+        let i = (window >> 5u16) as usize;
+        let e = self.fast[i];
+        if e != 0 {
+            proof {
+                assert(self.entry_ok(i as int, e));
+                let (len, symbol) = ((e / 256) as int, (e % 256) as u8);
+                let base = i as int * 32;
+                assert(base / 32 == window as int / 32) by (nonlinear_arith)
+                    requires base == i * 32, i == window as int / 32;
+                lemma_same_prefix(window as int, base, len);
+                assert forall|l: int| 1 <= l < len implies
+                    !is_code(self.counts(), l, #[trigger] code_at(window as int, l)) by {
+                    lemma_same_prefix(window as int, base, l);
+                }
+            }
+            return Some(((e / 256) as u32, (e % 256) as u8));
+        }
+        self.search(window)
+    }
+
+    /// The difference packed for `window`'s first 12 bits, as [`diff_ok`] describes.
+    pub fn diff_entry(&self, window: u16) -> (e: u16)
+        requires
+            self.wf(),
+        ensures
+            diff_ok(e),
+    {
+        proof {
+            lemma_u16_shr_is_div(window, 4u16);
+            lemma2_to64();
+        }
+        let prefix = (window >> 4u16) as usize;
+        assert(prefix < 4096);
+        let e = self.diffs[prefix];
+        assert(diff_ok(self.diffs@[prefix as int]));
+        e
+    }
+
+    /// [`Huffman::decode_window`] by searching code lengths in turn, as T.81 Annex F does.
+    fn search(&self, window: u16) -> (r: Option<(u32, u8)>)
+        requires
+            self.core_wf(),
+        ensures
+            r matches Some((len, symbol)) ==> self.decodes(window as int, len as int, symbol),
+            r is None ==> forall|l: int| 1 <= l <= 16 ==> !is_code(self.counts(), l,
+                #[trigger] code_at(window as int, l)),
+    {
         let mut len: u32 = 1;
         proof {
             lemma2_to64();
         }
         while len <= 16
             invariant
-                self.wf(),
+                self.core_wf(),
                 1 <= len <= 17,
                 forall|l: int| 1 <= l < len ==> !is_code(self.counts(), l,
                     #[trigger] code_at(window as int, l)),
@@ -586,6 +773,39 @@ proof fn lemma_before_grows(counts: Seq<u8>, a: int, b: int)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_difference_is_the_code_and_extra_bits_read_in_turn() {
+        // T.81's luma DC table: codes of 2 to 9 bits for categories 0 to 11.
+        let counts = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+        let table = Huffman::new(&counts, &(0..12).collect::<Vec<u8>>()).unwrap();
+        for w in 0..=u16::MAX {
+            let data = [(w >> 8) as u8, w as u8, 0x5A, 0xC3, 0x5A];
+            if data.contains(&0xFF) {
+                continue;
+            }
+            let mut got = Bits::new(&data);
+            let d = crate::jpeg_lines::difference(&table, &mut got, false).ok();
+            let mut want = Bits::new(&data);
+            let expect = table.decode_symbol(&mut want).map(|s| match u32::from(s) {
+                0 => 0,
+                s => {
+                    let v = want.take(s) as i32;
+                    if v < 1 << (s - 1) {
+                        v - (1 << s) + 1
+                    } else {
+                        v
+                    }
+                }
+            });
+            assert_eq!(d, expect, "window {w:#06x}");
+            assert_eq!(
+                got.take(16),
+                want.take(16),
+                "bits left after window {w:#06x}"
+            );
+        }
+    }
 
     #[test]
     fn bits_undo_stuffing_and_read_zeros_past_a_marker() {

@@ -68,8 +68,47 @@ pub(crate) fn decode_v2(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
 /// by the step and added to the predictor: the previous block's last sample of the colour,
 /// or the mean of two of the colour's samples above (`V3_PICKS`). Samples are held to
 /// `bits`.
+///
+/// A row's prediction needs only rows above it: one band is predicted while the next is
+/// read. Both halves are proved in samsung_lines.rs.
 pub(crate) fn decode_v3(data: &[u8], w: usize, h: usize, bits: u32) -> Result<Vec<u16>> {
-    samsung_lines::v3(data, w, h, bits).map_err(fault)
+    const BAND: usize = 32;
+    let (opt, init, top) = samsung_lines::v3_header(data, bits).map_err(fault)?;
+    let n = samsung_lines::area(w, h).ok_or_else(|| fault(Fault::Size))?;
+    let mut out = vec![0u16; n];
+    let rows = |first: usize| BAND.min(h - first);
+    let read = |at: usize, first: usize, (adds, modes): &mut (Vec<i64>, Vec<u8>)| {
+        let rows = rows(first);
+        adds.resize(rows * w, 0);
+        modes.resize(rows * w, 0);
+        samsung_lines::v3_lines(data, at, opt, w, first, rows, adds, modes)
+    };
+    let (mut band, mut next) = Default::default();
+    let mut at = 14;
+    if h > 0 {
+        at = read(at, 0, &mut band).map_err(fault)?;
+    }
+    for first in (0..h).step_by(BAND) {
+        let after = first + BAND;
+        let (got, ()) = rayon::join(
+            || {
+                if after < h {
+                    read(at, after, &mut next).map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+            || {
+                let (adds, modes) = &band;
+                samsung_lines::v3_place(&mut out, w, first, rows(first), init, top, adds, modes)
+            },
+        );
+        if let Some(to) = got.map_err(fault)? {
+            at = to;
+        }
+        std::mem::swap(&mut band, &mut next);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

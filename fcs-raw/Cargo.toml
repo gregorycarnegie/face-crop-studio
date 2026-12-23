@@ -25,6 +25,9 @@ all = { level = "warn", priority = -1 }
 
 [dependencies]
 jxl-oxide = { version = "0.12.6", default-features = false }
+# One work-stealing pool for tiles, stripes and rows, shared with an app that decodes many files
+# at once, so nested parallelism never oversubscribes the CPU.
+rayon = "1.12.0"
 # Erased in normal builds; tools/verus checks the `verus!` blocks against it.
 vstd = "=0.0.0-2026-12-13-1030"
 # Pure-Rust baseline JPEG for lossy DNG tiles, so the whole decoder fuzzes without C stubs.
@@ -38,8 +41,6 @@ proptest = "1.12.0"
 rstest = { version = "0.29.1", default-features = false }
 # Test and benchmark oracle only, never linked into the library: rawler is LGPL-2.1.
 rawler = "0.8.0"
-# The compare example runs rawler in a one-thread pool, as Face Crop Studio does.
-rayon = "1.12.0"
 
 [profile.release]
 codegen-units = 1

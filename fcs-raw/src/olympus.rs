@@ -5,7 +5,9 @@
 
 use crate::Result;
 use crate::camera::{self, Packing};
-use crate::msb_lines::{Fault, olympus};
+use crate::msb_bits::Bits;
+use crate::msb_lines::{area, olympus_lines, olympus_place};
+use rayon::prelude::*;
 
 /// What comes before the bit stream: seven bytes, or eight in the OM-1 Mark II's 14-bit
 /// high-resolution files (its code is the same).
@@ -17,14 +19,43 @@ pub(crate) fn decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
         .iter()
         .find_map(|p| data.strip_prefix(*p))
         .ok_or("this Olympus RAW compression is not supported yet")?;
-    // Proved in msb_lines.rs.
-    olympus(stream, w, h).map_err(|f| {
-        match f {
-            Fault::Short => "Olympus RAW data ends early",
-            Fault::Code | Fault::Size => "Olympus RAW is too large",
+    let total = area(w, h).ok_or("Olympus RAW is too large")?;
+    // The stream is one chain, but a band's prediction needs only rows above it: predict
+    // one band while the next is read. Both halves are proved in msb_lines.rs.
+    const BAND: usize = 64;
+    let band = |b: usize| (b * BAND, BAND.min(h - b * BAND));
+    let bands = h.div_ceil(BAND);
+    let short = || "Olympus RAW data ends early".into();
+    let mut bits = Bits::new(stream);
+    let mut out = vec![0i32; total];
+    let (mut lines, mut next) = (Vec::new(), Vec::new());
+    if bands > 0 {
+        let (first, rows) = band(0);
+        lines.resize(w * rows, 0);
+        if !olympus_lines(&mut bits, &mut lines, w, first, rows, h) {
+            return Err(short());
         }
-        .into()
-    })
+    }
+    for b in 0..bands {
+        let (read, ()) = rayon::join(
+            || {
+                b + 1 >= bands || {
+                    let (first, rows) = band(b + 1);
+                    next.resize(w * rows, 0);
+                    olympus_lines(&mut bits, &mut next, w, first, rows, h)
+                }
+            },
+            || {
+                let (first, rows) = band(b);
+                olympus_place(&mut out, &lines, w, first, rows)
+            },
+        );
+        if !read {
+            return Err(short());
+        }
+        std::mem::swap(&mut lines, &mut next);
+    }
+    Ok(out.par_iter().map(|&v| v.clamp(0, 0xffff) as u16).collect())
 }
 
 /// The `w` x `h` 12-bit samples of an older Olympus raw (C5050Z, SP-series) stored as two
@@ -64,6 +95,25 @@ pub(crate) mod tests {
     use crate::msb_lines::{Carry, olympus_predict as predict};
     use googletest::prelude::*;
     use proptest::prelude::*;
+
+    #[gtest]
+    fn the_low_bit_count_is_the_fewest_that_hold_the_last_magnitude() {
+        for magnitude in 0..=0x1ffff {
+            for small in [0, 2, 3, 9] {
+                let wide = if small < 3 { 2 } else { 0 };
+                let mut want = 2 + wide;
+                while want < 16 && (magnitude & 0xffff) as u32 >> (want + wide) != 0 {
+                    want += 1;
+                }
+                let c = Carry {
+                    magnitude,
+                    average: 0,
+                    small,
+                };
+                assert_eq!(c.bits(), want, "magnitude {magnitude} small {small}");
+            }
+        }
+    }
 
     /// MSB-first bit writer.
     #[derive(Default)]

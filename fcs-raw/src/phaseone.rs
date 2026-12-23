@@ -11,6 +11,7 @@
 use crate::camera::{self, Image};
 use crate::phaseone_lines::{row, sv2_row};
 use crate::{Raw, Result};
+use rayon::prelude::*;
 
 const BASE: usize = 8;
 const MAGIC: &[u8] = b"IIIICwaR";
@@ -84,27 +85,37 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         0 => camera::unpack_as(samples, w, h, 16, camera::Packing::Le16, w * 2, "Phase One")?,
         3 | 5 | 6 | 8 => {
             let offsets = dir.data(ROWS).ok_or_else(bad)?;
-            let mut out = Vec::with_capacity(w * h);
-            for y in 0..h {
-                let at = le32(offsets, y * 4).ok_or_else(bad)? as usize;
-                let data = samples.get(at..).ok_or_else(bad)?;
-                out.extend(if format == 6 {
-                    sv2_row(data, w)
-                } else {
-                    row(data, w)
-                });
-            }
             // 14-bit samples (format 8's are 16), which LibRaw and the black level count
             // in 16; format 5's under 256 are square roots, the rest (literals) as they are.
             let shift = if format == 8 { 0 } else { 2 };
-            for v in &mut out {
-                let s = if format == 5 && *v < 256 {
-                    (f64::from(*v) * f64::from(*v) / 3.969 + 0.5) as u32
-                } else {
-                    u32::from(*v)
-                };
-                *v = (s << shift).min(0xffff) as u16;
-            }
+            let mut out = vec![0u16; w * h];
+            // Each row starts at its own offset: rows decode in parallel.
+            out.par_chunks_exact_mut(w)
+                .enumerate()
+                .map(|(y, out)| -> Result<()> {
+                    let at = le32(offsets, y * 4).ok_or_else(bad)? as usize;
+                    let data = samples.get(at..).ok_or_else(bad)?;
+                    let decoded = if format == 6 {
+                        sv2_row(data, w)
+                    } else {
+                        row(data, w)
+                    };
+                    if decoded.len() != w {
+                        return Err("Phase One row decoded to the wrong width".into());
+                    }
+                    for (o, &v) in out.iter_mut().zip(&decoded) {
+                        let s = if format == 5 && v < 256 {
+                            (f64::from(v) * f64::from(v) / 3.969 + 0.5) as u32
+                        } else {
+                            u32::from(v)
+                        };
+                        *o = (s << shift).min(0xffff) as u16;
+                    }
+                    Ok(())
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<()>>()?;
             out
         }
         f => return Err(format!("Phase One RAW format {f} is not supported yet").into()),

@@ -49,7 +49,7 @@ fn filled<T: Copy>(n: usize, v: T) -> (out: Vec<T>)
 }
 
 /// `w * h`, when it and a few rows' slack can be counted.
-fn area(w: usize, h: usize) -> (a: Option<usize>)
+pub fn area(w: usize, h: usize) -> (a: Option<usize>)
     ensures
         a matches Some(a) ==> a == w * h && w <= usize::MAX / 8 && a <= usize::MAX - 64,
 {
@@ -405,10 +405,12 @@ fn around(out: &[u16], base: usize, d: i32) -> (v: i64)
     if i < out.len() { out[i] as i64 } else { 0 }
 }
 
-/// Compression 32773 (see `samsung::decode_v3`), samples held to `depth` bits.
-pub fn v3(data: &[u8], w: usize, h: usize, depth: u32) -> (r: Result<Vec<u16>, Fault>)
+/// Compression 32773's header (see `samsung::decode_v3`): its option bits, starting value
+/// and the largest sample `depth` bits hold.
+pub fn v3_header(data: &[u8], depth: u32) -> (r: Result<(u8, i64, i64), Fault>)
     ensures
-        r matches Ok(out) ==> out.len() == w * h,
+        r matches Ok((_, init, top)) ==> 0 <= init <= 65535 && 0 <= top <= 65535
+            && 14 <= data.len() <= usize::MAX / 4,
 {
     let k: u32 = if depth < 16 { depth } else { 16 };
     proof {
@@ -421,26 +423,51 @@ pub fn v3(data: &[u8], w: usize, h: usize, depth: u32) -> (r: Result<Vec<u16>, F
     if data.len() > usize::MAX / 4 {
         return Err(Fault::Size);
     }
-    let opt = data[9];
-    let init = data[12] as i64 + data[13] as i64 * 256;
-    let n = match area(w, h) {
-        Some(n) => n,
-        None => return Err(Fault::Size),
-    };
-    let mut out = filled(n, 0u16);
-    let mut at: usize = 14;
-    let mut row: usize = 0;
-    while row < h
+    Ok((data[9], data[12] as i64 + data[13] as i64 * 256, top))
+}
+
+/// Compression 32773's rows `first..first + rows`, `w` wide, from byte `at` of `data` on:
+/// what each sample adds to its prediction into `adds`, and its block's predictor into
+/// `modes`. Gives where the row after begins.
+#[allow(clippy::too_many_arguments)]
+pub fn v3_lines(
+    data: &[u8],
+    at: usize,
+    opt: u8,
+    w: usize,
+    first: usize,
+    rows: usize,
+    adds: &mut Vec<i64>,
+    modes: &mut Vec<u8>,
+) -> (r: Result<usize, Fault>)
+    requires
+        data.len() <= usize::MAX / 4,
+        at <= data.len() + 16,
+        w <= usize::MAX / 8,
+        first + rows <= usize::MAX,
+        old(adds).len() == rows * w,
+        old(modes).len() == rows * w,
+    ensures
+        final(adds).len() == old(adds).len(),
+        final(modes).len() == old(modes).len(),
+        r matches Ok(next) ==> next <= data.len() + 16,
+{
+    let mut at = at;
+    let mut k: usize = 0;
+    while k < rows
         invariant
-            out.len() == n,
-            n == w * h,
+            adds.len() == rows * w,
+            modes.len() == rows * w,
+            adds.len() == old(adds).len(),
+            modes.len() == old(modes).len(),
             w <= usize::MAX / 8,
+            first + rows <= usize::MAX,
             at <= data.len() + 16,
             data.len() <= usize::MAX / 4,
-            0 <= init <= 65535,
-            0 <= top <= 65535,
-        decreases h - row,
+            k <= rows,
+        decreases rows - k,
     {
+        let row = first + k;
         at = at + (16 - at % 16) % 16;
         if at > data.len() {
             return Err(Fault::Short);
@@ -452,19 +479,21 @@ pub fn v3(data: &[u8], w: usize, h: usize, depth: u32) -> (r: Result<Vec<u16>, F
         // The last two lengths given to each of three kinds of quarter.
         let mut history = [if row < 2 { 7u32 } else { 4 }; 6];
         let mut len = [history[0]; 4];
-        assert(row * w + w <= n) by (nonlinear_arith) requires row < h, n == w * h;
+        assert(k * w + w <= rows * w) by (nonlinear_arith) requires k < rows;
+        let base = k * w;
         let mut tab: usize = 0;
         while tab + 16 <= w
             invariant
-                out.len() == n,
-                row * w + w <= n,
+                adds.len() == rows * w,
+                modes.len() == rows * w,
+                adds.len() == old(adds).len(),
+                modes.len() == old(modes).len(),
+                base + w <= rows * w,
                 w <= usize::MAX / 8,
                 bits.wf(),
                 tab <= w,
                 tab % 16 == 0,
                 mode <= 7,
-                0 <= init <= 65535,
-                0 <= top <= 65535,
             decreases w - tab,
         {
             if opt & 4 == 0 && tab % 64 == 0 {
@@ -514,13 +543,114 @@ pub fn v3(data: &[u8], w: usize, h: usize, depth: u32) -> (r: Result<Vec<u16>, F
             let mut c: usize = 0;
             while c < 16
                 invariant
-                    out.len() == n,
-                    row * w + w <= n,
+                    adds.len() == rows * w,
+                    modes.len() == rows * w,
+                    adds.len() == old(adds).len(),
+                    modes.len() == old(modes).len(),
+                    base + w <= rows * w,
                     tab + 16 <= w,
-                    tab % 16 == 0,
                     w <= usize::MAX / 8,
                     bits.wf(),
                     mode <= 7,
+                decreases 16 - c,
+            {
+                let (lo, hi, par) = ((c % 8) * 2, c / 8, row % 2);
+                let lane = lo ^ hi ^ par;
+                assert(lane < 16) by (bit_vector)
+                    requires lane == lo ^ hi ^ par, lo <= 14, hi <= 1, par <= 1;
+                let col = tab + lane;
+                let l = len[c / 4];
+                let m = if l < 32 { l } else { 32 };
+                // Sign-extended from bit m - 1 by shifts: a branch on the sign mispredicts.
+                // A 0-bit read is 0, so extending it from bit 0 changes nothing.
+                let raw = bits.take(m) as u64;
+                let back = 64 - if m == 0 { 1 } else { m };
+                let diff = ((raw << back) as i64) >> back;
+                adds.set(base + col, diff.wrapping_mul(step.wrapping_mul(2).wrapping_add(1))
+                    .wrapping_add(step));
+                modes.set(base + col, mode as u8);
+                c += 1;
+            }
+            tab += 16;
+        }
+        at += bits.read();
+        if at > data.len() + 16 {
+            return Err(Fault::Short);
+        }
+        k += 1;
+    }
+    Ok(at)
+}
+
+/// Predicts compression 32773's rows `first..first + rows` of the `w`-wide `out` from what
+/// [`v3_lines`] read for them: each sample its prediction plus its addition, held to `top`.
+#[allow(clippy::too_many_arguments)]
+pub fn v3_place(
+    out: &mut Vec<u16>,
+    w: usize,
+    first: usize,
+    rows: usize,
+    init: i64,
+    top: i64,
+    adds: &[i64],
+    modes: &[u8],
+)
+    requires
+        w * (first + rows) <= old(out).len(),
+        first + rows <= usize::MAX,
+        w <= usize::MAX / 8,
+        adds.len() == rows * w,
+        modes.len() == rows * w,
+        0 <= init <= 65535,
+        0 <= top <= 65535,
+    ensures
+        final(out).len() == old(out).len(),
+{
+    let ghost n = out.len();
+    let mut k: usize = 0;
+    while k < rows
+        invariant
+            out.len() == n,
+            w * (first + rows) <= n,
+            first + rows <= usize::MAX,
+            w <= usize::MAX / 8,
+            adds.len() == rows * w,
+            modes.len() == rows * w,
+            0 <= init <= 65535,
+            0 <= top <= 65535,
+            k <= rows,
+        decreases rows - k,
+    {
+        let row = first + k;
+        assert(k * w + w <= rows * w && row * w + w <= w * (first + rows)) by (nonlinear_arith)
+            requires k < rows, row == first + k;
+        let base = k * w;
+        let mut tab: usize = 0;
+        while tab + 15 < w
+            invariant
+                out.len() == n,
+                row * w + w <= n,
+                base + w <= rows * w,
+                adds.len() == rows * w,
+                modes.len() == rows * w,
+                w <= usize::MAX / 8,
+                tab <= w,
+                tab % 16 == 0,
+                0 <= init <= 65535,
+                0 <= top <= 65535,
+            decreases w - tab,
+        {
+            let mut c: usize = 0;
+            while c < 16
+                invariant
+                    out.len() == n,
+                    row * w + w <= n,
+                    base + w <= rows * w,
+                    adds.len() == rows * w,
+                    modes.len() == rows * w,
+                    tab + 16 <= w,
+                    tab % 16 == 0,
+                    w <= usize::MAX / 8,
                     0 <= init <= 65535,
                     0 <= top <= 65535,
                 decreases 16 - c,
@@ -530,6 +660,7 @@ pub fn v3(data: &[u8], w: usize, h: usize, depth: u32) -> (r: Result<Vec<u16>, F
                 assert(lane < 16) by (bit_vector)
                     requires lane == lo ^ hi ^ par, lo <= 14, hi <= 1, par <= 1;
                 let col = tab + lane;
+                let mode = modes[base + col] as usize;
                 let pred: i64 = if mode == 7 || row < 2 {
                     if tab > 0 { out[row * w + tab - 2 + col % 2] as i64 } else { init }
                 } else {
@@ -538,38 +669,23 @@ pub fn v3(data: &[u8], w: usize, h: usize, depth: u32) -> (r: Result<Vec<u16>, F
                     assert((row - 1) * w + w == row * w && (row - 2) * w + 2 * w == row * w)
                         by (nonlinear_arith)
                         requires row >= 2;
-                    let base = if col % 2 == row % 2 {
+                    let at = if col % 2 == row % 2 {
                         (row - 1) * w + col + 1 - 2 * (row % 2)
                     } else {
                         (row - 2) * w + col
                     };
                     let (da, db) = picks(mode);
-                    (around(&out, base, da) + around(&out, base, db) + 1) >> 1u32
+                    (around(out, at, da) + around(out, at, db) + 1) >> 1u32
                 };
-                let l = len[c / 4];
-                let m = if l < 32 { l } else { 32 };
-                let mut diff = bits.take(m) as i64;
-                if m > 0 && diff >> ((m - 1) as i64) != 0 {
-                    proof {
-                        assert((1u64 << m) <= 0x1_0000_0000u64) by (bit_vector) requires m <= 32;
-                    }
-                    diff -= (1u64 << m) as i64;
-                }
                 // The lossy modes overshoot: held to the bit depth, as LibRaw holds them.
-                let v = pred.wrapping_add(diff.wrapping_mul(step.wrapping_mul(2).wrapping_add(1)))
-                    .wrapping_add(step);
+                let v = pred.wrapping_add(adds[base + col]);
                 out.set(row * w + col, if v < 0 { 0 } else if v > top { top as u16 } else { v as u16 });
                 c += 1;
             }
             tab += 16;
         }
-        at += bits.read();
-        if at > data.len() + 16 {
-            return Err(Fault::Short);
-        }
-        row += 1;
+        k += 1;
     }
-    Ok(out)
 }
 
 } // verus!

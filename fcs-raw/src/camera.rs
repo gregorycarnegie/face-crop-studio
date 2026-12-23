@@ -10,6 +10,7 @@ use crate::{
     Black, Cfa, Raw, Rect, Result, Rgb8, arw6, fit, geometry, hasselblad, jpeg, kodak, nikon,
     olympus, packed, panasonic, pentax, radc, samsung, sony, srf,
 };
+use rayon::prelude::*;
 
 const IMAGE_WIDTH: u16 = 256;
 const IMAGE_LENGTH: u16 = 257;
@@ -129,13 +130,24 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             }
         }
     }
-    let (image, partial) = if bytes.get(8..10) == Some(b"CR") {
-        (cr2(&tiff, &chain, max_pixels)?, false)
-    } else if tiff.u16_at(2) == Some(0x55) {
-        panasonic_image(&tiff, ifd0, &make, max_pixels)?
-    } else {
-        tiff_image(&tiff, &ifds, &make, max_pixels)?
-    };
+    let mut previews = previews(&tiff, &ifds);
+    previews.extend(olympus_preview(&tiff, ifd0));
+    let thumbnails = thumbnails(&tiff, &ifds);
+    let previews = fit::Previews::new(&previews, &thumbnails, &DEFAULT_TONE_CURVE);
+    // The preview the colour is fitted to decodes alongside the raw.
+    let (image, ()) = rayon::join(
+        || {
+            if bytes.get(8..10) == Some(b"CR") {
+                Ok((cr2(&tiff, &chain, max_pixels)?, false))
+            } else if tiff.u16_at(2) == Some(0x55) {
+                panasonic_image(&tiff, ifd0, &make, max_pixels)
+            } else {
+                tiff_image(&tiff, &ifds, &make, max_pixels)
+            }
+        },
+        || previews.prefetch(),
+    );
+    let (image, partial) = image?;
     // IFD0's, else Leaf's rotation, else the first other directory's (Sinar's STI says it
     // only of the raw).
     let orientation = match tiff.uint_or(ifd0, ORIENTATION, 1)? {
@@ -148,10 +160,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             .unwrap_or(1),
         o => o,
     };
-    let mut previews = previews(&tiff, &ifds);
-    previews.extend(olympus_preview(&tiff, ifd0));
-    let thumbnails = thumbnails(&tiff, &ifds);
-    let raw = finish_with(image, &previews, &thumbnails, orientation);
+    let raw = finish_fitted(image, &previews, orientation);
     Ok(Raw { partial, ..raw })
 }
 
@@ -660,20 +669,54 @@ fn quad_tiles(tiff: &Tiff, layout: &Layout, w: usize, h: usize) -> Result<Option
         return Ok(None);
     }
     let mut data = vec![0u16; w * h];
-    for t in 0..layout.across * layout.down {
-        let samples = jpeg::decode_lossless(tile(t)?, tw * th..=tw * th, false)?;
-        let (x0, y0) = (t % layout.across * tw, t / layout.across * th);
-        for (q, quad) in samples.as_chunks::<4>().0.iter().enumerate() {
-            let (qx, qy) = (q % (tw / 2), q / (tw / 2));
-            for (c, &v) in quad.iter().enumerate() {
-                let (x, y) = (x0 + qx * 2 + c % 2, y0 + qy * 2 + c / 2);
-                if x < w && y < h {
-                    data[y * w + x] = v;
+    let across = layout.across;
+    // A row of tiles a band of the image: bands and the tiles in each decode in parallel.
+    in_bands(
+        &mut data,
+        th * w,
+        across,
+        |t| jpeg::decode_lossless(tile(t)?, tw * th..=tw * th, false),
+        |out, t, samples| {
+            let x0 = t % across * tw;
+            for (q, quad) in samples.as_chunks::<4>().0.iter().enumerate() {
+                let (qx, qy) = (q % (tw / 2), q / (tw / 2));
+                for (c, &v) in quad.iter().enumerate() {
+                    let (x, y) = (x0 + qx * 2 + c % 2, qy * 2 + c / 2);
+                    if x < w && y * w + x < out.len() {
+                        out[y * w + x] = v;
+                    }
                 }
             }
-        }
-    }
+        },
+    )?;
     Ok(Some(data))
+}
+
+/// Decode tiles `across` to a band of `band_len` samples of `data` with `decode`, bands and
+/// the tiles in each in parallel, and `place` each in its band; the first tile (in order)
+/// that fails to decode gives the error.
+fn in_bands(
+    data: &mut [u16],
+    band_len: usize,
+    across: usize,
+    decode: impl Fn(usize) -> Result<Vec<u16>> + Sync,
+    place: impl Fn(&mut [u16], usize, Vec<u16>) + Sync,
+) -> Result<()> {
+    data.par_chunks_mut(band_len.max(1))
+        .enumerate()
+        .map(|(band, out)| {
+            let tiles: Vec<Result<Vec<u16>>> = (band * across..(band + 1) * across)
+                .into_par_iter()
+                .map(&decode)
+                .collect();
+            for (t, samples) in (band * across..).zip(tiles) {
+                place(out, t, samples?);
+            }
+            Ok(())
+        })
+        .collect::<Vec<Result<()>>>()
+        .into_iter()
+        .collect()
 }
 
 /// Lossless tiles of chroma-subsampled YCbCr (Sony's M and S sizes, 2x1 or 2x2 luma per
@@ -700,21 +743,29 @@ fn ycc_tiles(tiff: &Tiff, layout: &Layout, w: usize, h: usize) -> Result<(Vec<u1
     let (tw, th) = (layout.tile_w / 2, layout.tile_h / sv); // in MCUs
     let (cols, rows) = (w / 2, h / sv);
     let mut mcus = vec![0u16; cols * rows * n];
-    for t in 0..layout.across * layout.down {
-        if lossless_frame(tile(t)?) != frame {
-            return Err("YCbCr RAW tiles differ in their sampling".into());
-        }
-        let total = tw * th * n;
-        let samples = jpeg::decode_subsampled(tile(t)?, total..=total, jpeg::Luma::Sony)?;
-        let (x0, y0) = (t % layout.across * tw, t / layout.across * th);
-        let across = tw.min(cols.saturating_sub(x0));
-        for (r, row) in samples.chunks_exact(tw * n).enumerate() {
-            if y0 + r < rows && across > 0 {
-                mcus[((y0 + r) * cols + x0) * n..][..across * n]
-                    .copy_from_slice(&row[..across * n]);
+    let tiles_across = layout.across;
+    in_bands(
+        &mut mcus,
+        th * cols * n,
+        tiles_across,
+        |t| {
+            if lossless_frame(tile(t)?) != frame {
+                return Err("YCbCr RAW tiles differ in their sampling".into());
             }
-        }
-    }
+            let total = tw * th * n;
+            jpeg::decode_subsampled(tile(t)?, total..=total, jpeg::Luma::Sony)
+        },
+        |out, t, samples| {
+            let x0 = t % tiles_across * tw;
+            let across = tw.min(cols.saturating_sub(x0));
+            for (r, row) in samples.chunks_exact(tw * n).enumerate() {
+                let at = (r * cols + x0) * n;
+                if across > 0 && at + across * n <= out.len() {
+                    out[at..][..across * n].copy_from_slice(&row[..across * n]);
+                }
+            }
+        },
+    )?;
     Ok((mcus, luma))
 }
 
@@ -1108,14 +1159,15 @@ pub(crate) fn unpack_as(
 ) -> Result<Vec<u16>> {
     let short =
         || format!("uncompressed {make} RAW of {w}x{h} at {bits} bits is shorter than its rows");
-    let mut out = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let row = y
-            .checked_mul(stride)
-            .and_then(|at| bytes.get(at..))
-            .ok_or_else(short)?;
-        out.extend(packing.unpack_row(row, w, bits).ok_or_else(short)?);
-    }
+    let mut out = vec![0; w * h];
+    out.par_chunks_exact_mut(w.max(1))
+        .enumerate()
+        .try_for_each(|(y, line)| {
+            let row = bytes.get(y.checked_mul(stride)?..)?;
+            line.copy_from_slice(&packing.unpack_row(row, w, bits)?);
+            Some(())
+        })
+        .ok_or_else(short)?;
     Ok(out)
 }
 
@@ -1455,16 +1507,23 @@ fn canon_lossless(
     }
     let height = total / width;
     let samples = jpeg::decode_lossless(stream, total..=total, false)?;
-    let mut data = vec![0u16; total];
+    // Slice by slice, each its rows top to bottom, back into the image's rows.
+    let mut starts = Vec::with_capacity(widths.len());
     let mut at = 0;
-    let mut x0 = 0;
     for &sw in &widths {
-        for y in 0..height {
-            data[y * width + x0..][..sw].copy_from_slice(&samples[at..at + sw]);
-            at += sw;
-        }
-        x0 += sw;
+        starts.push(at);
+        at += sw * height;
     }
+    let mut data = vec![0u16; total];
+    data.par_chunks_exact_mut(width)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let mut x0 = 0;
+            for (&sw, &start) in widths.iter().zip(&starts) {
+                row[x0..x0 + sw].copy_from_slice(&samples[start + y * sw..][..sw]);
+                x0 += sw;
+            }
+        });
     if luma > 1 {
         let (data, w, h) = ycc_rgb(&data, width / comps, height, luma);
         return Ok(Image {
@@ -1882,6 +1941,12 @@ pub(crate) fn finish_with(
     thumbnails: &[Rgb8],
     orientation: u32,
 ) -> Raw {
+    let previews = fit::Previews::new(previews, thumbnails, &DEFAULT_TONE_CURVE);
+    finish_fitted(image, &previews, orientation)
+}
+
+/// As [`finish_with`], to previews gathered (and perhaps decoded) already.
+pub(crate) fn finish_fitted(image: Image, previews: &fit::Previews, orientation: u32) -> Raw {
     // Three samples a pixel are full colour (Canon's sRAW), with no filter to find.
     let cpp = if image.data.len() == image.width * image.height * 3 {
         3
@@ -1940,13 +2005,7 @@ pub(crate) fn finish_with(
         },
         partial: false,
     };
-    let fit = |raw: &Raw| {
-        fit::fit(raw, previews, &DEFAULT_TONE_CURVE).or_else(|| {
-            thumbnails
-                .iter()
-                .find_map(|t| fit::fit_rgb(raw, t, &DEFAULT_TONE_CURVE))
-        })
-    };
+    let fit = |raw: &Raw| previews.fit(raw);
     let mut fitted = fit(&raw);
     if let Some(guess) = guess {
         // The filter was read from the samples: keep whichever reading fits the preview
@@ -2861,7 +2920,6 @@ pub(crate) mod tests {
             tile_w: 4,
             tile_h: 4,
             across: 2,
-            down: 1,
             offsets: vec![0.0, at as f64],
             counts: vec![at as f64, (bytes.len() - at) as f64],
         };
