@@ -34,6 +34,12 @@ Face Crop Studio is a Rust workspace that wraps a face detector with determinist
 
 The detector is **SCRFD-80k**, trained by this project on 80,000 CC BY 2.0 Open Images photographs, so the shipped weights carry no non-commercial restriction. It runs on WGSL compute shaders, falling back to a built-in Rust CPU graph. Neither detection nor eye refinement loads an ONNX Runtime library.
 
+## Support this project
+
+Face Crop Studio is free and open source. Prebuilt binaries are available at no cost from [GitHub Releases](https://github.com/gregorycarnegie/face-crop-studio/releases/latest).
+
+If you find Face Crop Studio useful and would like to support its continued development, consider purchasing it through the [Microsoft Store](https://apps.microsoft.com/detail/9mv37q6frhwm). The Store version also offers convenient installation and automatic updates.
+
 ## Model comparison
 
 A small detector, with a separate eye refiner for precise alignment. On **1,859 held-out
@@ -235,7 +241,7 @@ The Windows MSI, NSIS installer, and Store package currently ship x86_64 binarie
 
 ## Installation (Windows)
 
-The easiest option is the [Microsoft Store](#microsoft-store) listing, which keeps itself updated. To install manually instead:
+For convenient installation and automatic updates, use the [Microsoft Store](https://apps.microsoft.com/detail/9mv37q6frhwm). Free manual installation packages are also available from [GitHub Releases](https://github.com/gregorycarnegie/face-crop-studio/releases/latest):
 
 1. Download either:
    - `face-crop-studio-windows-x86_64.msi` (enterprise installer), or
