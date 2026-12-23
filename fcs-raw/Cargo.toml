@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
-description = "Camera RAW decoding in safe, machine-checked Rust: DNG first."
+description = "Camera RAW decoding in safe, machine-checked Rust: DNG and the camera makers' own formats."
 repository = "https://github.com/gregorycarnegie/face-crop-studio"
 keywords = ["raw", "dng", "camera", "image", "decoder"]
 categories = ["multimedia::images"]
@@ -18,7 +18,7 @@ exclude = ["verification/", "fuzz/"]
 [lints.rust]
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_only)"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

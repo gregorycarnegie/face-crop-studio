@@ -53,7 +53,7 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Returns `true` if `ext` (case-insensitive) is one of the camera RAW formats routed
-/// through [`fcs_raw`] (DNG) or [`rawler`] (the rest) rather than the `image` crate.
+/// through [`fcs_raw`] rather than the `image` crate.
 #[cfg(feature = "raw")]
 fn is_raw_extension(ext: &str) -> bool {
     const RAW_EXTENSIONS: &[&str] = &[
@@ -66,78 +66,33 @@ fn is_raw_extension(ext: &str) -> bool {
 
 /// Decode a camera RAW file into an 8-bit sRGB image: demosaic, white balance, colour
 /// calibration, the camera's default crop and sRGB gamma, then the file's orientation,
-/// which is part of the photo here as it is for HEIC. DNGs go through our own `fcs_raw`;
-/// other formats through `rawler`.
-///
-/// rawler catches panics in its decoders, but its develop step still has `panic!` and
-/// `todo!` paths and runs on `rayon`. Simultaneous panics on many workers of the shared
-/// global pool trip rayon's abort path, which a plain `catch_unwind`/thread join cannot
-/// stop. Running in a dedicated single-thread pool means at most one panic occurs, so it
-/// propagates cleanly to the `catch_unwind` here and becomes a recoverable `Err` instead of
-/// crashing the app.
+/// which is part of the photo here as it is for HEIC. A damaged file gives what could be
+/// read of it, the rest black.
 #[cfg(feature = "raw")]
 fn load_raw_image(path: &Path) -> Result<DynamicImage> {
-    use rawler::{
-        Orientation as RawOrientation, decoders::RawDecodeParams, imgop::develop::RawDevelop,
-        rawsource::RawSource,
-    };
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .thread_name(|_| "fcs-raw-decode".into())
-        .build()
-        .context("failed to build RAW decode thread pool")?;
-
-    let is_dng = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
-    let (developed, orientation) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pool.install(|| -> std::result::Result<_, String> {
-            if is_dng {
-                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-                let mut raw = fcs_raw::decode(&bytes).map_err(|e| e.to_string())?;
-                // Blackmagic DNGs ask for +2 to +4 EV on data already well exposed.
-                raw.exposure = raw.exposure.min(1.0);
-                let image = raw.develop().map_err(|e| e.to_string())?;
-                let rgb = RgbImage::from_raw(image.width as u32, image.height as u32, image.pixels)
-                    .ok_or("developed DNG has a mismatched buffer")?;
-                return Ok((DynamicImage::ImageRgb8(rgb), raw.orientation));
-            }
-            let source = RawSource::new(path).map_err(|e| e.to_string())?;
-            let params = RawDecodeParams::default();
-            let decoder = rawler::get_decoder(&source).map_err(|e| e.to_string())?;
-            let mut raw = decoder
-                .raw_image(&source, &params, false)
-                .map_err(|e| e.to_string())?;
-            file_lone_unknown_matrix_under_d65(&mut raw.color_matrix);
-            // DNGs carry the orientation on the raw image; CR2, NEF and others leave that
-            // Normal and keep it only in their EXIF.
-            let orientation = match raw.orientation {
-                RawOrientation::Normal | RawOrientation::Unknown => decoder
-                    .raw_metadata(&source, &params)
-                    .ok()
-                    .and_then(|m| m.exif.orientation)
-                    .unwrap_or(1),
-                o => o.to_u16(),
-            };
-            let developed = RawDevelop::default()
-                .develop_intermediate(&raw)
-                .map_err(|e| e.to_string())?
-                .to_dynamic_image()
-                .ok_or("developed RAW image has a mismatched buffer")?;
-            Ok((developed, orientation))
-        })
-    }))
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "RAW decoder panicked on {} (unsupported camera/format variant)",
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to open image {}", path.display()))?;
+    // A panic on a file nobody has tried yet must cost that file, not the batch.
+    let decoded = std::panic::catch_unwind(|| -> fcs_raw::Result<_> {
+        let mut raw = fcs_raw::decode(&bytes)?;
+        // Blackmagic DNGs ask for +2 to +4 EV on data already well exposed.
+        raw.exposure = raw.exposure.min(1.0);
+        Ok((raw.develop()?, raw.orientation, raw.partial))
+    });
+    let (developed, orientation, partial) = decoded
+        .map_err(|_| anyhow::anyhow!("RAW decoder panicked on {}", path.display()))?
+        .map_err(|e| anyhow::anyhow!("failed to decode RAW image {}: {e}", path.display()))?;
+    if partial {
+        log::warn!(
+            "{} is damaged: the part that could not be read is black",
             path.display()
-        )
-    })?
-    .map_err(|e| anyhow::anyhow!("failed to decode RAW image {}: {e}", path.display()))?;
+        );
+    }
 
-    let mut image = DynamicImage::ImageRgb8(developed.to_rgb8());
+    let (width, height) = (developed.width as u32, developed.height as u32);
+    let rgb = RgbImage::from_raw(width, height, developed.pixels)
+        .context("developed RAW image has a mismatched buffer")?;
+    let mut image = DynamicImage::ImageRgb8(rgb);
     if let Some(o) = u8::try_from(orientation)
         .ok()
         .and_then(Orientation::from_exif)
@@ -145,25 +100,6 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         image.apply_orientation(o);
     }
     Ok(image)
-}
-
-/// Without a CalibrationIlluminant tag (Adobe's linear DNG exports) the colour matrix is
-/// filed under Unknown, which rawler's calibration skips for the identity: camera RGB is read
-/// as XYZ and yellows come out red. D65 is the illuminant it looks for first, and how the
-/// matrix was used before rawler. A file that names its illuminants is left alone.
-#[cfg(feature = "raw")]
-fn file_lone_unknown_matrix_under_d65(
-    matrices: &mut std::collections::HashMap<
-        rawler::imgop::xyz::Illuminant,
-        rawler::imgop::xyz::FlatColorMatrix,
-    >,
-) {
-    use rawler::imgop::xyz::Illuminant;
-    if matrices.len() == 1
-        && let Some(matrix) = matrices.remove(&Illuminant::Unknown)
-    {
-        matrices.insert(Illuminant::D65, matrix);
-    }
 }
 
 /// Returns `true` if `ext` (case-insensitive) is a HEIC/HEIF container routed through
@@ -631,24 +567,28 @@ mod tests {
         assert!(!is_raw_extension("png"));
     }
 
+    /// A 64x48 PEF, then the same one saying it was shot upright (EXIF orientation 6).
     #[cfg(feature = "raw")]
     #[test]
-    fn only_a_lone_unknown_colour_matrix_is_refiled_under_d65() {
-        use rawler::imgop::xyz::Illuminant;
-        use std::collections::HashMap;
+    fn a_camera_makers_raw_loads_and_is_turned_upright() {
+        use image::GenericImageView;
 
-        let mut lone = HashMap::from([(Illuminant::Unknown, vec![3.0; 9])]);
-        file_lone_unknown_matrix_under_d65(&mut lone);
-        assert_eq!(lone, HashMap::from([(Illuminant::D65, vec![3.0; 9])]));
+        let mut bytes = include_bytes!("../../fuzz/seeds/raw/pentax_long.pef").to_vec();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.pef");
+        std::fs::write(&path, &bytes).unwrap();
+        let flat = super::load_image(&path).unwrap();
+        assert_eq!(flat.dimensions(), (64, 48));
 
-        // Named illuminants beside it: rawler can pick one, so nothing moves.
-        let named = HashMap::from([
-            (Illuminant::Unknown, vec![3.0; 9]),
-            (Illuminant::A, vec![7.0; 9]),
-        ]);
-        let mut kept = named.clone();
-        file_lone_unknown_matrix_under_d65(&mut kept);
-        assert_eq!(kept, named);
+        // Its BitsPerSample entry, which this format does without, becomes an Orientation.
+        let depth = [2, 1, 3, 0, 1, 0, 0, 0, 12, 0, 0, 0];
+        let at = bytes.windows(12).position(|entry| entry == depth).unwrap();
+        bytes[at] = 0x12;
+        bytes[at + 8] = 6;
+        std::fs::write(&path, &bytes).unwrap();
+        for loaded in [super::load_image(&path), super::load_image_raw(&path)] {
+            assert_eq!(loaded.unwrap().dimensions(), (48, 64));
+        }
     }
 
     #[cfg(feature = "raw")]

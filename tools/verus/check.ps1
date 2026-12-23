@@ -1,4 +1,5 @@
-# -Only <names> checks just those files and their mutants (fcs-raw's CI checks its own).
+# -Only checks just the files it names, or those under a path it gives (`fcs-raw/`, for
+# fcs-raw's own CI), with their mutants.
 param([string[]] $Only)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'platform.ps1')
@@ -12,61 +13,85 @@ function Update-SourceOnce([string] $source, [string] $before, [string] $after) 
     return $source.Replace($before, $after)
 }
 
-# Production files Verus checks, each through a module wrapper of its own. A fourth element
-# names sibling files it calls (`super::...`), checked alongside it.
-$files = @{
-    output = @('fcs-core/src/cpu/output.rs', 'cpu', 'output')
-    unpack = @('fcs-utils/src/image_utils/unpack.rs', 'image_utils', 'unpack')
-    tiles = @('fcs-raw/src/tiles.rs', 'raw', 'tiles')
-    laplacian = @('fcs-utils/src/quality/laplacian.rs', 'quality', 'laplacian')
-    tiff_reads = @('fcs-raw/src/tiff_reads.rs', 'raw', 'tiff_reads')
-    huffman = @('fcs-raw/src/huffman.rs', 'raw', 'huffman', @('msb_bits'))
-    packed = @('fcs-raw/src/packed.rs', 'raw', 'packed')
-    bwt = @('fcs-raw/src/bwt.rs', 'raw', 'bwt')
-    msb_bits = @('fcs-raw/src/msb_bits.rs', 'raw', 'msb_bits')
-    nikon_lines = @('fcs-raw/src/nikon_lines.rs', 'raw', 'nikon_lines', @('huffman', 'msb_bits'))
-    msb_lines = @('fcs-raw/src/msb_lines.rs', 'raw', 'msb_lines', @('huffman', 'msb_bits'))
-    chain_runs = @('fcs-raw/src/chain_runs.rs', 'raw', 'chain_runs', @('huffman', 'msb_bits'))
-    x3f_lines = @('fcs-raw/src/x3f_lines.rs', 'raw', 'x3f_lines', @('msb_bits'))
-    radc_lines = @('fcs-raw/src/radc_lines.rs', 'raw', 'radc_lines')
-    vc5_lines = @('fcs-raw/src/vc5_lines.rs', 'raw', 'vc5_lines', @('x3f_lines', 'msb_bits'))
-    vc5_wavelet = @('fcs-raw/src/vc5_wavelet.rs', 'raw', 'vc5_wavelet')
-    cr3_wavelet = @('fcs-raw/src/cr3_wavelet.rs', 'raw', 'cr3_wavelet')
-    words = @('fcs-raw/src/words.rs', 'raw', 'words')
-    samsung_lines = @('fcs-raw/src/samsung_lines.rs', 'raw', 'samsung_lines', @('words'))
-    jpeg_lines = @('fcs-raw/src/jpeg_lines.rs', 'raw', 'jpeg_lines', @('huffman', 'msb_bits', 'tiles'))
-    raf_lines = @('fcs-raw/src/raf_lines.rs', 'raw', 'raf_lines', @('msb_bits'))
-    pana_lines = @('fcs-raw/src/pana_lines.rs', 'raw', 'pana_lines')
-    phaseone_lines = @('fcs-raw/src/phaseone_lines.rs', 'raw', 'phaseone_lines', @('words'))
-    kodak_lines = @('fcs-raw/src/kodak_lines.rs', 'raw', 'kodak_lines')
-    crw_lines = @('fcs-raw/src/crw_lines.rs', 'raw', 'crw_lines', @('huffman', 'msb_bits'))
-    cr3_lines = @('fcs-raw/src/cr3_lines.rs', 'raw', 'cr3_lines', @('msb_bits'))
-    avif_boxes = @('fcs-utils/src/image_utils/avif_boxes.rs', 'image_utils', 'avif_boxes')
-    turn = @('fcs-video/src/turn.rs', 'video', 'turn')
+# Production files Verus checks, each in a wrapper crate that holds it, and the files its
+# `crate::` paths name, at the module paths they have in their own crate.
+$files = [ordered]@{
+    output = 'fcs-core/src/cpu/output.rs'
+    unpack = 'fcs-utils/src/image_utils/unpack.rs'
+    avif_boxes = 'fcs-utils/src/image_utils/avif_boxes.rs'
+    laplacian = 'fcs-utils/src/quality/laplacian.rs'
+    turn = 'fcs-video/src/turn.rs'
+    tiff_reads = 'fcs-raw/src/tiff/reads.rs'
+    msb_bits = 'fcs-raw/src/bits/msb.rs'
+    huffman = 'fcs-raw/src/bits/huffman.rs'
+    packed = 'fcs-raw/src/bits/packed.rs'
+    words = 'fcs-raw/src/bits/words.rs'
+    rows = 'fcs-raw/src/bits/rows.rs'
+    cursor = 'fcs-raw/src/bits/cursor.rs'
+    chain_runs = 'fcs-raw/src/bits/chain_runs.rs'
+    tiles = 'fcs-raw/src/codecs/tiles.rs'
+    jpeg_lines = 'fcs-raw/src/codecs/jpeg_lines.rs'
+    bwt = 'fcs-raw/src/codecs/bwt.rs'
+    vc5_lines = 'fcs-raw/src/codecs/vc5_lines.rs'
+    vc5_wavelet = 'fcs-raw/src/codecs/vc5_wavelet.rs'
+    cr3_lines = 'fcs-raw/src/camera/canon/cr3_lines.rs'
+    cr3_wavelet = 'fcs-raw/src/camera/canon/cr3_wavelet.rs'
+    crw_lines = 'fcs-raw/src/camera/canon/crw_lines.rs'
+    raf_lines = 'fcs-raw/src/camera/fuji/raf_lines.rs'
+    kodak_lines = 'fcs-raw/src/camera/kodak/lines.rs'
+    radc_lines = 'fcs-raw/src/camera/kodak/radc_lines.rs'
+    nikon_lines = 'fcs-raw/src/camera/nikon/lines.rs'
+    olympus_lines = 'fcs-raw/src/camera/olympus/lines.rs'
+    pana_lines = 'fcs-raw/src/camera/panasonic/lines.rs'
+    panasonic_v8 = 'fcs-raw/src/camera/panasonic/v8_lines.rs'
+    pentax_lines = 'fcs-raw/src/camera/pentax/lines.rs'
+    phaseone_lines = 'fcs-raw/src/camera/phaseone/lines.rs'
+    samsung_lines = 'fcs-raw/src/camera/samsung/lines.rs'
+    x3f_lines = 'fcs-raw/src/camera/sigma/lines.rs'
+    sony_lines = 'fcs-raw/src/camera/sony/lines.rs'
 }
-# Siblings stay findable when -Only narrows the files checked.
-$allFiles = $files.Clone()
 if ($Only) {
     # pwsh -File passes a,b as one string; an unknown name must fail, not check nothing.
-    $Only = $Only -split ','
-    foreach ($name in $Only) { if (!$files.ContainsKey($name)) { throw "Unknown Verus file: $name" } }
-    foreach ($name in @($files.Keys)) { if ($Only -notcontains $name) { $files.Remove($name) } }
-}
-$log = Join-Path $cache 'mutation.log'
-function Write-Wrapper([string] $name, [string] $modulePath) {
-    $parent, $module = $files[$name][1], $files[$name][2]
-    $wrapperPath = Join-Path $cache "$name-wrapper.rs"
-    $siblings = foreach ($sibling in @($files[$name][3] | Where-Object { $_ })) {
-        $siblingPath = (Join-Path $root $allFiles[$sibling][0]).Replace('\', '/')
-        "    #[path = `"$siblingPath`"]`n    mod $sibling;`n"
+    $wanted = foreach ($one in $Only -split ',') {
+        $found = @($files.Keys | Where-Object { $_ -eq $one -or ($one.EndsWith('/') -and $files[$_].StartsWith($one)) })
+        if (!$found) { throw "Unknown Verus file: $one" }
+        $found
     }
-    $wrapper = @"
-mod $parent {
-$($siblings -join '')    #[path = "$($modulePath.Replace('\', '/'))"]
-    mod $module;
+    foreach ($name in @($files.Keys)) { if ($wanted -notcontains $name) { $files.Remove($name) } }
 }
-"@
-    [IO.File]::WriteAllText($wrapperPath, $wrapper)
+
+# The files a source's `crate::` paths name outside its tests, and those they name in turn.
+function Add-Used([string] $src, [string] $file, [Collections.Specialized.OrderedDictionary] $modules) {
+    $source = ([IO.File]::ReadAllText($file) -split '#\[cfg\(test\)\]')[0]
+    foreach ($use in [regex]::Matches($source, '\bcrate::([\w:]+)')) {
+        $parts = @($use.Groups[1].Value -split '::' | Where-Object { $_ })
+        for ($n = $parts.Count; $n -gt 0; $n--) {
+            $module = $parts[0..($n - 1)] -join '/'
+            $path = "$src/$module.rs"
+            if (!(Test-Path $path)) { continue }
+            if (!$modules.Contains($module)) {
+                $modules[$module] = $path
+                Add-Used $src $path $modules
+            }
+            break
+        }
+    }
+}
+# The nested `mod` lines for module paths below $prefix.
+function Get-ModuleTree([Collections.Specialized.OrderedDictionary] $modules, [string] $prefix) {
+    $below = @($modules.Keys | Where-Object { $_.StartsWith($prefix) })
+    foreach ($name in $below | ForEach-Object { $_.Substring($prefix.Length).Split('/')[0] } | Select-Object -Unique) {
+        $path = $modules["$prefix$name"]
+        if ($path) { "#[path = `"$($path.Replace('\', '/'))`"]`npub(crate) mod $name;" }
+        else { "pub(crate) mod $name {`n$(Get-ModuleTree $modules "$prefix$name/")`n}" }
+    }
+}
+function Write-Wrapper([string] $name, [string] $modulePath) {
+    $crate, $module = $files[$name] -split '/src/'
+    $modules = [ordered]@{ ($module -replace '\.rs$') = $modulePath }
+    Add-Used (Join-Path $root "$crate/src") $modulePath $modules
+    $wrapperPath = Join-Path $cache "$name-wrapper.rs"
+    [IO.File]::WriteAllText($wrapperPath, ((Get-ModuleTree $modules '') -join "`n"))
     return $wrapperPath
 }
 
@@ -76,8 +101,8 @@ try {
     $env:RUSTUP_HOME = Join-Path $cache 'rustup'
     $env:RUSTUP_TOOLCHAIN = Get-VerusToolchain
     foreach ($name in $files.Keys) {
-        & $verus --crate-type lib --no-cheating (Write-Wrapper $name (Join-Path $root $files[$name][0]))
-        if ($LASTEXITCODE -ne 0) { throw "Production verification failed: $($files[$name][0])" }
+        & $verus --crate-type lib --no-cheating (Write-Wrapper $name (Join-Path $root $files[$name]))
+        if ($LASTEXITCODE -ne 0) { throw "Production verification failed: $($files[$name])" }
     }
 
     # Each broken function must fail verification, not merely produce a Rust syntax error.
@@ -136,23 +161,23 @@ try {
         @('nikon_lines', 'if m.is_empty() || m.len() > 65537 {', 'if m.is_empty() {', 'Nikon decoder that takes a curve too long to index'),
         @('nikon_lines', 'if (step as u64) * (gaps as u64) > 65536 {', 'if (step as u64) * (gaps as u64) > 131074 {', 'Nikon curve longer than its samples can reach'),
         @('nikon_lines', 'let at = if v <= top { v } else { top };', 'let at = v;', 'Nikon row rebuilt past its curve'),
-        @('msb_lines', 'lut[codes.len() * 16]', 'lut[codes.len() * 17]', 'Panasonic prefixes read past the table'),
-        @('msb_lines', 'if b == -32768 && w < wide.len() {', 'if b == -32768 && w <= wide.len() {', 'Panasonic wide difference past the last'),
-        @('msb_lines', 'diffs.len() / 2 > x', 'diffs.len() / 2 >= x', 'Panasonic pair past its differences'),
+        @('panasonic_v8', 'lut[codes.len() * 16]', 'lut[codes.len() * 17]', 'Panasonic prefixes read past the table'),
+        @('panasonic_v8', 'if b == -32768 && w < wide.len() {', 'if b == -32768 && w <= wide.len() {', 'Panasonic wide difference past the last'),
+        @('panasonic_v8', 'diffs.len() / 2 > x', 'diffs.len() / 2 >= x', 'Panasonic pair past its differences'),
         @('pana_lines', 'if at == 0 && out.len() - i >= per_word {', 'if at == 0 {', 'Panasonic word written past the image'),
         @('tiles', 'last[j] = last[j].wrapping_add(row[k + j]);', 'last[j] = last[j].wrapping_add(row[k]);', 'sums that add another component'),
         @('cr3_lines', 'if have < 64 && at + 8 <= data.len() {', 'if have < 64 && at + 7 <= data.len() {', 'CR3 word loaded past its data'),
-        @('msb_lines', 'let first = (code >> free << free) as usize;', 'let first = code as usize;', 'Pentax table that fills past its end'),
+        @('pentax_lines', 'let first = (code >> free << free) as usize;', 'let first = code as usize;', 'Pentax table that fills past its end'),
         @('msb_bits', 'let fits = 1 <= len && len <= 12 && s <= 15;', 'let fits = 1 <= len && len <= 12;', 'step whose bits after its code are not counted'),
         @('chain_runs', 'if have < 2 * STEP {', 'if have < STEP {', 'bulk decoder that takes bits it has not buffered'),
         @('chain_runs', 'at + 8 <= data.len()', 'at + 7 <= data.len()', 'bulk decoder that loads past its data'),
         @('chain_runs', 'let pairs = out.len() / 2 * 2;', 'let pairs = out.len();', 'bulk decoder that writes past its output'),
-        @('msb_lines', '    if bits.count < 32 {', '    if bits.count < 16 {', 'Olympus code that takes bits it has not buffered'),
-        @('msb_lines', 'out.set(row * w + col, sum as u16);', 'out.set(row * w + col + 1, sum as u16);', 'Sony column decoder that writes past its column'),
-        @('msb_lines', 'if sw < 2 || sw % 2 != 0 || sw > width - sum {', 'if sw < 2 || sw % 2 != 0 {', 'Panasonic strips that overrun the image width'),
-        @('msb_lines', 'if l == len && code >> len == 0 {', 'if l == len {', 'Panasonic code that fills past its table'),
+        @('olympus_lines', '    if bits.count < 32 {', '    if bits.count < 16 {', 'Olympus code that takes bits it has not buffered'),
+        @('sony_lines', 'out.set(row * w + col, sum as u16);', 'out.set(row * w + col + 1, sum as u16);', 'Sony column decoder that writes past its column'),
+        @('panasonic_v8', 'if sw < 2 || sw % 2 != 0 || sw > width - sum {', 'if sw < 2 || sw % 2 != 0 {', 'Panasonic strips that overrun the image width'),
+        @('panasonic_v8', 'if l == len && code >> len == 0 {', 'if l == len {', 'Panasonic code that fills past its table'),
         @('x3f_lines', 'let first = ((code & ((1u32 << l) - 1)) << spare) as usize;', 'let first = (code << spare) as usize;', 'X3F short code that fills past its table'),
-        @('x3f_lines', 'if n > self.data.len() * 8 - self.at {', 'if n > self.data.len() * 8 {', 'X3F reader that skips past its data'),
+        @('cursor', 'if n > self.data.len() * 8 - self.at {', 'if n > self.data.len() * 8 {', 'X3F reader that skips past its data'),
         @('x3f_lines', 'let (len, value) = self.short[(next >> 20u32) as usize];', 'let (len, value) = self.short[(next >> 19u32) as usize];', 'X3F lookup on a 13-bit prefix'),
         @('x3f_lines', 'if first >= out.len() || at >= out.len() - first {', 'if first >= out.len() {', 'X3F plane that writes past its image'),
         @('x3f_lines', 'if dst < size {', 'if dst <= size {', 'X3F CAMF packer that writes past its block'),
@@ -233,9 +258,11 @@ try {
         @('turn', '        sy += 1;', '        sy += 2;', 'frame fill that skips rows')
     )
     foreach ($m in $mutants) {
-        if (!$files.ContainsKey($m[0])) { continue }
-        $source = [IO.File]::ReadAllText((Join-Path $root $files[$m[0]][0])).Replace("`r`n", "`n")
+        if (!$files.Contains($m[0])) { continue }
+        $source = [IO.File]::ReadAllText((Join-Path $root $files[$m[0]])).Replace("`r`n", "`n")
         $mutantPath = Join-Path $cache "$($m[0])-mutant.rs"
+        # Its own, so that runs for different files can go side by side.
+        $log = Join-Path $cache "$($m[0])-mutation.log"
         [IO.File]::WriteAllText($mutantPath, (Update-SourceOnce $source $m[1] $m[2]))
         $mutantWrapperPath = Write-Wrapper $m[0] $mutantPath
         $ErrorActionPreference = 'Continue'

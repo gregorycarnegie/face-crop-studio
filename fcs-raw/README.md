@@ -1,8 +1,8 @@
 # fcs-raw
 
 Camera RAW decoding in safe Rust, with the code that touches untrusted bytes
-machine-checked. It reads DNG and the camera makers' own formats. Face Crop Studio uses it
-for every DNG; the app still reads the other formats through rawler until it switches over.
+machine-checked. It reads DNG and the camera makers' own formats. Face Crop Studio opens
+every RAW file with it.
 
 ```rust
 let bytes = std::fs::read("photo.dng")?;    // or .CR3, .NEF, .ARW, .RAF, ...
@@ -61,45 +61,54 @@ the file cuts short keeps the rows read before; damage inside the data is found 
 coding breaks its own rules, which can be some rows after it began. When none of the
 picture survives, decoding fails.
 
+## How it is laid out
+
+| Folder in `src/` | Holds |
+|---|---|
+| `tiff/` | The TIFF directories most formats are built on, and their tags |
+| `bits/` | Bit readers, Huffman tables, unpackers, and the parallel readers of serial streams |
+| `codecs/` | Compressions that belong to no one maker: JPEG, VC-5, deflate, bzip2 |
+| `dng/` | DNG: its layout, colour and opcodes |
+| `camera/` | One module per maker; those with codecs of their own have a folder |
+| `develop/` | Samples to sRGB: demosaic, colour, tone |
+
+Loops driven by the file's bytes sit in `lines.rs` or `*_lines.rs` beside the format that
+calls them, apart from the code around them, because Verus checks those files.
+
 ## How it is checked
 
-- **Verus** proves the readers, inline in the source: TIFF integer reads
-  (`tiff_reads.rs`), the JPEG bit reader and canonical Huffman decode (`huffman.rs`),
-  tile placement and lossless-JPEG reconstruction (`tiles.rs`), the bit unpacker
-  (`packed.rs`), bzip2's inverse Burrows-Wheeler transform (`bwt.rs`), and CR3's Rice bit
-  reader and line decoders (`cr3_lines.rs`, which also keeps the Rice parameter at 15 or
-  below) and its 5/3 synthesis (`cr3_wavelet.rs`), the bit reader Nikon, Panasonic, Olympus, Sony and Pentax share (`msb_bits.rs`),
-  Nikon's sample loop and lossy curve (`nikon_lines.rs`), and the Pentax, Olympus, Sony
-  column and Panasonic format-8 line loops (`msb_lines.rs`), Sigma X3F's bit reader, prefix
-  codes and line loops (`x3f_lines.rs`), Kodak RADC's reader and band loop
-  (`radc_lines.rs`), VC-5's codebook, band decoders and inverse wavelet (`vc5_lines.rs`,
-  `vc5_wavelet.rs`), the word reader
-  Phase One, Hasselblad and Samsung share (`words.rs`), Samsung's three compressed line
-  loops (`samsung_lines.rs`), lossless JPEG's difference decoding and line loops,
-  subsampled scans included (`jpeg_lines.rs`), compressed RAF's entropy coder and
-  stripe loop (`raf_lines.rs`), Panasonic's 2007-2017 compressor, packed words and format 6 (`pana_lines.rs`),
-  Phase One's IIQ and Sv2 rows and Hasselblad's predictor-8 rows (`phaseone_lines.rs`),
-  Kodak's 65000 compression (`kodak_lines.rs`), and Canon CRW's blocks (`crw_lines.rs`).
-  Every read
-  stays in bounds, nothing overflows, and where a file states a specification (the
-  readers, Huffman decode, tile placement), every output equals it.
-  For each file, deliberately broken copies must fail verification.
+- **Verus** proves the readers, inline in the source:
+  - `tiff/reads.rs`: TIFF integer reads;
+  - `bits/`: the JPEG bit reader and canonical Huffman decode (`huffman.rs`), the bit
+    reader Nikon, Panasonic, Olympus, Sony and Pentax share (`msb.rs`), the one Sigma and
+    VC-5 share (`cursor.rs`), the word reader Phase One, Hasselblad and Samsung share
+    (`words.rs`), the bit unpacker (`packed.rs`) and the bulk decoder (`chain_runs.rs`);
+  - `codecs/`: tile placement and lossless-JPEG reconstruction (`tiles.rs`), lossless
+    JPEG's differences and line loops, subsampled scans included (`jpeg_lines.rs`), VC-5's
+    codebook, bands and inverse wavelet (`vc5_lines.rs`, `vc5_wavelet.rs`), and bzip2's
+    inverse Burrows-Wheeler transform (`bwt.rs`);
+  - `camera/`: the line loops of Canon CR3 and CRW, Fujifilm, Kodak, Nikon, Olympus,
+    Panasonic, Pentax, Phase One, Samsung, Sigma and Sony, and CR3's 5/3 synthesis.
+
+  Every read stays in bounds, nothing overflows, and where a file states a specification
+  (the readers, Huffman decode, tile placement), every output equals it. For each file,
+  deliberately broken copies must fail verification.
 - **Lean** proves the geometry (`geometry.rs`): an accepted active area or default crop
   lies inside the image, one is refused only when it doesn't fit, and a packed row's byte
   length is exact (`verification/`, translated by Charon and Aeneas).
 - **Tests**: rstest cases, googletest matchers and proptest properties, including
   round trips of the lossless-JPEG and bit-packing paths against independent encoders,
   and every truncation of sample files decoding or erroring without a panic. That the
-  CR3, TicoRAW and ARW6 inverse wavelets invert their forward transforms is tested by
+  CR3 and ARW6 inverse wavelets invert their forward transforms is tested by
   round trips, not proved (VC-5's only by a flat-band property and the sample files): the
   Verus proofs above cover bounds and overflow.
-- **Reviewed, not proved**: ARW6's inverse wavelet (`llvc.rs`) indexes nothing directly
+- **Reviewed, not proved**: ARW6's inverse wavelet (`camera/sony/llvc.rs`) indexes nothing directly
   (bounded `get`s and zipped iterators) and filters in 64-bit with saturating narrowing;
   a property test feeds it hostile bands (any sizes, any phase, `i32` extremes) under
   overflow checks.
 - **Parity**: `FCS_RAW_SAMPLES=<dir> cargo test --release --test rawler_parity` decodes
   every DNG in a folder with fcs-raw and rawler. Colour-filter DNGs must match rawler
-  sample for sample.
+  sample for sample, before the opcodes rawler does not apply.
 - **Corpus**: every file of the raw.pixls.us archive (1729 files, December 2026) was
   decoded in its own process, beside LibRaw 0.22.3, rawler 0.8 and FlashRaw as black-box
   oracles. fcs-raw opens 1726 with no crash or hang, 6 of them damaged and flagged
@@ -107,7 +116,10 @@ picture survives, decoding fails.
   past use (an EOS R6 Mark III CR3 and a DC-S1RM2 RW2) and one holds no raw image (a DP2
   Merrill X3F). Vendor codecs worked out from an oracle's output match it sample for
   sample on every undamaged corpus file.
-- **Fuzzing**: the repository's `fuzz/` crate fuzzes decode and develop together.
+- **Fuzzing**: the repository's `fuzz/` crate fuzzes decode and develop together, from one
+  small file per decoder. Fuzzing builds cut streams into pieces of 256 bytes, so small
+  inputs reach the parallel readers too, and every input is also decoded in one pass: the
+  two must give the same samples or the same error.
 - `#![forbid(unsafe_code)]`.
 
 ## Speed
@@ -115,17 +127,17 @@ picture survives, decoding fails.
 `cargo run --release --example compare -- <files>` times decode plus develop, best of
 five, against rawler 0.8. Results on one Windows x86-64 machine, December 2026:
 
-| File | fcs-raw | rawler, 1 thread | rawler, all threads |
+| File | fcs-raw | rawler, all threads | rawler, 1 thread |
 |---|---|---|---|
-| Fujifilm GFX 50R, 51 MP Bayer DNG | 1381 ms | 2935 ms | 688 ms |
-| Canon EOS 7D, 19 MP Bayer DNG | 506 ms | 1074 ms | 293 ms |
-| Lossy linear DNG, 13 MP | 114 ms | 149 ms | 78 ms |
-| 8-bit lossless linear DNG, 11 MP | 528 ms | fails | fails |
+| Fujifilm GFX 50R, 51 MP Bayer DNG | 90 ms | 635 ms | 2770 ms |
+| Nikon D810, 36 MP NEF | 40 ms | 637 ms | 1915 ms |
+| Canon EOS 7D, 19 MP Bayer DNG | 16 ms | 282 ms | 1028 ms |
+| Lossy linear DNG, 13 MP | 17 ms | 68 ms | 142 ms |
+| 8-bit lossless linear DNG, 11 MP | 19 ms | fails | fails |
 
-fcs-raw is single-threaded for now, apart from compressed RAF, whose strips decode in
-parallel. Next: spread decode and develop across threads, then profile and vectorise the
-hot loops (Huffman decode, demosaic). Hand-written assembly goes in
-only where a benchmark shows it beats intrinsics.
+fcs-raw spreads both steps over rayon's current pool, and vectorises the develop with
+`wide`. Streams with no restart points are read in pieces at once: a piece starts at a
+guessed place, and is kept only where the piece before it arrives at the same state.
 
 ## Licence and provenance
 
@@ -135,16 +147,16 @@ JPEG specifications and the published demosaicing literature (Malvar, He and Cut
 copyright 2018 GoPro Inc, Apache-2.0 OR MIT), its codebook included. The X3F (Sigma
 Foveon) decoder is ported from the Kalpanika X3F tools (<https://github.com/Kalpanika/x3f>,
 copyright 2015 Roland Karlsson, Erik Karlsson and Mark Roden, BSD-style licence, its
-notice kept in `src/x3f.rs`). The CR3 (Canon CRX) decoder is written from the libcrx format
+notice kept in `src/camera/sigma/mod.rs`). The CR3 (Canon CRX) decoder is written from the libcrx format
 description (`SPEC.md` of <https://github.com/kamenlevi/libcrx>, Apache-2.0); its author
 consulted LibRaw's source to understand behaviour, so we read only that description, never
 libcrx's code. The compressed RAF (Fujifilm) decoder is ported from craft-libs
 (<https://github.com/storytold/craft-libs>, copyright 2026 ArtCraft Team and the craft-libs
-contributors, MIT OR Apache-2.0, its MIT notice kept in `src/rafc.rs`), itself a clean-room
+contributors, MIT OR Apache-2.0, its MIT notice kept in `src/camera/fuji/rafc.rs`), itself a clean-room
 work from Fabian's prose description of the format and black-box comparisons; so is Sony's
-ARW6 ("Compressed RAW 2", `src/arw6.rs`, `src/arw6_curve.rs`, `src/llvc.rs`), written there
-from SMPTE RDD 34 and black-box inspection. Kodak's RADC (the DC40 and DC50, `src/radc.rs`)
-and Sony's SRF decryption (`src/srf.rs`) are ported from FlashRaw
+ARW6 ("Compressed RAW 2", `arw6.rs`, `arw6_curve.rs` and `llvc.rs` in `src/camera/sony/`), written there
+from SMPTE RDD 34 and black-box inspection. Kodak's RADC (the DC40 and DC50, `src/camera/kodak/radc.rs`)
+and Sony's SRF decryption (`src/camera/sony/srf.rs`) are ported from FlashRaw
 (<https://github.com/ybouane/flashraw>, copyright 2026 Yassine Bouanane and FlashRaw
 contributors, MIT OR Apache-2.0, its MIT notice kept in both files). FlashRaw states no
 provenance for them, and the same schemes appear in dcraw's lineage, so these two are the

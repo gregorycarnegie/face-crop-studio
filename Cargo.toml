@@ -100,8 +100,6 @@ image = { version = "0.25.10", default-features = false, features = [
 # and `rect` are used, so `text` (ab_glyph) and `fft` (rustdct) go too.
 imageproc = { version = "0.27.0", default-features = false, features = ["rayon"] }
 imgref = "1.12.3"
-# Pure-Rust camera RAW decode and develop (demosaic, colour, sRGB), CR3 included.
-rawler = "0.8.0"
 # HEIC/HEIF decode via system libheif (no pure-Rust HEVC decoder exists under a
 # permissive license). Located through pkg-config, same as dav1d for AVIF.
 libheif-rs = "3.1.0"

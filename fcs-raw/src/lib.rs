@@ -1,10 +1,9 @@
 //! Camera RAW decoding in safe Rust, with its parsers and bit-level code machine-checked:
-//! Verus proves the readers that touch untrusted bytes (`tiff_reads`, `huffman`, `tiles`,
-//! `packed`) and Lean proves the geometry they are given (`geometry`).
+//! Verus proves the readers that touch untrusted bytes (`tiff::reads`, `bits`, and the
+//! `lines` beside each format) and Lean proves the geometry they are given (`geometry`).
 //!
-//! DNG is supported first: colour-filter and linear (demosaiced) images; uncompressed,
-//! lossless-JPEG and lossy-JPEG tiles or strips; linearization tables, black-level
-//! patterns and deltas, the active area and default crop, and the colour matrices.
+//! It reads DNG (`dng`) and the camera makers' own formats (`camera`); `develop` turns
+//! either into an sRGB picture.
 //!
 //! ```no_run
 //! let bytes = std::fs::read("photo.dng")?;
@@ -14,78 +13,31 @@
 //! ```
 #![forbid(unsafe_code)]
 
-mod arri;
-mod arw6;
-mod arw6_curve;
-#[cfg(test)]
-mod arw6_testenc;
-mod bwt;
-mod bzip2;
+mod bits;
 mod camera;
-mod chain_runs;
-mod chains;
-mod cmyg;
-mod color;
-mod cr3;
-mod cr3_lines;
-mod cr3_wavelet;
-mod crw;
-mod crw_lines;
-mod demosaic;
+mod codecs;
 mod develop;
 mod dng;
-mod fit;
-mod fuji;
 mod geometry;
-mod hasselblad;
-mod headerless;
-mod huffman;
-mod inflate;
-mod jpeg;
-mod jpeg_lines;
-mod kodak;
-mod kodak_lines;
-mod llvc;
-mod lri;
-mod minolta;
-mod msb_bits;
-mod msb_lines;
-mod nikon;
-mod nikon_lines;
-mod olympus;
-mod opcodes;
-mod packed;
-mod pana_lines;
-mod panasonic;
-mod pentax;
-mod phaseone;
-mod phaseone_lines;
-mod radc;
-mod radc_lines;
-mod raf_lines;
-mod rafc;
+mod raw;
 mod rendered;
-mod samsung;
-mod samsung_lines;
-mod sony;
-mod srf;
-mod strips;
+#[cfg(test)]
+mod seeds;
 mod tiff;
-mod tiff_reads;
-mod tiles;
-mod vc5;
-mod vc5_lines;
-mod vc5_wavelet;
-mod words;
-mod x3f;
-mod x3f_lines;
 
-pub use color::HueSatMap;
-pub use demosaic::Cfa;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub use bits::chains::ONE_PASS;
 pub use develop::Rgb8;
-pub use dng::{Black, MAX_PIXELS, Raw};
+pub use develop::color::HueSatMap;
+pub use develop::demosaic::Cfa;
+pub use dng::opcodes::Warp;
 pub use geometry::Rect;
-pub use opcodes::Warp;
+pub use raw::{Black, MAX_PIXELS, Raw};
+
+use camera::canon::{cr3, crw};
+use camera::{arri, fuji, headerless, light, minolta, phaseone, sigma};
+use codecs::bzip2;
 
 /// Decode a RAW file's full-resolution image, refusing images over [`MAX_PIXELS`].
 pub fn decode(bytes: &[u8]) -> Result<Raw> {
@@ -111,12 +63,12 @@ pub fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         minolta::decode_within(bytes, max_pixels)
     } else if crw::is_crw(bytes) {
         crw::decode_within(bytes, max_pixels)
-    } else if x3f::is_x3f(bytes) {
-        x3f::decode_within(bytes, max_pixels)
+    } else if sigma::is_x3f(bytes) {
+        sigma::decode_within(bytes, max_pixels)
     } else if cr3::is_cr3(bytes) {
         cr3::decode_within(bytes, max_pixels)
-    } else if lri::is_lri(bytes) {
-        lri::decode_within(bytes, max_pixels)
+    } else if light::is_lri(bytes) {
+        light::decode_within(bytes, max_pixels)
     } else if rendered::is_jpeg(bytes) {
         // A Raspberry Pi JPEG carries its sensor's samples after the picture.
         headerless::decode_within(bytes, max_pixels).or_else(|_| rendered::jpeg(bytes, max_pixels))

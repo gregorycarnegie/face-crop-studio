@@ -9,20 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- DNG files now decode with fcs-raw, Face Crop Studio's own RAW decoder, instead of rawler.
-  It decodes them about twice as fast on one thread, reads Adobe's 8-bit and lossy linear
-  DNGs directly, and has its file-reading code machine-checked by Verus and Lean. Photos
-  from colour-filter DNGs look the same as before, within about one level in 255. Other RAW
-  formats still decode with rawler.
+- Camera RAW files now decode with fcs-raw, Face Crop Studio's own RAW decoder, instead of
+  imagepipe and rawloader. It reads far more cameras and applies each camera's default crop,
+  so RAW photos come out a few pixels smaller than before, and it renders colour slightly
+  differently. It uses every core: a 36-megapixel NEF opens in about 0.04 s on a 32-thread
+  PC. The code that reads the files is machine-checked by Verus and Lean, and fuzzed in CI.
+- A damaged RAW file now opens with the part that could be read, the rest black, and a
+  warning in the log. It fails only when nothing could be read.
 - The DNG decoder's tile placement, lossless-JPEG reconstruction, Huffman decoding and TIFF
   integer reads, the turning of video frames upright, and the sharpness score's Laplacian, are
   now machine-checked by Verus, and the DNG decoder is fuzzed in CI. The sharpness variance is
   computed from an exact integer numerator, so it can no longer come out negative from
   rounding. A lossless DNG whose Huffman table is malformed is now refused with an error
   instead of being decoded into garbage.
-- Camera RAW files now decode with rawler instead of imagepipe and rawloader. It reads far
-  more cameras, applies each camera's default crop, so RAW photos come out a few pixels
-  smaller than before, and renders colour slightly differently.
 - Dependencies: libheif-rs 3.1 and cc 1.15.
 
 ### Fixed

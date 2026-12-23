@@ -143,6 +143,7 @@ dependencies = [
  "image",
  "libfuzzer-sys",
  "prost",
+ "rayon",
  "serde",
  "vstd",
 ]
