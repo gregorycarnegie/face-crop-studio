@@ -18,11 +18,27 @@ fn samples() -> Vec<PathBuf> {
     files
 }
 
+/// Renames every OpcodeList2 entry (tag 51009, undefined bytes) to a tag nobody reads:
+/// fcs-raw applies those opcodes to the samples, and rawler does not.
+fn without_opcodes(mut bytes: Vec<u8>) -> Vec<u8> {
+    let (entry, renamed) = match bytes.starts_with(b"II") {
+        true => ([0x41, 0xc7, 7, 0], [0xfe, 0xff]),
+        false => ([0xc7, 0x41, 0, 7], [0xff, 0xfe]),
+    };
+    let found: Vec<usize> = (0..bytes.len().saturating_sub(4))
+        .filter(|&i| bytes[i..i + 4] == entry)
+        .collect();
+    for i in found {
+        bytes[i..i + 2].copy_from_slice(&renamed);
+    }
+    bytes
+}
+
 #[test]
 fn dngs_match_rawler_sample_for_sample() {
     for path in samples() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = without_opcodes(std::fs::read(&path).unwrap());
         let ours = fcs_raw::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let developed = ours
             .develop()

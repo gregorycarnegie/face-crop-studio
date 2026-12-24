@@ -1,7 +1,7 @@
 name: fcs-raw
 
 # fcs-raw is its own workspace with its own lockfile; this is its CI and CD. Face Crop
-# Studio's ci.yml also builds it, as fcs-utils's DNG decoder, but tests only the app.
+# Studio's ci.yml also builds it, as fcs-utils's RAW decoder, but tests only the app.
 on:
   push:
     branches: [master]
@@ -83,7 +83,7 @@ jobs:
         run: ./tools/verus/setup.ps1
       - name: Verify fcs-raw's readers and reject broken ones
         shell: pwsh
-        run: ./tools/verus/check.ps1 -Only tiles,tiff_reads,huffman,packed
+        run: ./tools/verus/check.ps1 -Only fcs-raw/
 
   lean:
     name: Lean geometry

@@ -7,28 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 24 more camera RAW extensions open in the CLI and the desktop app: GPR, CRW, NRW, ARQ, SR2,
+  SRF, RAW, RWL, ORI, 3FR, FFF, IIQ, MOS, STI, DCR, KDC, MRW, MDC, ERF, MEF, X3F, ARI and LRI,
+  and Casio's CAM.
+
 ### Changed
 
-- DNG files now decode with fcs-raw, Face Crop Studio's own RAW decoder, instead of rawler.
-  It decodes them about twice as fast on one thread, reads Adobe's 8-bit and lossy linear
-  DNGs directly, and has its file-reading code machine-checked by Verus and Lean. Photos
-  from colour-filter DNGs look the same as before, within about one level in 255. Other RAW
-  formats still decode with rawler.
+- Camera RAW files now decode with fcs-raw, Face Crop Studio's own RAW decoder, instead of
+  imagepipe and rawloader. It reads far more cameras and applies each camera's default crop,
+  so RAW photos come out a few pixels smaller than before, and it renders colour slightly
+  differently. It uses every core: a 36-megapixel NEF opens in about 0.04 s on a 32-thread
+  PC. The code that reads the files is machine-checked by Verus and Lean, and fuzzed in CI.
+- A damaged RAW file now opens with the part that could be read, the rest black, and a
+  warning in the log. It fails only when nothing could be read.
 - The DNG decoder's tile placement, lossless-JPEG reconstruction, Huffman decoding and TIFF
   integer reads, the turning of video frames upright, and the sharpness score's Laplacian, are
   now machine-checked by Verus, and the DNG decoder is fuzzed in CI. The sharpness variance is
   computed from an exact integer numerator, so it can no longer come out negative from
   rounding. A lossless DNG whose Huffman table is malformed is now refused with an error
   instead of being decoded into garbage.
-- Camera RAW files now decode with rawler instead of imagepipe and rawloader. It reads far
-  more cameras, applies each camera's default crop, so RAW photos come out a few pixels
-  smaller than before, and renders colour slightly differently.
 - Dependencies: libheif-rs 3.1 and cc 1.15.
 
 ### Fixed
 
 - CR3 files were listed as supported but never loaded, and nor did RAWs from many newer
   cameras (Nikon Z 6 and Fujifilm X-T3, for example) or 14-bit DNGs. All of these decode now.
+- Nikon High Efficiency (HE and HE*) NEFs, which failed to load, now open at full size, from
+  the JPEG the camera stores in them.
 - Panasonic high-resolution-mode RW2 files loaded without an error as noise, so no faces were
   found in them. They now decode.
 - DNGs whose active area starts on an odd row or column loaded magenta. The colour filter
