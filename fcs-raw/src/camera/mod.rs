@@ -101,7 +101,29 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             }
         }
     }
+    // IFD0's, else Leaf's rotation, else the first other directory's (Sinar's STI says it
+    // only of the raw).
+    let orientation = match tiff.uint_or(ifd0, ORIENTATION, 1)? {
+        1 => leaf::rotation(&tiff, ifd0)
+            .or_else(|| {
+                ifds.iter()
+                    .filter_map(|ifd| tiff.uint_or(ifd, ORIENTATION, 1).ok())
+                    .find(|&o| o != 1)
+            })
+            .unwrap_or(1),
+        o => o,
+    };
     let mut previews = previews(&tiff, &ifds);
+    if let Some(picture) = nikon::high_efficiency(&tiff, &ifds, &previews, max_pixels) {
+        let orientation = match orientation {
+            1..=8 => orientation as u16,
+            _ => 1,
+        };
+        return Ok(Raw {
+            orientation,
+            ..picture?
+        });
+    }
     previews.extend(olympus::preview(&tiff, ifd0));
     let thumbnails = thumbnails(&tiff, &ifds);
     let previews = fit::Previews::new(&previews, &thumbnails, &DEFAULT_TONE_CURVE);
@@ -119,18 +141,6 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         || previews.prefetch(),
     );
     let (image, partial) = image?;
-    // IFD0's, else Leaf's rotation, else the first other directory's (Sinar's STI says it
-    // only of the raw).
-    let orientation = match tiff.uint_or(ifd0, ORIENTATION, 1)? {
-        1 => leaf::rotation(&tiff, ifd0)
-            .or_else(|| {
-                ifds.iter()
-                    .filter_map(|ifd| tiff.uint_or(ifd, ORIENTATION, 1).ok())
-                    .find(|&o| o != 1)
-            })
-            .unwrap_or(1),
-        o => o,
-    };
     let raw = finish_fitted(image, &previews, orientation);
     Ok(Raw { partial, ..raw })
 }

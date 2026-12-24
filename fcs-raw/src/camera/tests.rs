@@ -67,6 +67,20 @@ fn exif_note(at: u32, note: &[u8]) -> (Vec<Entry>, Vec<u8>) {
     (vec![(EXIF_IFD, 4, 1, at)], bytes)
 }
 
+/// A High Efficiency NEF of a 64x32 raw, orientation 6, whose embedded JPEG is `jpeg`. Its raw
+/// is only the codestream's first markers, then bytes no decoder would take.
+fn high_efficiency_file(jpeg: &[u8]) -> Vec<u8> {
+    let strip = [[0xFF, 0x10, 0xFF, 0x50].as_slice(), &[0; 64]].concat();
+    camera_file("NIKON", NIKON, (64, 32, 14), &strip, |at| {
+        let entries = vec![
+            (ORIENTATION, 3, 1, 6),
+            (JPEG_OFFSET, 4, 1, at),
+            (JPEG_LENGTH, 4, 1, jpeg.len() as u32),
+        ];
+        (entries, jpeg.to_vec())
+    })
+}
+
 /// One file per maker codec, for the fuzzer's seeds.
 pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
     let nikon_file = |(w, h): (u32, u32)| {
@@ -137,6 +151,10 @@ pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
         (
             "panasonic_v8.rw2",
             crate::camera::panasonic::tests::fuzz_file(),
+        ),
+        (
+            "nikon_he.nef",
+            high_efficiency_file(&jpeg(64, 32, true, 0, 1)),
         ),
         (
             "samsung_v1.srw",
@@ -211,6 +229,7 @@ use crate::camera::pentax::PENTAX_HUFFMAN;
 use crate::camera::sony::DNG_PRIVATE_DATA;
 use crate::camera::ycc::CHROMA_GAIN;
 use crate::codecs::jpeg::lossless_frame;
+use crate::codecs::jpeg_strips::tests::jpeg;
 use googletest::prelude::*;
 use rstest::rstest;
 
@@ -460,26 +479,28 @@ fn cr2_slice_widths_that_wrap_around_are_refused() {
 }
 
 #[gtest]
-fn a_high_efficiency_nef_is_refused() {
-    // A JPEG XS start (SOC, then a CAP marker).
-    let stream = [[0xFF, 0x10, 0xFF, 0x50, 0, 2].as_slice(), &[0; 64]].concat();
-    let entries = 8;
-    let make_at = 8 + 2 + 12 * entries + 4;
-    let mut file = b"II*\0\x08\0\0\0".to_vec();
-    file.extend(directory(&[
-        (IMAGE_WIDTH, 4, 1, 64),
-        (IMAGE_LENGTH, 4, 1, 32),
-        (BITS_PER_SAMPLE, 3, 1, 14),
-        (COMPRESSION, 3, 1, NIKON),
-        (PHOTOMETRIC, 3, 1, CFA),
-        (MAKE, 2, 6, make_at),
-        (STRIP_OFFSETS, 4, 1, make_at + 6),
-        (STRIP_BYTE_COUNTS, 4, 1, stream.len() as u32),
-    ]));
-    file.extend(b"NIKON\0");
-    file.extend(&stream);
-    let error = decode_within(&file, 1 << 20).unwrap_err().to_string();
-    expect_that!(error, contains_substring("High Efficiency"));
+fn a_high_efficiency_nef_opens_as_its_full_size_jpeg() -> crate::Result<()> {
+    // The camera's JPEG lacks the raw's border.
+    let picture = jpeg(60, 30, true, 0, 7);
+    let raw = decode_within(&high_efficiency_file(&picture), 1 << 20)?;
+    expect_that!((raw.width, raw.height), eq((60, 30)));
+    expect_that!(raw.orientation, eq(6));
+    let want = crate::rendered::jpeg(&picture, 1 << 20)?.develop()?;
+    expect_that!(raw.develop()?.pixels, eq(&want.pixels));
+    Ok(())
+}
+
+#[rstest]
+#[case::a_thumbnail(jpeg(16, 8, true, 0, 7), 1 << 20, "no full-size JPEG")]
+#[case::too_short(jpeg(64, 16, true, 0, 7), 1 << 20, "no full-size JPEG")]
+#[case::over_the_limit(jpeg(64, 32, true, 0, 7), 100, "unsupported size")]
+fn a_high_efficiency_nef_without_a_usable_jpeg_is_refused(
+    #[case] jpeg: Vec<u8>,
+    #[case] max_pixels: usize,
+    #[case] why: &str,
+) {
+    let error = decode_within(&high_efficiency_file(&jpeg), max_pixels).unwrap_err();
+    assert_that!(error.to_string(), contains_substring(why));
 }
 
 #[gtest]

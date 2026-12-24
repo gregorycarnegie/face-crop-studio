@@ -11,13 +11,13 @@
 
 mod lines;
 
-use crate::Result;
 use crate::bits::chain_runs::{Far, Steps};
 use crate::bits::chains::{self, Stored};
 use crate::bits::huffman::Huffman;
-use crate::camera::{Image, four, maker_note_ifd, strips, unpack_guess};
+use crate::camera::{Image, NIKON, four, maker_note_ifd, strips, unpack_guess};
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Raw, Result, rendered};
 use lines::{curve, row_from};
 use rayon::prelude::*;
 
@@ -249,6 +249,34 @@ pub(crate) fn scan(tiff: &Tiff, ifds: &[Ifd], max_pixels: usize) -> Result<Image
     })
 }
 
+/// A High Efficiency (HE or HE*) NEF's picture, or `None` for any other file: the full-size
+/// JPEG the camera rendered beside the raw. The raw is a patented TicoRAW (JPEG XS)
+/// codestream, so it is told by its first two markers (SOC, CAP) and read no further.
+/// shortcut: a shot set to Adobe RGB shows as sRGB, a little muted, until a sample turns up.
+pub(crate) fn high_efficiency(
+    tiff: &Tiff,
+    ifds: &[Ifd],
+    previews: &[&[u8]],
+    max_pixels: usize,
+) -> Option<Result<Raw>> {
+    let (w, h) = ifds.iter().find_map(|ifd| {
+        let field = |tag| tiff.uint(ifd, tag).ok().map(|v| v as usize);
+        let strip = tiff.bytes.get(field(STRIP_OFFSETS)?..)?;
+        if field(COMPRESSION)? != NIKON as usize || !strip.starts_with(&[0xFF, 0x10, 0xFF, 0x50]) {
+            return None;
+        }
+        Some((field(IMAGE_WIDTH)?, field(IMAGE_LENGTH)?))
+    })?;
+    // The raw has a border of a few pixels the full-size JPEG lacks; the other is 1620 wide.
+    let full = previews.iter().find(|jpeg| {
+        rendered::size(jpeg).is_some_and(|(jw, jh)| jw >= w - w / 10 && jh >= h - h / 10)
+    });
+    Some(match full {
+        Some(jpeg) => rendered::jpeg(jpeg, max_pixels),
+        None => Err("Nikon High Efficiency NEF holds no full-size JPEG".into()),
+    })
+}
+
 /// Nikon's black levels: maker-note tag 0x3d, in a maker note that is a TIFF of its own
 /// after the "Nikon" header.
 /// Nikon's black level, which the maker note gives at 14 bits whatever the file's depth.
@@ -298,10 +326,6 @@ pub(crate) fn samples(
                 .bytes_of(&ifd, NIKON_COMPRESSION_HEADER)?
                 .unwrap_or_default();
             decode(&data, w, h, bits, meta, note.little)
-        }
-        // High Efficiency raws are a JPEG XS codestream (its SOC and CAP markers).
-        _ if data.starts_with(&[0xFF, 0x10, 0xFF, 0x50]) => {
-            Err("Nikon High Efficiency (JPEG XS) RAW is not supported yet".into())
         }
         // The earliest (the D1X) write their note as a plain directory, whose 0x8c holds
         // what 0x96 would from byte 2110; a strip too short to be packed is so coded.

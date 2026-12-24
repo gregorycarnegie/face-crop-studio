@@ -11,6 +11,13 @@ pub(crate) fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xff, 0xd8, 0xff])
 }
 
+/// A JPEG's width and height, from its header.
+pub(crate) fn size(jpeg: &[u8]) -> Option<(usize, usize)> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
+    decoder.decode_headers().ok()?;
+    decoder.dimensions()
+}
+
 /// The picture of a JPEG, refusing more than `max_pixels`.
 pub(crate) fn jpeg(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;

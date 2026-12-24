@@ -44,7 +44,7 @@ impl<'a> Previews<'a> {
     pub(crate) fn new(jpegs: &[&'a [u8]], thumbnails: &'a [Rgb8], tone: &'a [[f32; 2]]) -> Self {
         let mut sized: Vec<(usize, &[u8])> = jpegs
             .iter()
-            .filter_map(|&jpeg| Some((preview_width(jpeg)?, jpeg)))
+            .filter_map(|&jpeg| Some((crate::rendered::size(jpeg)?.0, jpeg)))
             .collect();
         sized.sort_by_key(|&(w, _)| (w < SMALL, if w < SMALL { usize::MAX - w } else { w }));
         let jpegs: Vec<&[u8]> = sized.into_iter().take(3).map(|(_, jpeg)| jpeg).collect();
@@ -112,12 +112,6 @@ pub(crate) fn grey_world(raw: &Raw) -> Option<Fitted> {
         neutral,
         exposure: 0.0,
     })
-}
-
-fn preview_width(jpeg: &[u8]) -> Option<usize> {
-    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
-    decoder.decode_headers().ok()?;
-    decoder.dimensions().map(|(w, _)| w)
 }
 
 /// How previews are decoded.

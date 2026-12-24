@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CR3 files were listed as supported but never loaded, and nor did RAWs from many newer
   cameras (Nikon Z 6 and Fujifilm X-T3, for example) or 14-bit DNGs. All of these decode now.
+- Nikon High Efficiency (HE and HE*) NEFs, which failed to load, now open at full size, from
+  the JPEG the camera stores in them.
 - Panasonic high-resolution-mode RW2 files loaded without an error as noise, so no faces were
   found in them. They now decode.
 - DNGs whose active area starts on an odd row or column loaded magenta. The colour filter

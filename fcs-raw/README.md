@@ -46,7 +46,9 @@ GPR; Light's L16 (LRI, its first camera module in its own daylight calibration; 
 from a sample file, its colour experimental); and headerless sensor
 dumps (CHDK, Raspberry Pi and others). Four-colour filters
 (CMYG, and Sony's red, green, blue and emerald) are developed to RGB before the colour fit.
-Nikon's High Efficiency NEFs (TicoRAW) are refused with an error that says so.
+Nikon High Efficiency NEFs (HE and HE*) open as the full-size JPEG the camera stores in
+them (8256x5504 on a Z8 or Z9), a finished 8-bit picture; their sensor data is not decoded
+(see the patent note below).
 
 Other pictures open too, as finished images: a JPEG under any name (phones have saved them
 as `.dng`), Casio's CAM files (the QV-10 series' own coding and the QV-5000SX's JPEG), and
@@ -167,6 +169,12 @@ format 8 were worked out from LibRaw's decoded output alone. LibRaw, rawloader a
 (all LGPL) are consulted for facts about file formats, never copied, and no camera tables
 are taken from them. rawler is a dev-dependency used
 only as a test oracle; the library never links it.
+
+**Patents.** The sensor data in Nikon's High Efficiency files is TicoRAW, a form of JPEG XS
+(ISO/IEC 21122), and both are patented. fcs-raw holds no decoder for either: it recognises
+the codestream by its first four bytes and opens the baseline JPEG stored beside it. See
+[Nikon High Efficiency NEFs](https://github.com/gregorycarnegie/face-crop-studio/blob/master/docs/NIKON_HE.md)
+for how and why.
 
 ## Its own workspace
 
