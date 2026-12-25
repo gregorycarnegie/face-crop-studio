@@ -177,6 +177,26 @@ pub static SRGB_CURVE: LazyLock<Box<[u8; CURVE_SIZE]>> = LazyLock::new(|| {
     }))
 });
 
+/// Steps in [`SRGB_CURVE_16`].
+const FINE: usize = 1 << 12;
+
+/// The sRGB transfer curve in 16-bit levels, by the square root of the linear level: the
+/// darks, where it is steepest, get as many points as the lights.
+pub static SRGB_CURVE_16: LazyLock<Box<[f32; FINE + 1]>> = LazyLock::new(|| {
+    Box::new(std::array::from_fn(|i| {
+        let x = i as f32 / FINE as f32;
+        srgb_encode(x * x) * 65535.0
+    }))
+});
+
+/// Linear `v`, held to [0, 1], as a 16-bit sRGB level: `curve` ([`SRGB_CURVE_16`])
+/// interpolated. NaN is 0.
+pub fn srgb16(curve: &[f32; FINE + 1], v: f32) -> u16 {
+    let x = v.clamp(0.0, 1.0).sqrt() * FINE as f32;
+    let i = (x as usize).min(FINE - 1);
+    (curve[i] + (curve[i + 1] - curve[i]) * (x - i as f32) + 0.5) as u16
+}
+
 /// The sRGB transfer function, linear [0, 1] to encoded [0, 1].
 fn srgb_encode(v: f32) -> f32 {
     if v <= 0.003_130_8 {
@@ -816,6 +836,36 @@ mod tests {
             .filter(|&i| curve[i] != (srgb(i as f64 / (CURVE_SIZE - 1) as f64) * 255.0 + 0.5) as u8)
             .count();
         expect_that!(wrong, eq(0));
+    }
+
+    #[gtest]
+    fn sixteen_bit_levels_follow_the_srgb_formula() {
+        let srgb = |v: f64| {
+            if v <= 0.003_130_8 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        let curve = &SRGB_CURVE_16;
+        // Evenly over the range, then over its darkest thousandth.
+        for scale in [1.0, 1e-3] {
+            let furthest = (0..=1 << 18)
+                .map(|i| f64::from(i) / f64::from(1 << 18) * scale)
+                .map(|v| (f64::from(srgb16(curve, v as f32)) - srgb(v) * 65535.0).abs())
+                .fold(0.0, f64::max);
+            // Half a level is the rounding.
+            expect_that!(furthest, lt(0.55));
+        }
+        for (v, level) in [
+            (0.0, 0),
+            (1.0, 65535),
+            (-1.0, 0),
+            (2.0, 65535),
+            (f32::NAN, 0),
+        ] {
+            expect_that!(srgb16(curve, v), eq(level));
+        }
     }
 
     proptest! {

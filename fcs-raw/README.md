@@ -8,6 +8,7 @@ every RAW file with it.
 let bytes = std::fs::read("photo.dng")?;    // or .CR3, .NEF, .ARW, .RAF, ...
 let raw = fcs_raw::decode(&bytes)?;  // samples, levels, colour filter, colour matrices
 let image = raw.develop()?;          // 8-bit sRGB; rotate by raw.orientation to display
+let fine = raw.develop16()?;         // the same picture in 16-bit sRGB, for editing
 ```
 
 ## What it decodes

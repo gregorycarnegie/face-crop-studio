@@ -8,7 +8,7 @@
 //! ```no_run
 //! let bytes = std::fs::read("photo.dng")?;
 //! let raw = fcs_raw::decode(&bytes)?;
-//! let image = raw.develop()?; // 8-bit sRGB; rotate by `raw.orientation` to display
+//! let image = raw.develop()?; // 8-bit sRGB (`develop16` for 16-bit); rotate by `raw.orientation`
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 #![forbid(unsafe_code)]
@@ -28,9 +28,9 @@ mod tiff;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub use bits::chains::ONE_PASS;
-pub use develop::Rgb8;
 pub use develop::color::HueSatMap;
 pub use develop::demosaic::Cfa;
+pub use develop::{Rgb8, Rgb16};
 pub use dng::opcodes::Warp;
 pub use geometry::Rect;
 pub use raw::{Black, MAX_PIXELS, Raw};
