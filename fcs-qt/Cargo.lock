@@ -1436,6 +1436,8 @@ dependencies = [
 [[package]]
 name = "fcs-raw"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ad52781ad7f3bef37dee7dfb60b7260e856893f15f301a583dd95db6d840c44"
 dependencies = [
  "jxl-oxide",
  "rayon",
