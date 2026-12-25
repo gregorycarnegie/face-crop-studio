@@ -47,7 +47,7 @@ fn decoded(
     decoder.decode_headers().map_err(|_| bad())?;
     let (width, height) = decoder.dimensions().ok_or_else(bad)?;
     if width == 0 || height == 0 || width.saturating_mul(height) > max_pixels {
-        return Err(format!("JPEG has unsupported size {width}x{height}").into());
+        return Err(Error::size("JPEG", width, height, max_pixels));
     }
     let pixels = decoder.decode().map_err(|_| bad())?;
     if pixels.len() != width * height * colours.num_components() {
@@ -80,11 +80,14 @@ pub(crate) fn cam(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         at += size;
         match be(entry, 2)? {
             12 => return jpeg(data, max_pixels),
-            3 if 320 * 240 <= max_pixels => return Ok(linear(&qv10(data)?, 1)),
+            3 if 320 * 240 > max_pixels => return Err(Error::size("CAM", 320, 240, max_pixels)),
+            3 => return Ok(linear(&qv10(data)?, 1)),
             _ => {}
         }
     }
-    Err("CAM file holds no picture this decoder reads".into())
+    Err(Error::Unsupported(
+        "CAM file holds no picture this decoder reads".into(),
+    ))
 }
 
 /// A QV-10 series picture: a count of 3, the byte sizes of three scans, a luma and a chroma

@@ -10,7 +10,7 @@ use crate::camera::{self, Image};
 use crate::develop::DEFAULT_TONE_CURVE;
 use crate::develop::fit;
 use crate::tiff::Tiff;
-use crate::{Cfa, Raw, Result};
+use crate::{Cfa, Error, Raw, Result};
 
 const MAGIC: &[u8] = b"FUJIFILMCCD-RAW ";
 
@@ -131,7 +131,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         tiff.uint(&dir, RAF_HEIGHT)? as usize,
     );
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Fujifilm RAW has unsupported size {w}x{h}").into());
+        return Err(Error::size("Fujifilm RAW", w, h, max_pixels));
     }
     let bits = tiff.uint(&dir, RAF_BITS)?;
     let (off, len) = (
@@ -150,7 +150,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             compressed_layout(&table, xtrans)?;
             rafc::decode(samples, w, h, bits, xtrans)
         } else if short {
-            Err("Fujifilm RAF data is compressed in a way fcs-raw does not read".into())
+            Err(Error::Unsupported(
+                "Fujifilm RAF data is compressed in a way fcs-raw does not read".into(),
+            ))
         } else if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
             let candidates = [camera::Packing::Msb32, camera::Packing::Lsb]
                 .map(|p| (p, crate::geometry::row_bytes(w, bits as usize).unwrap_or(0)));
@@ -217,7 +219,9 @@ fn compressed_layout(table: &[(u16, &[u8])], xtrans: bool) -> Result<()> {
     if fits {
         Ok(())
     } else {
-        Err("Fujifilm compressed RAF has a colour layout fcs-raw does not read".into())
+        Err(Error::Unsupported(
+            "Fujifilm compressed RAF has a colour layout fcs-raw does not read".into(),
+        ))
     }
 }
 
@@ -268,7 +272,7 @@ fn bare(
     let (h, w) = pair(table, RAW_SIZE).ok_or("Fujifilm RAF gives no raw size")?;
     let (w, h) = (w as usize, h as usize);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Fujifilm RAW has unsupported size {w}x{h}").into());
+        return Err(Error::size("Fujifilm RAW", w, h, max_pixels));
     }
     let data = untile(
         camera::unpack_choose(raw, w, h, 16, "Fujifilm", false)?,

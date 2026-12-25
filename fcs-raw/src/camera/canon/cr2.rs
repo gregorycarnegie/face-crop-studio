@@ -1,12 +1,12 @@
 //! Canon's TIFF-based raws: CR2, and the EOS-1D and 1Ds's TIF.
 
-use crate::Result;
 use crate::camera::ycc::ycc_rgb;
 use crate::camera::{Image, maker_note_ifd, masked_black, strips};
 use crate::codecs::jpeg::{self, lossless_frame};
 use crate::geometry;
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 use rayon::prelude::*;
 
 pub(crate) const CR2_SLICES: u16 = 50752;
@@ -20,7 +20,9 @@ pub(crate) const CANON_RAW_DATA: u16 = 0x0081;
 pub(crate) fn image(tiff: &Tiff, chain: &[Ifd], max_pixels: usize) -> Result<Image> {
     let raw = chain.get(3).ok_or("CR2 has no raw image directory")?;
     if tiff.uint_or(raw, COMPRESSION, 0)? != OLD_JPEG {
-        return Err("CR2 raw image is not lossless JPEG".into());
+        return Err(Error::Unsupported(
+            "CR2 raw image is not lossless JPEG".into(),
+        ));
     }
     let stream = strips(tiff, raw)?;
     let slices = tiff.get(raw, CR2_SLICES)?.unwrap_or_default();
@@ -62,8 +64,15 @@ pub(crate) fn lossless(
         .iter()
         .try_fold(0usize, |a, &w| a.checked_add(w))
         .ok_or("CR2 slices are too wide")?;
-    let total = jh.checked_mul(jw * comps).ok_or("CR2 is too large")?;
-    if width == 0 || total % width != 0 || total > max_pixels {
+    let total = jh
+        .checked_mul(jw * comps)
+        .ok_or_else(|| Error::TooLarge("CR2 is too large".into()))?;
+    if total > max_pixels {
+        return Err(Error::TooLarge(format!(
+            "CR2 frame of {jw}x{jh}x{comps} is too large"
+        )));
+    }
+    if width == 0 || total % width != 0 {
         return Err(
             format!("CR2 slices of {widths:?} do not tile a {jw}x{jh}x{comps} frame").into(),
         );

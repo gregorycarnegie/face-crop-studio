@@ -12,7 +12,7 @@ pub(crate) mod lines;
 
 use crate::camera::phaseone::lines::{row, sv2_row};
 use crate::camera::{self, Image};
-use crate::{Raw, Result};
+use crate::{Error, Raw, Result};
 use rayon::prelude::*;
 
 const BASE: usize = 8;
@@ -77,7 +77,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let need = |tag| dir.value(tag).ok_or_else(bad);
     let (w, h) = (need(RAW_WIDTH)? as usize, need(RAW_HEIGHT)? as usize);
     if w < 8 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Phase One RAW has unsupported size {w}x{h}").into());
+        return Err(Error::size("Phase One RAW", w, h, max_pixels));
     }
     let samples = dir
         .data(DATA)
@@ -120,7 +120,11 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
                 .collect::<Result<()>>()?;
             out
         }
-        f => return Err(format!("Phase One RAW format {f} is not supported yet").into()),
+        f => {
+            return Err(Error::Unsupported(format!(
+                "Phase One RAW format {f} is not supported yet"
+            )));
+        }
     };
     let full = (0, 0, w as u32, h as u32);
     let crop = match (

@@ -4,10 +4,10 @@ mod lines;
 pub(crate) mod radc;
 mod radc_lines;
 
-use crate::Result;
 use crate::camera::{Image, Packing, filter_letters, headerless::dark_edges, strips, unpack_as};
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 
 /// Kodak's private directory, and the linearisation curve in it.
 pub(crate) const KODAK_IFD: u16 = 0x8290;
@@ -65,7 +65,7 @@ pub(crate) fn companded(tiff: &Tiff, ifds: &[Ifd], max_pixels: usize) -> Result<
         .ok_or("companded TIFF has no greyscale image")?;
     let (w, h) = (field(raw, IMAGE_WIDTH, 0), field(raw, IMAGE_LENGTH, 0));
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("companded TIFF has unsupported size {w}x{h}").into());
+        return Err(Error::size("companded TIFF", w, h, max_pixels));
     }
     let curve: Vec<u16> = tiff
         .need(&ifds[0], GRAY_RESPONSE_CURVE)?
@@ -106,7 +106,7 @@ pub(crate) fn kdc_packed(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<I
         tiff.uint(&kdc, KDC_HEIGHT)? as usize,
     );
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Kodak KDC has unsupported size {w}x{h}").into());
+        return Err(Error::size("Kodak KDC", w, h, max_pixels));
     }
     let sub = tiff.uint(ifd0, SUB_IFDS)? as usize;
     let mut end = tiff.ifd_end(sub, &tiff.ifd(sub)?) + 16;
@@ -125,7 +125,7 @@ pub(crate) fn kdc_packed(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<I
     let body = tiff.bytes.get(end + pad..).unwrap_or_default();
     let stride = Packing::Msb
         .row_bytes(w, 12)
-        .ok_or("Kodak KDC is too large")?;
+        .ok_or_else(|| Error::TooLarge("Kodak KDC is too large".into()))?;
     let data = unpack_as(body, w, h, 12, Packing::Msb, stride, "Kodak KDC")?;
     // A hint: the Z981's and Z990's letters are wrong, and the P712's preview is grey.
     let hint = tiff.bytes_of(&kdc, KDC_FILTER)?.and_then(filter_letters);

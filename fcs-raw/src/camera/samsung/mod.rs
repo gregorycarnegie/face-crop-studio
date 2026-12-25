@@ -2,7 +2,7 @@
 
 mod lines;
 
-use crate::Result;
+use crate::{Error, Result};
 use lines::Fault;
 
 /// Compression 32770 with a table of row starts. Each row is coded alone, from its start
@@ -23,13 +23,13 @@ pub(crate) fn decode_v1(data: &[u8], starts: &[u32], w: usize, h: usize) -> Resu
 }
 
 /// What a line fault means in a Samsung file.
-fn fault(f: Fault) -> crate::Error {
+fn fault(f: Fault) -> Error {
     match f {
         Fault::Table => "Samsung RAW row table is short",
         Fault::Outside => "Samsung RAW row lies outside the file",
         Fault::Short => "Samsung RAW data ends early",
         Fault::Code => "Samsung RAW has an invalid code",
-        Fault::Size => "Samsung RAW is too large",
+        Fault::Size => return Error::TooLarge("Samsung RAW is too large".into()),
     }
     .into()
 }

@@ -1,10 +1,10 @@
 //! A decoded RAW image, whatever format it came from.
 
-use crate::Result;
 use crate::develop::color::HueSatMap;
 use crate::develop::demosaic::Cfa;
 use crate::dng::opcodes::Warp;
 use crate::geometry::Rect;
+use crate::{Error, Result};
 
 /// Refuse absurd dimensions before allocating: the largest pixel-shift cameras are ~400 MP.
 pub const MAX_PIXELS: usize = 600_000_000;
@@ -68,19 +68,27 @@ impl Raw {
             need.is_some_and(|n| n <= len)
         };
         if !matches!(self.cpp, 1 | 3) {
-            return Err("RAW image has neither one nor three samples per pixel".into());
+            return Err(Error::Inconsistent(
+                "RAW image has neither one nor three samples per pixel".into(),
+            ));
         }
         if !holds(self.data.len(), &[self.width, self.height, self.cpp]) {
-            return Err("RAW image has too few samples for its size".into());
+            return Err(Error::Inconsistent(
+                "RAW image has too few samples for its size".into(),
+            ));
         }
         let (rows, cols) = self.black.repeat;
         if rows == 0 || cols == 0 || !holds(self.black.levels.len(), &[rows, cols, self.cpp]) {
-            return Err("RAW black levels do not fill their pattern".into());
+            return Err(Error::Inconsistent(
+                "RAW black levels do not fill their pattern".into(),
+            ));
         }
         for map in [&self.hue_sat_map, &self.look_table].into_iter().flatten() {
             let [hue, saturation, value] = map.divisions;
             if hue < 1 || saturation < 2 || value < 1 || !holds(map.entries.len(), &map.divisions) {
-                return Err("RAW colour map does not fill its divisions".into());
+                return Err(Error::Inconsistent(
+                    "RAW colour map does not fill its divisions".into(),
+                ));
             }
         }
         if self
@@ -88,14 +96,18 @@ impl Raw {
             .as_ref()
             .is_some_and(|curve| curve.len() < 2)
         {
-            return Err("RAW tone curve has fewer than two points".into());
+            return Err(Error::Inconsistent(
+                "RAW tone curve has fewer than two points".into(),
+            ));
         }
         if self
             .warp
             .as_ref()
             .is_some_and(|warp| warp.planes.is_empty())
         {
-            return Err("RAW lens correction has no coefficients".into());
+            return Err(Error::Inconsistent(
+                "RAW lens correction has no coefficients".into(),
+            ));
         }
         Ok(())
     }

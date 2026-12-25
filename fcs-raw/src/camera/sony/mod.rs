@@ -13,7 +13,6 @@ mod lines;
 mod llvc;
 pub(crate) mod srf;
 
-use crate::Result;
 use crate::bits::huffman::Huffman;
 use crate::bits::rows::Fault;
 use crate::camera::{Image, strips};
@@ -21,6 +20,7 @@ use crate::codecs::jpeg::{self, lossless_frame};
 use crate::dng::Layout;
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 use lines::sony_columns;
 use rayon::prelude::*;
 
@@ -47,7 +47,7 @@ pub(crate) fn decode_columns(data: &[u8], w: usize, rows: usize) -> Result<Vec<u
         match f {
             Fault::Code => "Sony RAW holds a code its table lacks",
             Fault::Short => "Sony RAW data ends early",
-            Fault::Size => "Sony RAW is too large",
+            Fault::Size => return Error::TooLarge("Sony RAW is too large".into()),
         }
         .into()
     })
@@ -191,7 +191,7 @@ pub(crate) fn a100(tiff: &Tiff, ifd0: &Ifd, max_pixels: usize) -> Result<Image> 
     };
     let (rows, w) = (word(8).ok_or(none)?, word(10).ok_or(none)?);
     if w == 0 || rows == 0 || w.saturating_mul(rows) > max_pixels {
-        return Err(format!("SONY RAW has unsupported size {w}x{rows}").into());
+        return Err(Error::size("SONY RAW", w, rows, max_pixels));
     }
     let data = tiff
         .bytes

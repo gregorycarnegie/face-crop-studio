@@ -36,7 +36,7 @@ use crate::dng::{self, Layout};
 use crate::geometry::{self, Rect};
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
-use crate::{Cfa, Raw, Result, Rgb8};
+use crate::{Cfa, Error, Raw, Result, Rgb8};
 use canon::cr2;
 use kodak::radc;
 use sony::{arw6, srf};
@@ -84,7 +84,8 @@ pub(crate) struct Image {
 
 /// Decode a non-DNG camera RAW file, refusing images over `max_pixels`.
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
-    let tiff = Tiff::new(bytes).ok_or("not a RAW format fcs-raw knows")?;
+    let tiff = Tiff::new(bytes)
+        .ok_or_else(|| Error::Unrecognized("not a RAW format fcs-raw knows".into()))?;
     let chain = chain(&tiff)?;
     let ifd0 = chain.first().ok_or("TIFF has no directories")?;
     let make = text(&tiff, ifd0, MAKE)?;
@@ -246,7 +247,9 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             {
                 kodak::companded(tiff, ifds, max_pixels)
             }
-            _ => Err(format!("{make} file has no raw image fcs-raw can find").into()),
+            _ => Err(Error::Unsupported(format!(
+                "{make} file has no raw image fcs-raw can find"
+            ))),
         }
         .map(|image| (image, false));
     };
@@ -257,7 +260,9 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     }
     let (mut w, mut h) = size(raw);
     if w == 0 || h == 0 || w.saturating_mul(h + 8) > max_pixels {
-        return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
+        // The limit less those eight rows, so the refusal is of the same sizes as the check.
+        let limit = max_pixels.saturating_sub(w.saturating_mul(8));
+        return Err(Error::size(&format!("{make} RAW"), w, h, limit));
     }
     let ycc = tiff.uint_or(raw, PHOTOMETRIC, 0)? == YCBCR;
     // A four-colour (CMYG) filter, and how many colours it repeats across.
@@ -408,7 +413,11 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
             (samples, curve_top) = kodak::samples(tiff, &ifds[0], raw, w, h)?;
             samples
         }
-        c => return Err(format!("{make} RAW compression {c} is not supported yet").into()),
+        c => {
+            return Err(Error::Unsupported(format!(
+                "{make} RAW compression {c} is not supported yet"
+            )));
+        }
     };
     let data = if leaf::folded(tiff, &ifds[0]) {
         leaf::unfold_rows(&data, w, h)
@@ -473,7 +482,9 @@ fn tiff_image(tiff: &Tiff, ifds: &[Ifd], make: &str, max_pixels: usize) -> Resul
     };
     match complementary {
         Some((pattern, across)) => cmyg::developed(image, pattern, across).ok_or_else(|| {
-            format!("{make} RAW with this four-colour filter is not supported yet").into()
+            Error::Unsupported(format!(
+                "{make} RAW with this four-colour filter is not supported yet"
+            ))
         }),
         None => Ok(image),
     }

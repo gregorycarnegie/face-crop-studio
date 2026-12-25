@@ -63,6 +63,11 @@ the file cuts short keeps the rows read before; damage inside the data is found 
 coding breaks its own rules, which can be some rows after it began. When none of the
 picture survives, decoding fails.
 
+When decoding fails, `fcs_raw::Error` says which way, each with a message for people:
+`Unrecognized` (not a RAW file it knows), `Unsupported` (a known format, written in a way it
+does not read), `TooLarge` (over the limit given to `decode_within`) or `Damaged`.
+`Inconsistent` comes only from `develop`, for a `Raw` whose fields were changed to disagree.
+
 ## How it is laid out
 
 | Folder in `src/` | Holds |

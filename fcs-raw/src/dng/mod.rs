@@ -9,13 +9,13 @@ pub(crate) mod tests;
 
 pub(crate) use layout::{Layout, read_tiles};
 
-use crate::Result;
 use crate::develop::DEFAULT_TONE_CURVE;
 use crate::develop::demosaic::Cfa;
 use crate::geometry::{self, Rect};
 use crate::raw::{Black, Raw};
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 use colour::{colour, look_and_tone};
 use rayon::prelude::*;
 
@@ -44,10 +44,13 @@ pub(crate) fn is_dng(bytes: &[u8]) -> bool {
 
 /// Decode a DNG's full-resolution image, refusing images over `max_pixels`.
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
-    let tiff = Tiff::new(bytes).ok_or("not a TIFF-based file")?;
+    let tiff =
+        Tiff::new(bytes).ok_or_else(|| Error::Unrecognized("not a TIFF-based file".into()))?;
     let ifd0 = tiff.ifd(tiff.first_ifd)?;
     if !ifd0.has(DNG_VERSION) {
-        return Err("not a DNG: the file has no DNGVersion tag".into());
+        return Err(Error::Unrecognized(
+            "not a DNG: the file has no DNGVersion tag".into(),
+        ));
     }
     let raw = main_image(&tiff, &ifd0)?.ok_or("DNG has no full-resolution image")?;
     let [list1, list2, list3] = opcode_lists(&tiff, &raw)?;
@@ -57,10 +60,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     match (photometric, cpp) {
         (CFA, 1) | (LINEAR_RAW, 1 | 3) => {}
         _ => {
-            return Err(format!(
+            return Err(Error::Unsupported(format!(
                 "DNG of photometric {photometric} with {cpp} samples per pixel is not supported"
-            )
-            .into());
+            )));
         }
     }
     let bits = tiff.uint_or(&raw, BITS_PER_SAMPLE, 1)?;
@@ -69,23 +71,31 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         (3, 16 | 24 | 32) => match tiff.uint_or(&raw, PREDICTOR, 1)? {
             p @ 1 => Some(p),
             p if FLOAT_PREDICTORS.contains(&p) => Some(p),
-            p => return Err(format!("floating-point DNG predictor {p} is not supported").into()),
+            p => {
+                return Err(Error::Unsupported(format!(
+                    "floating-point DNG predictor {p} is not supported"
+                )));
+            }
         },
         (f, b) => {
-            return Err(format!("DNG of sample format {f} at {b} bits is not supported").into());
+            return Err(Error::Unsupported(format!(
+                "DNG of sample format {f} at {b} bits is not supported"
+            )));
         }
     };
     if cpp > 1 && tiff.uint_or(&raw, PLANAR_CONFIGURATION, 1)? != 1 {
-        return Err("planar DNG is not supported".into());
+        return Err(Error::Unsupported("planar DNG is not supported".into()));
     }
     if float_predictor.is_none() && !(1..=16).contains(&bits) {
-        return Err(format!("DNG with {bits}-bit samples is not supported").into());
+        return Err(Error::Unsupported(format!(
+            "DNG with {bits}-bit samples is not supported"
+        )));
     }
     let width = tiff.uint(&raw, IMAGE_WIDTH)?;
     let height = tiff.uint(&raw, IMAGE_LENGTH)?;
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("DNG has unsupported size {width}x{height}").into());
+        return Err(Error::size("DNG", w, h, max_pixels));
     }
 
     let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
@@ -267,17 +277,26 @@ fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<Cfa> {
     let dim = tiff.get(raw, CFA_REPEAT_PATTERN_DIM)?.unwrap_or_default();
     let (rows, cols) = match dim[..] {
         [r, c] if (1.0..=6.0).contains(&r) && (1.0..=6.0).contains(&c) => (r as usize, c as usize),
-        _ => return Err("only colour filters up to 6x6 are supported".into()),
+        _ => {
+            return Err(Error::Unsupported(
+                "only colour filters up to 6x6 are supported".into(),
+            ));
+        }
     };
     if tiff.uint_or(raw, CFA_LAYOUT, 1)? != 1 {
-        return Err("only rectangular colour filters are supported".into());
+        return Err(Error::Unsupported(
+            "only rectangular colour filters are supported".into(),
+        ));
     }
     let pattern = tiff
         .bytes_of(raw, CFA_PATTERN)?
         .ok_or("DNG lacks its CFAPattern")?;
     if (rows, cols) != (2, 2) {
-        return Cfa::new(cols, rows, pattern)
-            .ok_or_else(|| format!("CFA pattern {pattern:?} is not red, green and blue").into());
+        return Cfa::new(cols, rows, pattern).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "CFA pattern {pattern:?} is not red, green and blue"
+            ))
+        });
     }
     let cfa: [u8; 4] = pattern
         .try_into()
@@ -287,7 +306,9 @@ fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<Cfa> {
     sorted.sort_unstable();
     let greens_diagonal = cfa[0] == 1 && cfa[3] == 1 || cfa[1] == 1 && cfa[2] == 1;
     if sorted != [0, 1, 1, 2] || !greens_diagonal {
-        return Err(format!("CFA pattern {cfa:?} is not a Bayer filter").into());
+        return Err(Error::Unsupported(format!(
+            "CFA pattern {cfa:?} is not a Bayer filter"
+        )));
     }
     Ok(Cfa::bayer(cfa))
 }

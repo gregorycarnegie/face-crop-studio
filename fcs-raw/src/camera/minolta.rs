@@ -4,7 +4,7 @@
 use crate::camera::headerless::expand8;
 use crate::camera::{self, Image, Packing};
 use crate::tiff::Tiff;
-use crate::{Cfa, Raw, Result};
+use crate::{Cfa, Error, Raw, Result};
 
 const MAGIC: &[u8] = b"\0MRM";
 const ORIENTATION: u16 = 274;
@@ -51,12 +51,16 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let field = |at| be16(prd, at).ok_or_else(bad);
     let (h, w, crop_h, crop_w) = (field(8)?, field(10)?, field(12)?, field(14)?);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Minolta RAW has unsupported size {w}x{h}").into());
+        return Err(Error::size("Minolta RAW", w, h, max_pixels));
     }
     let (bits, packing) = match prd.get(16..19) {
         Some(&[12, 12, 0x59]) => (12, Packing::Msb),
         Some(&[16, 12, 0x52]) => (16, Packing::Be16),
-        _ => return Err("Minolta MRW sample layout is not supported yet".into()),
+        _ => {
+            return Err(Error::Unsupported(
+                "Minolta MRW sample layout is not supported yet".into(),
+            ));
+        }
     };
     let samples = bytes.get(start..).ok_or_else(bad)?;
     let stride = if bits == 12 { w * 3 / 2 } else { w * 2 };

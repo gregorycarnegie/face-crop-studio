@@ -1,12 +1,12 @@
 //! How a DNG's (or another TIFF's) image is cut into tiles or strips, and reading them all.
 
-use crate::Result;
 use crate::bits::packed;
 use crate::codecs::{inflate, jpeg, tiles, vc5};
 use crate::develop::demosaic::Cfa;
 use crate::geometry;
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 use rayon::prelude::*;
 
 pub(crate) const ROWS_PER_STRIP: u16 = 278;
@@ -60,7 +60,7 @@ impl Layout {
             .checked_mul(tile_h)
             .is_none_or(|pixels| pixels > max_pixels)
         {
-            return Err("DNG tile is too large".into());
+            return Err(Error::TooLarge("DNG tile is too large".into()));
         }
         let across = width.div_ceil(tile_w);
         let down = height.div_ceil(tile_h);
@@ -149,11 +149,15 @@ pub(crate) fn jpeg_xl(tile: &[u8], w: usize, h: usize, cpp: usize) -> Result<Vec
     }
     let BitDepth::IntegerSample { bits_per_sample } = image.image_header().metadata.bit_depth
     else {
-        return Err("DNG JPEG XL tile of float samples is not supported".into());
+        return Err(Error::Unsupported(
+            "DNG JPEG XL tile of float samples is not supported".into(),
+        ));
     };
     let pixels = image.render_frame(0).map_err(failed)?.image_all_channels();
     if pixels.channels() != cpp {
-        return Err("DNG JPEG XL tile has extra channels".into());
+        return Err(Error::Unsupported(
+            "DNG JPEG XL tile has extra channels".into(),
+        ));
     }
     let top = ((1u64 << bits_per_sample.min(16)) - 1) as f32;
     Ok(pixels
@@ -182,7 +186,7 @@ pub(crate) fn read_tiles(
     let total = width
         .checked_mul(height)
         .and_then(|p| p.checked_mul(cpp))
-        .ok_or("DNG is too large")?;
+        .ok_or_else(|| Error::TooLarge("DNG is too large".into()))?;
     let row_len = layout.tile_w * cpp;
     let stored = |t: usize| -> Result<(usize, &[u8])> {
         let (start, len) = (layout.offsets[t] as usize, layout.counts[t] as usize);
@@ -244,14 +248,22 @@ pub(crate) fn read_tiles(
                 let red_first = match cfa.map(|c| [c.at(0, 0), c.at(0, 1), c.at(1, 0)]) {
                     Some([0, 1, 1]) => true,
                     Some([1, 2, 0]) => false,
-                    _ => return Err("VC-5 DNG is neither RGGB nor GBRG".into()),
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "VC-5 DNG is neither RGGB nor GBRG".into(),
+                        ));
+                    }
                 };
                 (
                     vc5::decode(tile, layout.tile_w, layout.tile_h, red_first)?,
                     row_len,
                 )
             }
-            c => return Err(format!("DNG compression {c} is not supported").into()),
+            c => {
+                return Err(Error::Unsupported(format!(
+                    "DNG compression {c} is not supported"
+                )));
+            }
         };
         Ok((samples, src_stride, (x0, y0, rows, cols)))
     };
@@ -268,7 +280,8 @@ pub(crate) fn read_tiles(
     let mut data = vec![0u16; total];
     // A band of uncompressed tiles goes straight into its rows of `data`, each row by itself.
     let plain = |band: usize, out: &mut [u16]| -> Result<()> {
-        let row_bytes = geometry::row_bytes(row_len, bits as usize).ok_or("DNG row is too long")?;
+        let row_bytes = geometry::row_bytes(row_len, bits as usize)
+            .ok_or_else(|| Error::TooLarge("DNG row is too long".into()))?;
         let short = "uncompressed DNG tile is shorter than its rows";
         let tiles = (band * layout.across..(band + 1) * layout.across)
             .map(|t| {

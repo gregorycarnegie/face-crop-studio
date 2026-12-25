@@ -1,9 +1,9 @@
 //! Uncompressed samples: how they can be packed into rows, and telling which way a file that
 //! does not say has packed them.
 
-use crate::Result;
 use crate::bits::packed;
 use crate::geometry;
+use crate::{Error, Result};
 use rayon::prelude::*;
 
 /// How uncompressed samples are laid out in a row.
@@ -236,10 +236,9 @@ pub(crate) fn unpack_among(
             .count()
             >= 2
     {
-        return Err(format!(
+        return Err(Error::Unsupported(format!(
             "{make} RAW samples are compressed in a way fcs-raw does not read yet"
-        )
-        .into());
+        )));
     }
     let (packing, stride) = best;
     unpack_as(bytes, w, h, bits, packing, stride, make)

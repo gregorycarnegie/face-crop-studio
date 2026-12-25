@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use crate::Raw;
 use crate::camera::{self, Image, Packing};
 use crate::geometry::Rect;
-use crate::{Cfa, Result};
+use crate::{Cfa, Error, Result};
 
 /// The depths and packings dumps use: CHDK packs 10, 12 and 14 bits most significant first
 /// in little-endian words; action cameras write 16-bit words, packed 12-bit or (Xiro's
@@ -45,7 +45,7 @@ const MAX_TRAILER_SCORE: u64 = 800_000;
 
 /// Decode a file that is nothing but samples, refusing images over `max_pixels`.
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
-    let unknown = "not a RAW format fcs-raw knows";
+    let unknown = || Error::Unrecognized("not a RAW format fcs-raw knows".into());
     if let Some(raw) = crate::camera::minolta::rd175(bytes) {
         return Ok(raw);
     }
@@ -55,13 +55,13 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         } else if bytes.starts_with(&[0xFF, 0xD8]) {
             // A JPEG is not a dump, even when its length happens to fit one (TIFFs never get
             // here).
-            return Err(unknown.into());
+            return Err(unknown());
         } else if let Some((body, frame, cfa)) = kodak_header(bytes, max_pixels) {
             (Cow::Borrowed(body), frame, cfa, None)
         } else if let Some((body, frame)) = choose(bytes, max_pixels) {
             (body, frame, None, None)
         } else {
-            return ycbcr(bytes, max_pixels).ok_or_else(|| unknown.into());
+            return ycbcr(bytes, max_pixels).ok_or_else(unknown);
         };
     let mut data = camera::unpack_as(&body, w, h, bits, packing, stride, "headerless")?;
     let mut white = ((1u32 << bits) - 1) as f32;
@@ -75,8 +75,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         white = f32::from(u16::MAX >> shift);
     }
     if cfa.is_none() && !filtered(&data, w, h) {
-        return ycbcr(bytes, max_pixels)
-            .ok_or_else(|| "headerless file's samples show no colour filter".into());
+        return ycbcr(bytes, max_pixels).ok_or_else(|| {
+            Error::Unrecognized("headerless file's samples show no colour filter".into())
+        });
     }
     let area = dark_edges(&data, w, h);
     let image = Image {

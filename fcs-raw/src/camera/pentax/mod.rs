@@ -6,7 +6,6 @@
 
 mod lines;
 
-use crate::Result;
 use crate::bits::chain_runs::{Far, Steps};
 use crate::bits::chains::{self, Stored};
 use crate::bits::msb::steps;
@@ -14,6 +13,7 @@ use crate::bits::rows::Fault;
 use crate::camera::strips;
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 use lines::{pentax, pentax_row, pentax_table};
 use rayon::prelude::*;
 
@@ -36,7 +36,7 @@ pub(crate) fn decode(
         match f {
             Fault::Code => "Pentax RAW holds a code its table lacks",
             Fault::Short => "Pentax RAW data ends early",
-            Fault::Size => "Pentax RAW is too large",
+            Fault::Size => return Error::TooLarge("Pentax RAW is too large".into()),
         }
         .into()
     })

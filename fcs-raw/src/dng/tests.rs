@@ -385,18 +385,19 @@ fn a_lossy_linear_tile_decodes() {
 }
 
 #[rstest]
-#[case::not_a_dng(vec![], "DNGVersion")]
-#[case::zero_tile(vec![(TILE_WIDTH, 0)], "zero tile size")]
-#[case::deflate(vec![(COMPRESSION, 8)], "compression 8")]
-#[case::signed(vec![(SAMPLE_FORMAT, 2)], "sample format 2")]
-#[case::float_predictor(vec![(SAMPLE_FORMAT, 3), (BITS_PER_SAMPLE, 16), (PREDICTOR, 2)], "predictor 2")]
-#[case::cmyk(vec![(PHOTOMETRIC, 5)], "photometric 5")]
-#[case::planar(vec![(PLANAR_CONFIGURATION, 2)], "planar")]
-#[case::no_width(vec![(IMAGE_WIDTH, 0)], "unsupported size")]
-#[case::no_height(vec![(IMAGE_LENGTH, 0)], "unsupported size")]
-#[case::preview_only(vec![(NEW_SUBFILE_TYPE, 1)], "full-resolution")]
+#[case::not_a_dng(vec![], Error::Unrecognized, "DNGVersion")]
+#[case::zero_tile(vec![(TILE_WIDTH, 0)], Error::Damaged, "zero tile size")]
+#[case::deflate(vec![(COMPRESSION, 8)], Error::Unsupported, "compression 8")]
+#[case::signed(vec![(SAMPLE_FORMAT, 2)], Error::Unsupported, "sample format 2")]
+#[case::float_predictor(vec![(SAMPLE_FORMAT, 3), (BITS_PER_SAMPLE, 16), (PREDICTOR, 2)], Error::Unsupported, "predictor 2")]
+#[case::cmyk(vec![(PHOTOMETRIC, 5)], Error::Unsupported, "photometric 5")]
+#[case::planar(vec![(PLANAR_CONFIGURATION, 2)], Error::Unsupported, "planar")]
+#[case::no_width(vec![(IMAGE_WIDTH, 0)], Error::Damaged, "unsupported size")]
+#[case::no_height(vec![(IMAGE_LENGTH, 0)], Error::Damaged, "unsupported size")]
+#[case::preview_only(vec![(NEW_SUBFILE_TYPE, 1)], Error::Damaged, "full-resolution")]
 fn unsupported_and_malformed_files_are_refused(
     #[case] changes: Vec<(u16, u32)>,
+    #[case] kind: fn(String) -> Error,
     #[case] message: &str,
 ) {
     let mut fields = image_fields(4, 4, 8, UNCOMPRESSED, LINEAR_RAW, 3);
@@ -421,6 +422,7 @@ fn unsupported_and_malformed_files_are_refused(
     }
     // The DNG reader itself: without DNGVersion the crate hands a TIFF to `camera`.
     let err = decode_within(&bytes, MAX_PIXELS).unwrap_err();
+    assert_that!(err, eq(&kind(err.to_string())));
     assert_that!(err.to_string(), contains_substring(message));
 }
 

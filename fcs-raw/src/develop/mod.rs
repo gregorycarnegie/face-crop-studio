@@ -7,7 +7,7 @@ pub(crate) mod demosaic;
 pub(crate) mod fit;
 
 use crate::dng::opcodes;
-use crate::{Raw, Result};
+use crate::{Error, Raw, Result};
 use rayon::prelude::*;
 use std::ops::Range;
 use wide::{f32x8, f64x4, i32x8, u16x8};
@@ -54,7 +54,9 @@ impl Raw {
         let cpp = self.cpp;
         self.check()?;
         if ax + aw > self.width || ay + ah > self.height {
-            return Err("RAW image is smaller than its active area".into());
+            return Err(Error::Inconsistent(
+                "RAW image is smaller than its active area".into(),
+            ));
         }
         let lift = self.exposure.exp2();
         let mul = balance(self.neutral);
@@ -168,7 +170,9 @@ impl Raw {
         let (cx, cy, cw, ch) = self.crop;
         let (cx, cy, cw, ch) = (cx as usize, cy as usize, cw as usize, ch as usize);
         if cx + cw > aw || cy + ch > ah {
-            return Err("RAW default crop leaves the active area".into());
+            return Err(Error::Inconsistent(
+                "RAW default crop leaves the active area".into(),
+            ));
         }
         let mut pixels = vec![0u8; cw * ch * 3];
         // A row's colour: from its red, green and blue to sRGB.
@@ -227,7 +231,7 @@ impl Raw {
         let make_whole = || -> Result<Vec<f32>> {
             // The warp counts samples in 32 bits.
             if i32::try_from(aw * 3 * ah).is_err() {
-                return Err("RAW image is too large to warp".into());
+                return Err(Error::TooLarge("RAW image is too large to warp".into()));
             }
             let mut whole = vec![0.0f32; aw * 3 * ah];
             whole
@@ -677,6 +681,7 @@ mod tests {
         let mut r = raw(3, None, vec![500; 36], 4, 3);
         change(&mut r);
         let error = r.develop().unwrap_err();
+        assert_that!(error, eq(&Error::Inconsistent(error.to_string())));
         assert_that!(error.to_string(), contains_substring(why));
     }
 

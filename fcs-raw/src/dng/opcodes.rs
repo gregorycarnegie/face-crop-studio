@@ -4,7 +4,7 @@
 //! per-pixel gains are applied here before demosaicing, to each sample's colour plane, as
 //! they commute with it; its warp waits for [`warp`] after demosaicing.
 
-use crate::{Black, Cfa, Result};
+use crate::{Black, Cfa, Error, Result};
 use rayon::prelude::*;
 use std::ops::Range;
 use wide::{f32x8, f64x4, i32x8};
@@ -54,10 +54,9 @@ pub(crate) fn parse(list: &[u8], n: usize) -> Result<Vec<Opcode<'_>>> {
         if supported(n, id) {
             out.push(Opcode { id, params });
         } else if flags & 1 == 0 {
-            return Err(format!(
+            return Err(Error::Unsupported(format!(
                 "DNG OpcodeList{n} has required opcode {id}, which is not supported"
-            )
-            .into());
+            )));
         }
     }
     Ok(out)
