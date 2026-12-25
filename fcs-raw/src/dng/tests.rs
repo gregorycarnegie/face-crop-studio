@@ -2,7 +2,7 @@ use super::*;
 use crate::codecs::jpeg::tests::{encode, encode_restarting};
 use crate::codecs::vc5::{self, tests as vc5_tests};
 use crate::decode;
-use crate::develop::color;
+use crate::develop::{DEFAULT_TONE_CURVE, color};
 use crate::dng::colour::{
     ANALOG_BALANCE, AS_SHOT_NEUTRAL, AS_SHOT_WHITE_XY, CALIBRATION_ILLUMINANT, COLOR_MATRIX,
     FORWARD_MATRIX, Matrix, PROFILE_HUE_SAT_MAP_DATA, PROFILE_HUE_SAT_MAP_DIMS,
@@ -865,14 +865,14 @@ fn monochrome_images_take_baseline_exposure_too() {
 #[case::not_finite(&[0.0, 0.0, 0.5, f32::NAN, 1.0, 1.0])]
 fn malformed_tone_curves_give_way_to_the_default(#[case] values: &[f32]) {
     let raw = under_d50(vec![floats(PROFILE_TONE_CURVE, values)]);
-    assert_that!(raw.tone_curve, some(eq(&DEFAULT_TONE_CURVE.to_vec())));
+    assert_that!(raw.tone_curve, some(eq(&DNG_TONE_CURVE.to_vec())));
 }
 
 #[test]
 fn a_camera_profile_without_a_tone_curve_takes_the_default() {
     assert_that!(
         under_d50(vec![]).tone_curve,
-        some(eq(&DEFAULT_TONE_CURVE.to_vec()))
+        some(eq(&DNG_TONE_CURVE.to_vec()))
     );
 }
 
@@ -882,9 +882,14 @@ fn linear_images_take_no_default_tone_curve() {
     assert_that!(raw.tone_curve, none());
 }
 
-#[test]
-fn the_default_tone_curve_rises_from_black_to_white() {
-    let points = DEFAULT_TONE_CURVE;
+// Where each takes a mid-grey card, 0.18: a DNG as Adobe renders it, a camera file brighter.
+#[rstest]
+#[case::dng(&DNG_TONE_CURVE, 0.387)]
+#[case::camera(&DEFAULT_TONE_CURVE, 0.44)]
+fn the_default_tone_curves_rise_from_black_to_white(
+    #[case] points: &[[f32; 2]],
+    #[case] grey: f32,
+) {
     assert_that!(points[0], eq([0.0, 0.0]));
     assert_that!(points[points.len() - 1], eq([1.0, 1.0]));
     assert!(
@@ -893,12 +898,11 @@ fn the_default_tone_curve_rises_from_black_to_white() {
             .all(|w| w[0][0] < w[1][0] && w[0][1] <= w[1][1])
     );
     // The spline through them rises too, and only reaches white at white.
-    let curve = color::spline(&points);
+    let curve = color::spline(points);
     let samples: Vec<f32> = (0..=1000).map(|i| curve(i as f32 / 1000.0)).collect();
     assert!(samples.windows(2).all(|w| w[1] >= w[0]));
     assert!(samples[..990].iter().all(|&v| v < 1.0));
-    // A mid-grey card, 0.18, is lifted to about 0.44, as Adobe renders it.
-    assert_that!(curve(0.18), near(0.44, 0.01));
+    assert_that!(curve(0.18), near(grey, 0.01));
 }
 
 #[test]

@@ -9,7 +9,7 @@ pub(crate) mod tests;
 
 pub(crate) use layout::{Layout, read_tiles};
 
-use crate::develop::DEFAULT_TONE_CURVE;
+use crate::develop::DNG_TONE_CURVE;
 use crate::develop::demosaic::Cfa;
 use crate::geometry::{self, Rect};
 use crate::raw::{Black, Raw};
@@ -213,7 +213,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     // A camera image whose profile has no tone curve is toned as Adobe's renderer tones
     // it; a linear DNG, usually rendered already, is left as it is.
-    let tone_curve = tone_curve.or_else(|| cfa.map(|_| DEFAULT_TONE_CURVE.to_vec()));
+    let tone_curve = tone_curve.or_else(|| cfa.map(|_| DNG_TONE_CURVE.to_vec()));
     // Held to 16 EV either way: a crafted value would otherwise overflow the gain.
     let ev = |tag| -> Result<f32> {
         Ok(match tiff.get(&ifd0, tag)?.as_deref() {

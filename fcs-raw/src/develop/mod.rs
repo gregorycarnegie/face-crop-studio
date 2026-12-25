@@ -12,14 +12,34 @@ use rayon::prelude::*;
 use std::ops::Range;
 use wide::{f32x8, f64x4, i32x8, u16x8};
 
-/// The tone curve for a camera image whose profile has none, fitted to Adobe's rendering
-/// rather than copied from it: an Adobe-profiled Canon DNG's untoned development against
-/// the preview Adobe embedded with default settings, in linear ProPhoto, each pixel's
-/// largest and smallest channels as pairs (the tone keeps hue), medians in 12 bins even in
-/// the square root, made to rise. It took that preview from 19.4 to 6.5 levels away on
-/// average (9.4 on a half held out of the fit). Above 0.45 the preview clipped, so the
-/// shoulder to (1, 1) is the spline's. shortcut: one scene; refit over more Adobe-converted
-/// DNGs, with the same method, as they turn up.
+/// The tone curve for a DNG's mosaic whose profile has none, fitted to Adobe's rendering
+/// rather than copied from it: 183 raw.pixls.us files, each of another camera, through Adobe
+/// DNG Converter 19.1, their untoned development against the preview it embedded. In linear
+/// ProPhoto, the largest and smallest channels of cells of 4x4 preview pixels, near grey and
+/// flat, as pairs (the tone keeps hue); medians in 12 bins even in the square root, every
+/// scene weighing the same. Scenes held out of the fit come 2.9 sRGB levels from Adobe's on
+/// average, against 13.4 with [`DEFAULT_TONE_CURVE`].
+pub(crate) const DNG_TONE_CURVE: [[f32; 2]; 14] = [
+    [0.0, 0.0],
+    [0.005_71, 0.001_75],
+    [0.020_33, 0.012_16],
+    [0.045_93, 0.056_41],
+    [0.084_99, 0.145_87],
+    [0.136_55, 0.281_04],
+    [0.206_14, 0.446_86],
+    [0.288_60, 0.597_07],
+    [0.378_76, 0.718_11],
+    [0.487_04, 0.818_22],
+    [0.615_94, 0.894_49],
+    [0.738_56, 0.938_69],
+    [0.921_14, 0.969_10],
+    [1.0, 1.0],
+];
+
+/// The tone curve for the camera makers' own formats, most of whose colour is fitted to the
+/// camera's preview through it. Cameras render brighter than Adobe: over 683 models this comes
+/// a median 7.8 levels from their previews and [`DNG_TONE_CURVE`] 8.4. Fitted the same way to
+/// one Canon scene; its shoulder above 0.45 is the spline's.
 pub(crate) const DEFAULT_TONE_CURVE: [[f32; 2]; 11] = [
     [0.0, 0.0],
     [0.003_18, 0.001_43],
