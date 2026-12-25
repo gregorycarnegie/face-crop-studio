@@ -1116,11 +1116,154 @@ fn a_jpeg_xl_tile_gives_back_its_integers() {
     expect_that!(jpeg_xl(&SMALL_JXL[..60], 4, 3, 3), err(anything()));
 }
 
+const RED_FIRST: [u32; 8] = [0, 1, 2, 1, 2, 1, 0, 1];
+const BLUE_FIRST: [u32; 8] = [2, 1, 0, 1, 0, 1, 2, 1];
+
+pub(crate) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    vec![(
+        "superccd-sr.dng",
+        superccd_dng(&RED_FIRST, 2, [2, 1, 13, 10], vec![]),
+    )]
+}
+
+/// A 16-bit SuperCCD DNG, 20x14 with an active area from (2, 1): red 300, green 200 and blue
+/// 100 over black 20 in the default crop (`x`, `y`, width, height in that area), 60000 around
+/// it. A second photodiode reads the same. `extra` replaces fields of the same tag.
+fn superccd_dng(pattern: &[u32; 8], cpp: u32, crop: [u32; 4], extra: Vec<Field>) -> Vec<u8> {
+    let (w, h) = (20u32, 14u32);
+    let [x, y, cw, ch] = crop;
+    let mut samples = Vec::new();
+    for (row, col) in (0..h).flat_map(|row| (0..w).map(move |col| (row, col))) {
+        // From the active area's corner; left of it and above it wraps round, outside the crop.
+        let (r, c) = (row.wrapping_sub(1), col.wrapping_sub(2));
+        let inside = (x..x + cw).contains(&c) && (y..y + ch).contains(&r);
+        let colour = pattern[(r % 2 * 4 + c % 4) as usize];
+        let v = if inside { 320 - 100 * colour } else { 60000 };
+        samples.extend(vec![v as u16; cpp as usize]);
+    }
+    let strip = pack(&samples, (w * cpp) as usize, 16, true);
+    let mut fields = image_fields(w, h, 16, UNCOMPRESSED, CFA, cpp);
+    fields.extend([
+        Field(ROWS_PER_STRIP, 4, vec![h]),
+        Field(CFA_REPEAT_PATTERN_DIM, 3, vec![2, 4]),
+        Field(CFA_PATTERN, 1, pattern.to_vec()),
+        Field(CFA_LAYOUT, 3, vec![2]),
+        Field(BLACK_LEVEL, 3, vec![20; cpp as usize]),
+        Field(WHITE_LEVEL, 3, vec![60000; cpp as usize]),
+        Field(ACTIVE_AREA, 4, vec![1, 2, h, w]),
+        Field(DEFAULT_CROP_ORIGIN, 4, vec![x, y]),
+        Field(DEFAULT_CROP_SIZE, 4, vec![cw, ch]),
+    ]);
+    fields.retain(|f| extra.iter().all(|e| e.0 != f.0));
+    fields.extend(extra);
+    build(fields, &[strip], false, true)
+}
+
+#[rstest]
+#[case::red_first(&RED_FIRST, 1, [2, 1, 12, 10])]
+#[case::blue_first(&BLUE_FIRST, 1, [2, 1, 12, 10])]
+#[case::from_the_other_row(&RED_FIRST, 1, [2, 2, 12, 10])]
+#[case::from_the_corner(&RED_FIRST, 1, [0, 0, 12, 10])]
+// An odd corner moves in a column, and the width to whole repeats of the filter.
+#[case::from_a_green_column(&RED_FIRST, 1, [1, 1, 15, 10])]
+#[case::two_photodiodes(&RED_FIRST, 2, [2, 1, 12, 10])]
+fn a_superccd_filter_is_turned_upright(
+    #[case] pattern: &[u32; 8],
+    #[case] cpp: u32,
+    #[case] crop: [u32; 4],
+) {
+    let raw = decode(&superccd_dng(pattern, cpp, crop, vec![])).unwrap();
+    // 12 columns by 10 rows, their pitch the diagonal of a site: 5 and 9 steps of 1.41.
+    assert_that!((raw.width, raw.height, raw.cpp), eq((7, 12, 3)));
+    assert_that!(
+        (raw.active_area, raw.crop),
+        eq(((0, 0, 7, 12), (0, 0, 7, 12)))
+    );
+    assert_that!(raw.cfa, none());
+    assert_that!(raw.white, each(eq(59980.0)));
+    assert_that!(raw.black.levels, each(eq(0.0)));
+    // Still a camera image: toned as one.
+    assert_that!(raw.tone_curve, some(eq(&DNG_TONE_CURVE.to_vec())));
+    let pixels = raw.data.as_chunks::<3>().0;
+    assert_that!(pixels[6 * 7 + 3], eq([300, 200, 100]));
+    // Nothing from outside the crop.
+    for (k, most) in [300, 200, 100].into_iter().enumerate() {
+        assert_that!(pixels.iter().map(|p| p[k]).max(), some(eq(most)));
+    }
+    raw.develop().unwrap();
+}
+
 #[test]
-fn a_non_rectangular_filter_layout_is_refused() {
-    let (bytes, _) = cfa_dng(12, true, vec![Field(CFA_LAYOUT, 3, vec![2])]);
+fn two_staggered_rows_are_enough() {
+    let raw = decode(&superccd_dng(&RED_FIRST, 1, [2, 1, 12, 2], vec![])).unwrap();
+    assert_that!((raw.width, raw.height), eq((7, 1)));
+}
+
+/// One plane's identity warp: 1, then six coefficients and a centre as doubles.
+const WARP: [u32; 17] = [
+    1,
+    0x3FF0_0000,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0x3FE0_0000,
+    0,
+    0x3FE0_0000,
+    0,
+];
+
+/// An opcode list's bytes, of one opcode and its parameters.
+fn one_opcode(id: u32, words: &[u32]) -> Vec<u32> {
+    let head = [1, id, 0x0103_0000, 0, 4 * words.len() as u32];
+    let bytes = head.iter().chain(words).flat_map(|w| w.to_be_bytes());
+    bytes.map(u32::from).collect()
+}
+
+#[rstest]
+#[case::other_layout(vec![Field(CFA_LAYOUT, 3, vec![3])], "SuperCCD")]
+#[case::other_pattern(vec![Field(CFA_PATTERN, 1, vec![1, 0, 1, 2, 1, 2, 1, 0])], "SuperCCD")]
+#[case::other_size(vec![Field(CFA_REPEAT_PATTERN_DIM, 3, vec![4, 2])], "SuperCCD")]
+#[case::vignetting(vec![Field(OPCODE_LISTS[1], 7, one_opcode(3, &[0; 14]))], "staggered")]
+#[case::warp(vec![Field(OPCODE_LISTS[2], 7, one_opcode(1, &WARP))], "staggered")]
+#[case::narrow(vec![Field(DEFAULT_CROP_SIZE, 4, vec![3, 10])], "too small")]
+#[case::low(vec![Field(DEFAULT_CROP_SIZE, 4, vec![12, 1])], "too small")]
+fn other_staggered_images_are_refused(#[case] changes: Vec<Field>, #[case] message: &str) {
+    let bytes = superccd_dng(&RED_FIRST, 1, [2, 1, 12, 10], changes);
     let err = decode(&bytes).unwrap_err();
-    assert_that!(err.to_string(), contains_substring("rectangular"));
+    assert_that!(err.to_string(), contains_substring(message));
+}
+
+#[gtest]
+fn a_less_sensitive_photodiode_sets_the_exposure() {
+    let (w, h) = (4u32, 2u32);
+    let strip = pack(&[16000, 1000].repeat(8), 8, 16, true);
+    let mut fields = image_fields(w, h, 16, UNCOMPRESSED, CFA, 2);
+    fields.extend([
+        Field(ROWS_PER_STRIP, 4, vec![h]),
+        Field(CFA_REPEAT_PATTERN_DIM, 3, vec![2, 2]),
+        Field(CFA_PATTERN, 1, vec![0, 1, 1, 2]),
+        Field(BASELINE_EXPOSURE, 10, vec![3, 1]),
+    ]);
+    let raw = decode(&build(fields, &[strip], false, true)).unwrap();
+    expect_that!((raw.cpp, raw.cfa), eq((1, Some(Cfa::bayer([0, 1, 1, 2])))));
+    expect_that!(raw.data, each(eq(16000)));
+    // No room above 16 bits' white, and four stops between the two.
+    expect_that!(raw.exposure, near(3.0 - 4.0, 1e-3));
+}
+
+#[gtest]
+fn two_samples_take_a_level_each() {
+    let two = || Some(vec![10.0, 20.0]);
+    expect_that!(per_sample(two(), 2, 1.0), ok(eq(&[10.0, 20.0, 20.0])));
+    expect_that!(per_sample(two(), 3, 1.0), err(anything()));
 }
 
 #[rstest]

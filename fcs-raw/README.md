@@ -27,8 +27,9 @@ DNG, colour-filter (Bayer and X-Trans) and linear (demosaiced) images:
   the shot's colour temperature, analog balance and camera calibration, forward matrices,
   the profile's hue/saturation maps, look table and tone curve, the as-shot neutral or
   white point, and the baseline exposure (highlights rolled off, not clipped, when it
-  lifts; set `raw.exposure` before developing to cap or ignore it).
-
+  lifts; set `raw.exposure` before developing to cap or ignore it);
+- Fujifilm's older sensors as Adobe's converter writes them: SuperCCD's staggered filter,
+  turned upright, and the two photodiodes a site of SuperCCD SR and EXR, joined into one;
 - opcodes: gain maps, map tables and polynomials, radial vignetting, bad-pixel fixes
   (list 1) and rectilinear warps (list 3).
 

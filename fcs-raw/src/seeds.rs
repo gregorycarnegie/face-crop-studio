@@ -36,6 +36,7 @@ fn all_seeds() -> Vec<(&'static str, Vec<u8>)> {
         crate::camera::minolta::tests::fuzz_seeds(),
         crate::camera::phaseone::tests::fuzz_seeds(),
         crate::rendered::tests::fuzz_seeds(),
+        crate::dng::tests::fuzz_seeds(),
         crate::camera::sigma::tests::fuzz_seeds(),
     ]
     .concat()
