@@ -4,7 +4,7 @@
 
 use crate::camera::{self, Image, Packing};
 use crate::develop::cmyg;
-use crate::{Raw, Result, geometry};
+use crate::{Error, Raw, Result, geometry};
 
 const SIGNATURE: &[u8] = b"HEAPCCDR";
 const RAW_DATA: u16 = 0x2005;
@@ -87,14 +87,14 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         let h = find(IMAGE_INFO).and_then(|d| le32(d, 4)).ok_or_else(bad)?;
         let w = (samples.len() * 4 / 5).checked_div(h).unwrap_or(0);
         if w == 0 || w.saturating_mul(h) > max_pixels {
-            return Err(format!("Canon CRW has unsupported size {w}x{h}").into());
+            return Err(Error::size("Canon CRW", w, h, max_pixels));
         }
         return uncompressed(samples, w, h, &previews);
     };
     let field = |k: usize| le16(sensor, 2 * k).ok_or_else(bad);
     let (w, h) = (field(1)?, field(2)?);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Canon CRW has unsupported size {w}x{h}").into());
+        return Err(Error::size("Canon CRW", w, h, max_pixels));
     }
     let low = has_low_bits(bytes);
     let coded = bytes
@@ -136,7 +136,9 @@ fn uncompressed(samples: &[u8], w: usize, h: usize, previews: &[&[u8]]) -> Resul
     const PATTERN: [u8; 16] = [5, 3, 4, 1, 3, 5, 1, 4, 5, 3, 1, 4, 3, 5, 4, 1];
     const BLACK: f32 = 34.0;
     if samples.len() != w * h * 10 / 8 {
-        return Err("Canon CRW without a decoder table is not supported yet".into());
+        return Err(Error::Unsupported(
+            "Canon CRW without a decoder table is not supported yet".into(),
+        ));
     }
     let data = camera::unpack_as(samples, w, h, 10, Packing::Msb16, w * 10 / 8, "Canon")?;
     let full = (0, 0, w as u32, h as u32);
@@ -151,7 +153,8 @@ fn uncompressed(samples: &[u8], w: usize, h: usize, previews: &[&[u8]]) -> Resul
         black: Some([BLACK; 4]),
         white: Some(1023.0),
     };
-    let image = cmyg::developed(image, &PATTERN, 2).ok_or("Canon CRW filter is not supported")?;
+    let image = cmyg::developed(image, &PATTERN, 2)
+        .ok_or_else(|| Error::Unsupported("Canon CRW filter is not supported".into()))?;
     Ok(camera::finish(image, previews, 1))
 }
 
@@ -193,7 +196,11 @@ fn decode_blocks(data: &[u8], w: usize, h: usize, table: usize) -> Result<Vec<u1
     let (first, rest) = match table {
         0 => (lookup(&DC0), lookup(&AC0)),
         1 => (lookup(&DC1), lookup(&AC1)),
-        t => return Err(format!("Canon CRW decoder table {t} is not supported yet").into()),
+        t => {
+            return Err(Error::Unsupported(format!(
+                "Canon CRW decoder table {t} is not supported yet"
+            )));
+        }
     };
     // Proved in camera/canon/crw_lines.rs.
     crate::camera::canon::crw_lines::blocks(data, w, h, &first, &rest)

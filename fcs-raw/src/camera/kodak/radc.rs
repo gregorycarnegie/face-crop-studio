@@ -237,7 +237,7 @@ pub(crate) fn decode(data: &[u8], width: usize, height: usize, rate: f64) -> Res
     let wide = (rate - 2.43).abs() < 0.005;
     radc_lines::samples(data, width, height, wide, &LUT, &CURVE).map_err(|f| {
         Error::from(match f {
-            Fault::Size => "Kodak RADC has an unsupported size",
+            Fault::Size => return Error::Unsupported("Kodak RADC has an unsupported size".into()),
             Fault::Corrupt => "Kodak RADC data is corrupt",
             Fault::Short => "Kodak RADC data ends early",
         })

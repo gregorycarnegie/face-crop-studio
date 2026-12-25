@@ -26,11 +26,11 @@
 //! to the alignment and the clamps, follows the SDK step for step. No oracle decodes GPR
 //! (LibRaw and rawler both refuse it), so the files were checked by eye.
 
-use crate::Result;
 use crate::bits::chains::one_pass;
 use crate::bits::cursor::Bits;
 use crate::codecs::vc5_lines::{self, Codebook, Fault};
 use crate::codecs::vc5_wavelet::Inverse;
+use crate::{Error, Result};
 use rayon::prelude::*;
 
 /// The DNG compression code of a VC-5 tile.
@@ -138,7 +138,7 @@ const TABLE17: [(u8, u32, u16, u8); 264] = [
 ];
 
 /// What a band fault means in a VC-5 tile.
-fn fault(f: Fault) -> crate::Error {
+fn fault(f: Fault) -> Error {
     match f {
         Fault::Short => "VC-5 tile ends early",
         Fault::Code => "VC-5 band holds a codeword outside its codebook",
@@ -290,7 +290,9 @@ impl Stream {
                 self.codeblock(bits, usize::from(t & 0xFF) << 16 | v, w, h)?
             }
             t if COMPONENT_TRANSFORMS.contains(&t) => {
-                return Err("VC-5 component transforms are not supported".into());
+                return Err(Error::Unsupported(
+                    "VC-5 component transforms are not supported".into(),
+                ));
             }
             // A section: its segments follow as they would outside it.
             t if t & LARGE_CHUNK != 0 => {}
@@ -300,7 +302,7 @@ impl Stream {
                 }
             }
             _ if optional => {}
-            t => return Err(format!("VC-5 tag {t} is not supported").into()),
+            t => return Err(Error::Unsupported(format!("VC-5 tag {t} is not supported"))),
         }
         Ok(())
     }
@@ -312,7 +314,9 @@ impl Stream {
         }
         let raw = (self.format, self.pattern, self.components) == (RAW_FORMAT, (2, 2), 1);
         if !raw || self.channels != CHANNELS {
-            return Err("VC-5 tile is not a four-channel Bayer image".into());
+            return Err(Error::Unsupported(
+                "VC-5 tile is not a four-channel Bayer image".into(),
+            ));
         }
         if (self.width, self.height) != (w, h) || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
             return Err(format!(
@@ -402,7 +406,9 @@ impl Stream {
         let descale = |level: usize| match self.prescale[level] {
             0 => Ok(false),
             2 => Ok(true),
-            p => Err(format!("VC-5 prescale {p} is not supported")),
+            p => Err(Error::Unsupported(format!(
+                "VC-5 prescale {p} is not supported"
+            ))),
         };
         // The channels invert apart, in parallel, up to the last level; the first (in order) to
         // fail says why.
@@ -413,7 +419,9 @@ impl Stream {
                 for level in (1..WAVELETS).rev() {
                     let out = (levels[level - 1].width, levels[level - 1].height);
                     let inverse = invert(&levels[level], out, descale(level)?)?;
-                    levels[level - 1].bands[0] = inverse.all().ok_or("VC-5 image is too large")?;
+                    levels[level - 1].bands[0] = inverse
+                        .all()
+                        .ok_or_else(|| Error::TooLarge("VC-5 image is too large".into()))?;
                 }
                 let [last, ..] = levels;
                 Ok(last)

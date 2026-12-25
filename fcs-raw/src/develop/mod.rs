@@ -1,4 +1,4 @@
-//! Developing a [`Raw`] into 8-bit sRGB: black and white levels, white balance, demosaic,
+//! Developing a [`Raw`] into 8-bit or 16-bit sRGB: black and white levels, white balance, demosaic,
 //! the default crop, camera to sRGB colour and the sRGB transfer curve.
 
 pub(crate) mod cmyg;
@@ -7,19 +7,39 @@ pub(crate) mod demosaic;
 pub(crate) mod fit;
 
 use crate::dng::opcodes;
-use crate::{Raw, Result};
+use crate::{Error, Raw, Result};
 use rayon::prelude::*;
 use std::ops::Range;
 use wide::{f32x8, f64x4, i32x8, u16x8};
 
-/// The tone curve for a camera image whose profile has none, fitted to Adobe's rendering
-/// rather than copied from it: an Adobe-profiled Canon DNG's untoned development against
-/// the preview Adobe embedded with default settings, in linear ProPhoto, each pixel's
-/// largest and smallest channels as pairs (the tone keeps hue), medians in 12 bins even in
-/// the square root, made to rise. It took that preview from 19.4 to 6.5 levels away on
-/// average (9.4 on a half held out of the fit). Above 0.45 the preview clipped, so the
-/// shoulder to (1, 1) is the spline's. shortcut: one scene; refit over more Adobe-converted
-/// DNGs, with the same method, as they turn up.
+/// The tone curve for a DNG's mosaic whose profile has none, fitted to Adobe's rendering
+/// rather than copied from it: 183 raw.pixls.us files, each of another camera, through Adobe
+/// DNG Converter 19.1, their untoned development against the preview it embedded. In linear
+/// ProPhoto, the largest and smallest channels of cells of 4x4 preview pixels, near grey and
+/// flat, as pairs (the tone keeps hue); medians in 12 bins even in the square root, every
+/// scene weighing the same. Scenes held out of the fit come 2.9 sRGB levels from Adobe's on
+/// average, against 13.4 with [`DEFAULT_TONE_CURVE`].
+pub(crate) const DNG_TONE_CURVE: [[f32; 2]; 14] = [
+    [0.0, 0.0],
+    [0.005_71, 0.001_75],
+    [0.020_33, 0.012_16],
+    [0.045_93, 0.056_41],
+    [0.084_99, 0.145_87],
+    [0.136_55, 0.281_04],
+    [0.206_14, 0.446_86],
+    [0.288_60, 0.597_07],
+    [0.378_76, 0.718_11],
+    [0.487_04, 0.818_22],
+    [0.615_94, 0.894_49],
+    [0.738_56, 0.938_69],
+    [0.921_14, 0.969_10],
+    [1.0, 1.0],
+];
+
+/// The tone curve for the camera makers' own formats, most of whose colour is fitted to the
+/// camera's preview through it. Cameras render brighter than Adobe: over 683 models this comes
+/// a median 7.8 levels from their previews and [`DNG_TONE_CURVE`] 8.4. Fitted the same way to
+/// one Canon scene; its shoulder above 0.45 is the spline's.
 pub(crate) const DEFAULT_TONE_CURVE: [[f32; 2]; 11] = [
     [0.0, 0.0],
     [0.003_18, 0.001_43],
@@ -45,19 +65,59 @@ pub struct Rgb8 {
     pub pixels: Vec<u8>,
 }
 
+/// A 16-bit sRGB image, interleaved RGB, row by row: [`Rgb8`] in finer steps, for editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgb16 {
+    /// Width in pixels.
+    pub width: usize,
+    /// Height in pixels.
+    pub height: usize,
+    /// `width * height * 3` samples, white at 65535.
+    pub pixels: Vec<u16>,
+}
+
 impl Raw {
     /// Develop into 8-bit sRGB, not yet oriented: apply [`Raw::orientation`] to display it.
     /// Rows go to rayon's pool, which an app developing many images at once shares.
     pub fn develop(&self) -> Result<Rgb8> {
+        let curve: &[u8; color::CURVE_SIZE] = &color::SRGB_CURVE;
+        let top = f32x8::splat((color::CURVE_SIZE - 1) as f32);
+        let (width, height, pixels) = self.render(|v| {
+            // NaN becomes 0 or stays itself, and either looks up entry 0.
+            let v = v.fast_max(f32x8::ZERO).fast_min(f32x8::ONE);
+            let at = (v * top + f32x8::splat(0.5)).fast_trunc_int();
+            at.to_array()
+                .map(|at| curve[at as usize % color::CURVE_SIZE])
+        })?;
+        Ok(Rgb8 {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// [`Raw::develop`] into 16-bit sRGB: the same picture and transfer curve, in finer steps.
+    pub fn develop16(&self) -> Result<Rgb16> {
+        let curve = &color::SRGB_CURVE_16;
+        let (width, height, pixels) =
+            self.render(|v| v.to_array().map(|v| color::srgb16(curve, v)))?;
+        Ok(Rgb16 {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// The developed picture's width, height and samples, each made by `level` from linear sRGB
+    /// eight at a time.
+    fn render<T: Copy + Default + Send>(
+        &self,
+        level: impl Fn(f32x8) -> [T; 8] + Sync,
+    ) -> Result<(usize, usize, Vec<T>)> {
+        self.check()?;
         let (ax, ay, aw, ah) = self.active_area;
         let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
         let cpp = self.cpp;
-        if self.data.len() < self.width * self.height * cpp
-            || ax + aw > self.width
-            || ay + ah > self.height
-        {
-            return Err("RAW image is smaller than its active area".into());
-        }
         let lift = self.exposure.exp2();
         let mul = balance(self.neutral);
         // Sample `s` of each pixel at columns `xs` of the active area's row `y`, linear, balanced
@@ -165,16 +225,11 @@ impl Raw {
         let to_prophoto = color::prophoto_from_srgb();
         let into = color::mul(&to_prophoto, &to_srgb);
         let back = color::inverse(&to_prophoto).unwrap_or(color::IDENTITY);
-        let curve: &[u8; color::CURVE_SIZE] = &color::SRGB_CURVE;
-        let top = (color::CURVE_SIZE - 1) as f32;
         let (cx, cy, cw, ch) = self.crop;
         let (cx, cy, cw, ch) = (cx as usize, cy as usize, cw as usize, ch as usize);
-        if cx + cw > aw || cy + ch > ah {
-            return Err("RAW default crop leaves the active area".into());
-        }
-        let mut pixels = vec![0u8; cw * ch * 3];
+        let mut pixels = vec![T::default(); cw * ch * 3];
         // A row's colour: from its red, green and blue to sRGB.
-        let encode = |planes: [&[f32]; 3], out: &mut [u8]| {
+        let encode = |planes: [&[f32]; 3], out: &mut [T]| {
             let [r, g, b] = planes.map(|p| p.as_chunks::<8>());
             let (outs8, outs_rest) = out.as_chunks_mut::<24>();
             // Eight pixels at a time, lane for lane the arithmetic below.
@@ -184,15 +239,9 @@ impl Raw {
                     Some(lattice) => color::apply8(&back, lattice.apply8(color::apply8(&into, v))),
                     None => color::apply8(&to_srgb, v),
                 };
-                // NaN becomes 0 or stays itself, and either looks up entry 0.
-                let at = rgb.map(|v| {
-                    let v = v.fast_max(f32x8::ZERO).fast_min(f32x8::ONE);
-                    (v * f32x8::splat(top) + f32x8::splat(0.5))
-                        .fast_trunc_int()
-                        .to_array()
-                });
+                let rgb = rgb.map(&level);
                 for (l, o) in o.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    *o = std::array::from_fn(|k| curve[at[k][l] as usize % color::CURVE_SIZE]);
+                    *o = std::array::from_fn(|k| rgb[k][l]);
                 }
             }
             for (x, o) in outs_rest.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -201,9 +250,7 @@ impl Raw {
                     Some(lattice) => color::apply(&back, lattice.apply(color::apply(&into, px))),
                     None => color::apply(&to_srgb, px),
                 };
-                for (o, v) in o.iter_mut().zip(rgb) {
-                    *o = curve[(v.clamp(0.0, 1.0) * top + 0.5) as usize];
-                }
+                *o = rgb.map(|v| level(f32x8::splat(v))[0]);
             }
         };
         let bands = pixels.par_chunks_mut((cw * 3 * BAND).max(1)).enumerate();
@@ -217,11 +264,7 @@ impl Raw {
                     }
                 },
             );
-            return Ok(Rgb8 {
-                width: cw,
-                height: ch,
-                pixels,
-            });
+            return Ok((cw, ch, pixels));
         };
         // A warp reads anywhere in the image, but tiles of its rows only near one another: each
         // has made just the part of the image it reads. One that reads too much for that needs
@@ -229,7 +272,7 @@ impl Raw {
         let make_whole = || -> Result<Vec<f32>> {
             // The warp counts samples in 32 bits.
             if i32::try_from(aw * 3 * ah).is_err() {
-                return Err("RAW image is too large to warp".into());
+                return Err(Error::TooLarge("RAW image is too large to warp".into()));
             }
             let mut whole = vec![0.0f32; aw * 3 * ah];
             whole
@@ -242,7 +285,7 @@ impl Raw {
                 });
             Ok(whole)
         };
-        let develop = |whole: Option<Vec<f32>>, pixels: &mut [u8]| {
+        let develop = |whole: Option<Vec<f32>>, pixels: &mut [T]| {
             pixels
                 .par_chunks_mut((cw * 3 * BAND).max(1))
                 .enumerate()
@@ -314,11 +357,7 @@ impl Raw {
         {
             develop(Some(make_whole()?), &mut pixels);
         }
-        Ok(Rgb8 {
-            width: cw,
-            height: ch,
-            pixels,
-        })
+        Ok((cw, ch, pixels))
     }
 }
 
@@ -625,10 +664,129 @@ mod tests {
     #[case::crop_past_the_right(|r: &mut Raw| r.crop = (1, 0, 4, 1), false)]
     #[case::crop_past_the_bottom(|r: &mut Raw| r.crop = (0, 1, 1, 3), false)]
     #[case::crop_inside(|r: &mut Raw| r.crop = (1, 1, 2, 1), true)]
+    // Where a usize is 32 bits, these ends wrap round to 1.
+    #[case::area_across_past_counting(|r: &mut Raw| r.active_area = (u32::MAX, 0, 2, 3), false)]
+    #[case::area_down_past_counting(|r: &mut Raw| r.active_area = (0, u32::MAX, 4, 2), false)]
+    #[case::crop_across_past_counting(|r: &mut Raw| r.crop = (u32::MAX, 0, 2, 3), false)]
+    #[case::crop_down_past_counting(|r: &mut Raw| r.crop = (0, u32::MAX, 4, 2), false)]
     fn areas_and_crops_must_fit(#[case] change: fn(&mut Raw), #[case] fits: bool) {
         let mut r = raw(1, None, vec![0; 12], 4, 3);
         change(&mut r);
         assert_that!(r.develop().is_ok(), eq(fits));
+    }
+
+    #[test]
+    fn eight_bit_levels_are_the_nearest_entry_of_the_curve() {
+        // A white as long as the table: each sample is an entry's own linear level.
+        let samples: Vec<u16> = (0..color::CURVE_SIZE as u16).collect();
+        let mut r = raw(1, None, samples, color::CURVE_SIZE, 1);
+        r.white = [(color::CURVE_SIZE - 1) as f32; 3];
+        let green: Vec<u8> = r
+            .develop()
+            .unwrap()
+            .pixels
+            .chunks(3)
+            .map(|p| p[1])
+            .collect();
+        assert!(green == color::SRGB_CURVE[..]);
+    }
+
+    #[gtest]
+    fn sixteen_bits_tell_apart_what_eight_cannot() {
+        // One row of eight at a time and one left over.
+        let r = raw(1, None, vec![0, 500, 501, 1000, 0, 0, 0, 0, 501], 9, 1);
+        let (coarse, fine) = (r.develop().unwrap(), r.develop16().unwrap());
+        expect_that!((fine.width, fine.height), eq((9, 1)));
+        expect_that!(coarse.pixels[3], eq(coarse.pixels[6]));
+        // Linear 0.5 encodes to 0.735357 of full scale, 0.501 to 0.736022.
+        let red: Vec<u16> = fine.pixels.iter().copied().step_by(3).collect();
+        expect_that!(red, eq(&[0, 48192, 48235, 65535, 0, 0, 0, 0, 48235]));
+    }
+
+    #[rstest]
+    #[case::linear(3, None, |_: &mut Raw| ())]
+    #[case::bayer(1, Some([0, 1, 1, 2]), |_: &mut Raw| ())]
+    #[case::toned(1, Some([0, 1, 1, 2]), |r: &mut Raw| r.tone_curve = Some(DEFAULT_TONE_CURVE.to_vec()))]
+    #[case::warped(1, Some([0, 1, 1, 2]), |r: &mut Raw| r.warp = warp(1))]
+    fn both_depths_give_the_same_picture(
+        #[case] cpp: usize,
+        #[case] cfa: Option<[u8; 4]>,
+        #[case] change: fn(&mut Raw),
+    ) {
+        let data = (0..19 * 13 * cpp).map(|i| (i * 37 % 1000) as u16).collect();
+        let mut r = raw(cpp, cfa, data, 19, 13);
+        r.neutral = [0.5, 1.0, 0.75];
+        change(&mut r);
+        let (coarse, fine) = (r.develop().unwrap(), r.develop16().unwrap());
+        assert_that!((fine.width, fine.height), eq((coarse.width, coarse.height)));
+        assert_that!(fine.pixels.len(), eq(coarse.pixels.len()));
+        for (c, f) in coarse.pixels.iter().zip(&fine.pixels) {
+            // Half an 8-bit level is the rounding; the 8-bit curve's table adds a little.
+            assert_that!((f32::from(*c) - f32::from(*f) / 257.0).abs(), lt(0.6));
+        }
+    }
+
+    #[rstest]
+    #[case::one_sample(1)]
+    #[case::three_samples(3)]
+    fn default_black_is_zero(#[case] cpp: usize) {
+        let mut r = raw(cpp, None, vec![500; 12 * cpp], 4, 3);
+        let zero = r.develop().unwrap();
+        r.black = Black::default();
+        assert_that!(r.develop().unwrap(), eq(&zero));
+    }
+
+    fn map(divisions: [usize; 3], entries: usize) -> Option<crate::HueSatMap> {
+        Some(crate::HueSatMap {
+            divisions,
+            srgb_value: false,
+            entries: vec![[0.0, 1.0, 1.0]; entries],
+        })
+    }
+
+    fn warp(planes: usize) -> Option<crate::Warp> {
+        Some(crate::Warp {
+            planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; planes],
+            centre: [0.5; 2],
+        })
+    }
+
+    #[rstest]
+    #[case::no_samples_a_pixel(|r: &mut Raw| r.cpp = 0, "samples per pixel")]
+    #[case::two_samples_a_pixel(|r: &mut Raw| r.cpp = 2, "samples per pixel")]
+    #[case::four_samples_a_pixel(|r: &mut Raw| r.cpp = 4, "samples per pixel")]
+    // Its size times three wraps round to 0.
+    #[case::size_past_counting(|r: &mut Raw| (r.width, r.height) = (1 << (usize::BITS - 1), 2), "too few samples")]
+    #[case::no_black_rows(|r: &mut Raw| r.black.repeat = (0, 1), "black levels")]
+    #[case::no_black_columns(|r: &mut Raw| r.black.repeat = (1, 0), "black levels")]
+    #[case::black_levels_short(|r: &mut Raw| { r.black.levels.pop(); }, "black levels")]
+    #[case::black_pattern_past_counting(|r: &mut Raw| r.black.repeat = (1 << (usize::BITS - 1), 2), "black levels")]
+    #[case::map_without_hues(|r: &mut Raw| r.hue_sat_map = map([0, 2, 1], 2), "colour map")]
+    #[case::map_of_one_saturation(|r: &mut Raw| r.hue_sat_map = map([1, 1, 1], 2), "colour map")]
+    #[case::map_without_values(|r: &mut Raw| r.hue_sat_map = map([1, 2, 0], 2), "colour map")]
+    #[case::map_entries_short(|r: &mut Raw| r.hue_sat_map = map([2, 2, 2], 7), "colour map")]
+    #[case::map_past_counting(|r: &mut Raw| r.hue_sat_map = map([1 << (usize::BITS - 1), 2, 1], 2), "colour map")]
+    #[case::look_entries_short(|r: &mut Raw| r.look_table = map([2, 2, 2], 7), "colour map")]
+    #[case::tone_curve_empty(|r: &mut Raw| r.tone_curve = Some(vec![]), "tone curve")]
+    #[case::tone_curve_of_a_point(|r: &mut Raw| r.tone_curve = Some(vec![[0.0; 2]]), "tone curve")]
+    #[case::warp_without_planes(|r: &mut Raw| r.warp = warp(0), "lens correction")]
+    fn parts_that_disagree_are_refused(#[case] change: fn(&mut Raw), #[case] why: &str) {
+        let mut r = raw(3, None, vec![500; 36], 4, 3);
+        change(&mut r);
+        let error = r.develop().unwrap_err();
+        assert_that!(error, eq(&Error::Inconsistent(error.to_string())));
+        assert_that!(error.to_string(), contains_substring(why));
+    }
+
+    #[rstest]
+    #[case::the_smallest_map(|r: &mut Raw| r.hue_sat_map = map([1, 2, 1], 2))]
+    #[case::the_smallest_look(|r: &mut Raw| r.look_table = map([1, 2, 1], 2))]
+    #[case::the_shortest_tone_curve(|r: &mut Raw| r.tone_curve = Some(vec![[0.0; 2], [1.0; 2]]))]
+    #[case::one_warp_plane(|r: &mut Raw| r.warp = warp(1))]
+    fn the_least_of_each_part_develops(#[case] change: fn(&mut Raw)) {
+        let mut r = raw(3, None, vec![500; 36], 4, 3);
+        change(&mut r);
+        assert_that!(r.develop(), ok(anything()));
     }
 
     #[gtest]

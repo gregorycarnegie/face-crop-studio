@@ -42,7 +42,7 @@ use crate::Black;
 use crate::camera::{self, Image};
 use crate::develop::DEFAULT_TONE_CURVE;
 use crate::develop::color::{self, Matrix};
-use crate::{Raw, Result};
+use crate::{Error, Raw, Result};
 use lines::{Codes, Fault};
 use rayon::prelude::*;
 
@@ -123,7 +123,7 @@ fn image_type(section: &[u8]) -> Option<u32> {
 }
 
 /// What a line fault means in an X3F file.
-fn fault(f: Fault) -> crate::Error {
+fn fault(f: Fault) -> Error {
     match f {
         Fault::Short => "X3F image data ends early",
         Fault::Code => "X3F image holds a code outside its Huffman table",
@@ -221,7 +221,7 @@ struct Layers {
 
 fn size_ok(w: usize, h: usize, max_pixels: usize) -> Result<()> {
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("X3F has unsupported size {w}x{h}").into());
+        return Err(Error::size("X3F", w, h, max_pixels));
     }
     Ok(())
 }
@@ -267,7 +267,9 @@ fn decode_true(
     };
     let split = quattro && planes[0].1 == rows / 2;
     if quattro && !split && planes[0].1 != rows {
-        return Err("X3F Quattro layout is not supported".into());
+        return Err(Error::Unsupported(
+            "X3F Quattro layout is not supported".into(),
+        ));
     }
     if split {
         let ((w, h), (tw, th)) = (planes[0], planes[2]);
@@ -408,7 +410,11 @@ impl Camf {
                 let coded = data.get(32..).ok_or_else(bad)?;
                 lines::camf_bytes(&codes, coded, v[1] as i32, size).map_err(fault)?
             }
-            k => return Err(format!("X3F CAMF type {k} is not supported").into()),
+            k => {
+                return Err(Error::Unsupported(format!(
+                    "X3F CAMF type {k} is not supported"
+                )));
+            }
         };
         let mut entries = Vec::new();
         let mut at = 0;

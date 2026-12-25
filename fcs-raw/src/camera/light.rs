@@ -18,7 +18,7 @@
 //! guess's sky supports it but does not establish it.
 
 use crate::camera::{self, Image, Packing};
-use crate::{Raw, Result};
+use crate::{Error, Raw, Result};
 
 const MAGIC: &[u8] = b"LELR";
 
@@ -108,10 +108,12 @@ fn module(
     let (w, h) = (field(size, 1)?, field(size, 2)?);
     let (format, stride, offset) = (field(sensor, 3)?, field(sensor, 4)?, field(sensor, 5)?);
     if format != 7 {
-        return Err(format!("Light LRI sensor format {format} is not supported").into());
+        return Err(Error::Unsupported(format!(
+            "Light LRI sensor format {format} is not supported"
+        )));
     }
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Light LRI module has unsupported size {w}x{h}").into());
+        return Err(Error::size("Light LRI module", w, h, max_pixels));
     }
     let data = block
         .get(offset..)

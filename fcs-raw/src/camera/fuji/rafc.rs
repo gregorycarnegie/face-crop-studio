@@ -83,7 +83,9 @@ pub(crate) fn decode(
         return Err(corrupt("compression sensor type disagrees with CFA"));
     }
     if !matches!(bits, 12 | 14 | 16) {
-        return Err(format!("Fujifilm compressed RAF at {bits} bits is not supported").into());
+        return Err(Error::Unsupported(format!(
+            "Fujifilm compressed RAF at {bits} bits is not supported"
+        )));
     }
     let count = h
         .get(13)
@@ -104,7 +106,7 @@ pub(crate) fn decode(
     }
     let n = width
         .checked_mul(height)
-        .ok_or_else(|| corrupt("image too large"))?;
+        .ok_or_else(|| Error::TooLarge("Fujifilm compressed RAF: image too large".into()))?;
     let table_end = 16 + count * 4;
     let mut offset = table_end.div_ceil(16) * 16;
     let quantizer_start = offset;

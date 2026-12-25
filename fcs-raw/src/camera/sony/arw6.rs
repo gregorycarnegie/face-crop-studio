@@ -44,7 +44,7 @@ fn corrupt(why: &str) -> Error {
 }
 
 fn unsupported(why: &str) -> Error {
-    Error::from(format!("ARW6 {why}"))
+    Error::Unsupported(format!("ARW6 {why}"))
 }
 
 fn u16_be(b: &[u8], at: usize) -> Option<usize> {
@@ -127,10 +127,10 @@ pub(crate) fn parse_tile_table(
         let a = w
             .checked_mul(h)
             .filter(|&a| a <= MAX_SAMPLES)
-            .ok_or(Error::from("ARW6 tile too large"))?;
+            .ok_or_else(|| Error::TooLarge("ARW6 tile too large".into()))?;
         area = area
             .checked_add(a)
-            .ok_or(Error::from("ARW6 tiles too large"))?;
+            .ok_or_else(|| Error::TooLarge("ARW6 tiles too large".into()))?;
         tiles.push(TileEntry {
             offset,
             x,

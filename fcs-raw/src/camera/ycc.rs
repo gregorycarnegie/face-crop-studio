@@ -1,9 +1,9 @@
 //! Raws stored as chroma-subsampled YCbCr: Canon's sRAW and mRAW, Sony's M and S sizes.
 
-use crate::Result;
 use crate::codecs::jpeg::{self, lossless_frame};
 use crate::dng::Layout;
 use crate::tiff::Tiff;
+use crate::{Error, Result};
 use rayon::prelude::*;
 
 /// Canon's sRAW chroma is stored at about a quarter to the full scale of JPEG's, by camera
@@ -67,7 +67,11 @@ pub(crate) fn ycc_tiles(
         {
             luma
         }
-        _ => return Err("YCbCr RAW tile is not subsampled lossless JPEG".into()),
+        _ => {
+            return Err(Error::Unsupported(
+                "YCbCr RAW tile is not subsampled lossless JPEG".into(),
+            ));
+        }
     };
     let (n, sv) = (luma + 2, luma / 2);
     let (tw, th) = (layout.tile_w / 2, layout.tile_h / sv); // in MCUs

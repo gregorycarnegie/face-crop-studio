@@ -11,7 +11,7 @@ use crate::camera::{self, Image};
 use crate::develop::DEFAULT_TONE_CURVE;
 use crate::develop::fit;
 use crate::tiff::Tiff;
-use crate::{Cfa, Raw, Result};
+use crate::{Cfa, Error, Raw, Result};
 use rayon::prelude::*;
 
 const CANON_UUID: [u8; 16] = [
@@ -110,7 +110,11 @@ fn header(cmp1: &[u8]) -> Result<Header> {
     let v2 = match be16(cmp1, 4).ok_or(short)? {
         0x100 => false,
         0x200 => true,
-        v => return Err(format!("CR3 codec version {v:#x} is not supported").into()),
+        v => {
+            return Err(Error::Unsupported(format!(
+                "CR3 codec version {v:#x} is not supported"
+            )));
+        }
     };
     let field = |at| be32(cmp1, at).map(|v| v as usize).ok_or(short);
     let (width, height, tile_width, tile_height) = (field(8)?, field(12)?, field(16)?, field(20)?);
@@ -123,10 +127,9 @@ fn header(cmp1: &[u8]) -> Result<Header> {
     let levels = usize::from(kind & 15);
     if bits != 14 || planes >> 4 != 4 || kind >> 4 != 0 || extended != 0 || !matches!(levels, 0 | 3)
     {
-        return Err(format!(
+        return Err(Error::Unsupported(format!(
             "CR3 coding ({bits} bits, planes {planes:#x}, type {kind:#x}) is not supported"
-        )
-        .into());
+        )));
     }
     if tile_height != height
         || tile_width == 0
@@ -197,7 +200,9 @@ fn tiles<'a>(sample: &'a [u8], h: &Header) -> Result<Vec<Tile<'a>>> {
             }
             0xff02 | 0xff12 => {
                 if head.get(8).ok_or(bad)? & 0b110 != 0 {
-                    return Err("CR3 rounded-bits planes are not supported".into());
+                    return Err(Error::Unsupported(
+                        "CR3 rounded-bits planes are not supported".into(),
+                    ));
                 }
                 layout.last_mut().ok_or(bad)?.1.push(Vec::new());
             }
@@ -205,7 +210,9 @@ fn tiles<'a>(sample: &'a [u8], h: &Header) -> Result<Vec<Tile<'a>>> {
                 let (q, qbase, qmult, tail) = if marker == 0xff03 {
                     let packed = be32(head, 8).ok_or(bad)?;
                     if packed >> 27 & 1 != 0 {
-                        return Err("CR3 partial subbands are not supported".into());
+                        return Err(Error::Unsupported(
+                            "CR3 partial subbands are not supported".into(),
+                        ));
                     }
                     (packed >> 19 & 0xff, 0, 0, (packed & 0x7ffff) as usize)
                 } else {
@@ -321,7 +328,7 @@ fn step(q: u32) -> i32 {
 fn qp_map(data: &[u8], w: usize, h: usize) -> Result<(Vec<i32>, usize, usize)> {
     let (qw, qh) = (w.div_ceil(8), h.div_ceil(2));
     let (mut map, overran) = crate::camera::canon::cr3_lines::qp_values(data, qw, qh)
-        .ok_or("CR3 QP map is too large")?;
+        .ok_or_else(|| Error::TooLarge("CR3 QP map is too large".into()))?;
     if overran {
         return Err("CR3 QP table is truncated".into());
     }
@@ -529,7 +536,10 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         .ok_or("CR3 has no CRX image track")?;
     let h = h?;
     if h.width * h.height > max_pixels {
-        return Err(format!("CR3 image of {}x{} is too large", h.width, h.height).into());
+        return Err(Error::TooLarge(format!(
+            "CR3 image of {}x{} is too large",
+            h.width, h.height
+        )));
     }
     let tiles = tiles(sample, &h)?;
     let mut data = vec![0u16; h.width * h.height];

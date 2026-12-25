@@ -5,13 +5,13 @@
 
 mod lines;
 
-use crate::Result;
 use crate::bits::chains::{PIECE, one_pass};
 use crate::bits::msb::Bits;
 use crate::bits::rows::area;
 use crate::camera::{self, Packing, four};
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 use lines::{Lengths, olympus_codes, olympus_line, olympus_lines};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -37,8 +37,10 @@ pub(crate) fn decode(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     let stream = PREAMBLES
         .iter()
         .find_map(|p| data.strip_prefix(*p))
-        .ok_or("this Olympus RAW compression is not supported yet")?;
-    if area(w, h).ok_or("Olympus RAW is too large")? == 0 {
+        .ok_or_else(|| {
+            Error::Unsupported("this Olympus RAW compression is not supported yet".into())
+        })?;
+    if area(w, h).ok_or_else(|| Error::TooLarge("Olympus RAW is too large".into()))? == 0 {
         return Ok(Vec::new());
     }
     if !one_pass()

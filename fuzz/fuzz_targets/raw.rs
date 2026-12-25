@@ -25,7 +25,7 @@ fuzz_target!(init: {
             assert!(raw.data == want.data, "samples differ from one pass's");
             let _ = raw.develop();
         }
-        (Err(want), Err(e)) => assert_eq!(e.to_string(), want.to_string()),
+        (Err(want), Err(e)) => assert_eq!(e, want),
         (want, got) => panic!("one pass: {:?}, in pieces: {:?}", want.err(), got.err()),
     }
 });

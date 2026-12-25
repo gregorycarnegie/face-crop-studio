@@ -4,6 +4,7 @@ use crate::develop::color::HueSatMap;
 use crate::develop::demosaic::Cfa;
 use crate::dng::opcodes::Warp;
 use crate::geometry::Rect;
+use crate::{Error, Result};
 
 /// Refuse absurd dimensions before allocating: the largest pixel-shift cameras are ~400 MP.
 pub const MAX_PIXELS: usize = 600_000_000;
@@ -56,8 +57,79 @@ pub struct Raw {
     pub partial: bool,
 }
 
+impl Raw {
+    /// Refuses parts that disagree, which the decoders never make but a caller can, as every
+    /// field is public: developing them would panic or never end.
+    pub(crate) fn check(&self) -> Result<()> {
+        let holds = |len: usize, sides: &[usize]| {
+            let need = sides
+                .iter()
+                .try_fold(1usize, |n, &side| n.checked_mul(side));
+            need.is_some_and(|n| n <= len)
+        };
+        if !matches!(self.cpp, 1 | 3) {
+            return Err(Error::Inconsistent(
+                "RAW image has neither one nor three samples per pixel".into(),
+            ));
+        }
+        if !holds(self.data.len(), &[self.width, self.height, self.cpp]) {
+            return Err(Error::Inconsistent(
+                "RAW image has too few samples for its size".into(),
+            ));
+        }
+        // In 64 bits: a corner and a size can pass 32 together.
+        let inside = |(x, y, w, h): Rect, width: u64, height: u64| {
+            u64::from(x) + u64::from(w) <= width && u64::from(y) + u64::from(h) <= height
+        };
+        if !inside(self.active_area, self.width as u64, self.height as u64) {
+            return Err(Error::Inconsistent(
+                "RAW image is smaller than its active area".into(),
+            ));
+        }
+        let (_, _, width, height) = self.active_area;
+        if !inside(self.crop, width.into(), height.into()) {
+            return Err(Error::Inconsistent(
+                "RAW default crop leaves the active area".into(),
+            ));
+        }
+        let (rows, cols) = self.black.repeat;
+        if rows == 0 || cols == 0 || !holds(self.black.levels.len(), &[rows, cols, self.cpp]) {
+            return Err(Error::Inconsistent(
+                "RAW black levels do not fill their pattern".into(),
+            ));
+        }
+        for map in [&self.hue_sat_map, &self.look_table].into_iter().flatten() {
+            let [hue, saturation, value] = map.divisions;
+            if hue < 1 || saturation < 2 || value < 1 || !holds(map.entries.len(), &map.divisions) {
+                return Err(Error::Inconsistent(
+                    "RAW colour map does not fill its divisions".into(),
+                ));
+            }
+        }
+        if self
+            .tone_curve
+            .as_ref()
+            .is_some_and(|curve| curve.len() < 2)
+        {
+            return Err(Error::Inconsistent(
+                "RAW tone curve has fewer than two points".into(),
+            ));
+        }
+        if self
+            .warp
+            .as_ref()
+            .is_some_and(|warp| warp.planes.is_empty())
+        {
+            return Err(Error::Inconsistent(
+                "RAW lens correction has no coefficients".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Black levels: a repeating pattern plus per-row and per-column deltas.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Black {
     /// The pattern's rows and columns (BlackLevelRepeatDim).
     pub repeat: (usize, usize),
@@ -69,9 +141,22 @@ pub struct Black {
     pub cols: Vec<f32>,
 }
 
+impl Default for Black {
+    /// Black at zero, for one sample a pixel or three.
+    fn default() -> Self {
+        Black {
+            repeat: (1, 1),
+            levels: vec![0.0; 3],
+            rows: Vec::new(),
+            cols: Vec::new(),
+        }
+    }
+}
+
 impl Black {
     /// The black level of sample `s` at active-area row `row`, column `col`.
-    pub fn at(&self, row: usize, col: usize, s: usize, cpp: usize) -> f32 {
+    /// Not public: it trusts the pattern to be filled, which [`Raw::check`] sees to.
+    pub(crate) fn at(&self, row: usize, col: usize, s: usize, cpp: usize) -> f32 {
         self.base(row, col, s, cpp) + self.cols.get(col).copied().unwrap_or(0.0)
     }
 

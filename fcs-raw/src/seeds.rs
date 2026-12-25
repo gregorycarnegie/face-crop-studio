@@ -13,6 +13,17 @@ fn write_fuzz_seeds() {
     }
 }
 
+#[test]
+fn every_format_over_the_limit_is_too_large() {
+    for (name, bytes) in all_seeds() {
+        let got = crate::decode_within(&bytes, 1).map(|raw| (raw.width, raw.height));
+        assert!(
+            matches!(got, Err(crate::Error::TooLarge(_))),
+            "{name}: {got:?}"
+        );
+    }
+}
+
 fn all_seeds() -> Vec<(&'static str, Vec<u8>)> {
     [
         crate::dng::tests::seed_files(),
@@ -25,6 +36,7 @@ fn all_seeds() -> Vec<(&'static str, Vec<u8>)> {
         crate::camera::minolta::tests::fuzz_seeds(),
         crate::camera::phaseone::tests::fuzz_seeds(),
         crate::rendered::tests::fuzz_seeds(),
+        crate::dng::tests::fuzz_seeds(),
         crate::camera::sigma::tests::fuzz_seeds(),
     ]
     .concat()

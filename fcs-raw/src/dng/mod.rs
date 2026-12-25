@@ -4,18 +4,19 @@
 mod colour;
 mod layout;
 pub(crate) mod opcodes;
+mod superccd;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub(crate) use layout::{Layout, read_tiles};
 
-use crate::Result;
-use crate::develop::DEFAULT_TONE_CURVE;
+use crate::develop::DNG_TONE_CURVE;
 use crate::develop::demosaic::Cfa;
 use crate::geometry::{self, Rect};
 use crate::raw::{Black, Raw};
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
+use crate::{Error, Result};
 use colour::{colour, look_and_tone};
 use rayon::prelude::*;
 
@@ -44,23 +45,25 @@ pub(crate) fn is_dng(bytes: &[u8]) -> bool {
 
 /// Decode a DNG's full-resolution image, refusing images over `max_pixels`.
 pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
-    let tiff = Tiff::new(bytes).ok_or("not a TIFF-based file")?;
+    let tiff =
+        Tiff::new(bytes).ok_or_else(|| Error::Unrecognized("not a TIFF-based file".into()))?;
     let ifd0 = tiff.ifd(tiff.first_ifd)?;
     if !ifd0.has(DNG_VERSION) {
-        return Err("not a DNG: the file has no DNGVersion tag".into());
+        return Err(Error::Unrecognized(
+            "not a DNG: the file has no DNGVersion tag".into(),
+        ));
     }
     let raw = main_image(&tiff, &ifd0)?.ok_or("DNG has no full-resolution image")?;
     let [list1, list2, list3] = opcode_lists(&tiff, &raw)?;
 
     let photometric = tiff.uint(&raw, PHOTOMETRIC)?;
-    let cpp = tiff.uint_or(&raw, SAMPLES_PER_PIXEL, 1)? as usize;
+    let mut cpp = tiff.uint_or(&raw, SAMPLES_PER_PIXEL, 1)? as usize;
     match (photometric, cpp) {
-        (CFA, 1) | (LINEAR_RAW, 1 | 3) => {}
+        (CFA, 1 | 2) | (LINEAR_RAW, 1 | 3) => {}
         _ => {
-            return Err(format!(
+            return Err(Error::Unsupported(format!(
                 "DNG of photometric {photometric} with {cpp} samples per pixel is not supported"
-            )
-            .into());
+            )));
         }
     }
     let bits = tiff.uint_or(&raw, BITS_PER_SAMPLE, 1)?;
@@ -69,23 +72,31 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         (3, 16 | 24 | 32) => match tiff.uint_or(&raw, PREDICTOR, 1)? {
             p @ 1 => Some(p),
             p if FLOAT_PREDICTORS.contains(&p) => Some(p),
-            p => return Err(format!("floating-point DNG predictor {p} is not supported").into()),
+            p => {
+                return Err(Error::Unsupported(format!(
+                    "floating-point DNG predictor {p} is not supported"
+                )));
+            }
         },
         (f, b) => {
-            return Err(format!("DNG of sample format {f} at {b} bits is not supported").into());
+            return Err(Error::Unsupported(format!(
+                "DNG of sample format {f} at {b} bits is not supported"
+            )));
         }
     };
     if cpp > 1 && tiff.uint_or(&raw, PLANAR_CONFIGURATION, 1)? != 1 {
-        return Err("planar DNG is not supported".into());
+        return Err(Error::Unsupported("planar DNG is not supported".into()));
     }
     if float_predictor.is_none() && !(1..=16).contains(&bits) {
-        return Err(format!("DNG with {bits}-bit samples is not supported").into());
+        return Err(Error::Unsupported(format!(
+            "DNG with {bits}-bit samples is not supported"
+        )));
     }
     let width = tiff.uint(&raw, IMAGE_WIDTH)?;
     let height = tiff.uint(&raw, IMAGE_LENGTH)?;
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("DNG has unsupported size {width}x{height}").into());
+        return Err(Error::size("DNG", w, h, max_pixels));
     }
 
     let table = tiff.get(&raw, LINEARIZATION_TABLE)?.unwrap_or_default();
@@ -173,7 +184,19 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     for levels in [&mut black.levels, &mut black.rows, &mut black.cols] {
         levels.iter_mut().for_each(|v| *v *= scale);
     }
-    let white = per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, white_default)?.map(|v| v * scale);
+    let mut white =
+        per_sample(tiff.get(&raw, WHITE_LEVEL)?, cpp, white_default)?.map(|v| v * scale);
+    let mut widened = 0.0;
+    if cpp == 2 {
+        widened = superccd::join(&mut data, w, &mut black, &mut white);
+        cpp = 1;
+    }
+    let staggered = cfa.is_some() && tiff.uint_or(&raw, CFA_LAYOUT, 1)? == 2;
+    if staggered && !(list2.is_empty() && list3.is_empty()) {
+        return Err(Error::Unsupported(
+            "opcodes on a staggered colour filter are not supported".into(),
+        ));
+    }
     // Lists 2 and 3 work on the active area mapped to 0..1; list 3 per colour plane.
     let mut warp = None;
     for (list, planes) in [(&list2, None), (&list3, cfa)] {
@@ -203,7 +226,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     };
     // A camera image whose profile has no tone curve is toned as Adobe's renderer tones
     // it; a linear DNG, usually rendered already, is left as it is.
-    let tone_curve = tone_curve.or_else(|| cfa.map(|_| DEFAULT_TONE_CURVE.to_vec()));
+    let tone_curve = tone_curve.or_else(|| cfa.map(|_| DNG_TONE_CURVE.to_vec()));
     // Held to 16 EV either way: a crafted value would otherwise overflow the gain.
     let ev = |tag| -> Result<f32> {
         Ok(match tiff.get(&ifd0, tag)?.as_deref() {
@@ -217,8 +240,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     if model.is_some_and(|m| m.starts_with(b"Blackmagic")) {
         exposure = exposure.min(1.0);
     }
+    exposure += widened;
     let orientation = tiff.uint_or(&ifd0, ORIENTATION, 1)?;
-    Ok(Raw {
+    let mut raw = Raw {
         width: w,
         height: h,
         cpp,
@@ -241,7 +265,11 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             1
         },
         partial: false,
-    })
+    };
+    if staggered {
+        superccd::turn(&mut raw)?;
+    }
+    Ok(raw)
 }
 
 /// The full-resolution image: IFD0 or one of its SubIFDs, whichever has NewSubFileType 0.
@@ -262,22 +290,35 @@ fn main_image(tiff: &Tiff, ifd0: &Ifd) -> Result<Option<Ifd>> {
 }
 
 /// The colour filter: a 2x2 Bayer pattern, or any other of red, green and blue up to 6x6
-/// (X-Trans). Four-colour filters are refused.
+/// (X-Trans), or a SuperCCD's staggered one. Four-colour filters are refused.
 fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<Cfa> {
     let dim = tiff.get(raw, CFA_REPEAT_PATTERN_DIM)?.unwrap_or_default();
     let (rows, cols) = match dim[..] {
         [r, c] if (1.0..=6.0).contains(&r) && (1.0..=6.0).contains(&c) => (r as usize, c as usize),
-        _ => return Err("only colour filters up to 6x6 are supported".into()),
+        _ => {
+            return Err(Error::Unsupported(
+                "only colour filters up to 6x6 are supported".into(),
+            ));
+        }
     };
-    if tiff.uint_or(raw, CFA_LAYOUT, 1)? != 1 {
-        return Err("only rectangular colour filters are supported".into());
-    }
     let pattern = tiff
         .bytes_of(raw, CFA_PATTERN)?
         .ok_or("DNG lacks its CFAPattern")?;
+    match tiff.uint_or(raw, CFA_LAYOUT, 1)? {
+        1 => {}
+        2 if superccd::is_staggered(rows, cols, pattern) => {}
+        _ => {
+            return Err(Error::Unsupported(
+                "only rectangular and SuperCCD colour filters are supported".into(),
+            ));
+        }
+    }
     if (rows, cols) != (2, 2) {
-        return Cfa::new(cols, rows, pattern)
-            .ok_or_else(|| format!("CFA pattern {pattern:?} is not red, green and blue").into());
+        return Cfa::new(cols, rows, pattern).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "CFA pattern {pattern:?} is not red, green and blue"
+            ))
+        });
     }
     let cfa: [u8; 4] = pattern
         .try_into()
@@ -287,7 +328,9 @@ fn cfa_pattern(tiff: &Tiff, raw: &Ifd) -> Result<Cfa> {
     sorted.sort_unstable();
     let greens_diagonal = cfa[0] == 1 && cfa[3] == 1 || cfa[1] == 1 && cfa[2] == 1;
     if sorted != [0, 1, 1, 2] || !greens_diagonal {
-        return Err(format!("CFA pattern {cfa:?} is not a Bayer filter").into());
+        return Err(Error::Unsupported(format!(
+            "CFA pattern {cfa:?} is not a Bayer filter"
+        )));
     }
     Ok(Cfa::bayer(cfa))
 }
@@ -321,8 +364,8 @@ fn per_sample(values: Option<Vec<f64>>, cpp: usize, default: f32) -> Result<[f32
     match values.as_deref() {
         None | Some([]) => Ok([default; 3]),
         Some(&[v]) => Ok([v as f32; 3]),
-        // Only three samples reach here: one is the arm above.
-        Some(v) if v.len() == cpp => Ok(std::array::from_fn(|s| v[s] as f32)),
+        // Two or three samples reach here: one is the arm above.
+        Some(v) if v.len() == cpp => Ok(std::array::from_fn(|s| v[s.min(cpp - 1)] as f32)),
         Some(v) => Err(format!("DNG level lists {} values for {cpp} samples", v.len()).into()),
     }
 }

@@ -161,7 +161,9 @@ pub(crate) fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
 /// One block, appended to `out`.
 fn block(bits: &mut Bits, max_block: usize, limit: usize, out: &mut Vec<u8>) -> Result<()> {
     if bits.bit()? {
-        return Err(Error::from("randomised bzip2 blocks are not supported"));
+        return Err(Error::Unsupported(
+            "randomised bzip2 blocks are not supported".into(),
+        ));
     }
     let origin = bits.take(24)? as usize;
     // The bytes the block uses, in order.
@@ -270,14 +272,18 @@ fn block(bits: &mut Bits, max_block: usize, limit: usize, out: &mut Vec<u8>) -> 
         if same == 4 {
             let repeat = previous.unwrap_or(0);
             if out.len() + usize::from(b) > limit {
-                return Err(Error::from("bzip2 data decompresses past the size limit"));
+                return Err(Error::TooLarge(
+                    "bzip2 data decompresses past the size limit".into(),
+                ));
             }
             out.resize(out.len() + usize::from(b), repeat);
             same = 0;
             continue;
         }
         if out.len() >= limit {
-            return Err(Error::from("bzip2 data decompresses past the size limit"));
+            return Err(Error::TooLarge(
+                "bzip2 data decompresses past the size limit".into(),
+            ));
         }
         out.push(b);
         if previous == Some(b) {

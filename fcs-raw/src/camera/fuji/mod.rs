@@ -10,7 +10,7 @@ use crate::camera::{self, Image};
 use crate::develop::DEFAULT_TONE_CURVE;
 use crate::develop::fit;
 use crate::tiff::Tiff;
-use crate::{Cfa, Raw, Result};
+use crate::{Cfa, Error, Raw, Result};
 
 const MAGIC: &[u8] = b"FUJIFILMCCD-RAW ";
 
@@ -131,7 +131,7 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
         tiff.uint(&dir, RAF_HEIGHT)? as usize,
     );
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Fujifilm RAW has unsupported size {w}x{h}").into());
+        return Err(Error::size("Fujifilm RAW", w, h, max_pixels));
     }
     let bits = tiff.uint(&dir, RAF_BITS)?;
     let (off, len) = (
@@ -150,7 +150,9 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             compressed_layout(&table, xtrans)?;
             rafc::decode(samples, w, h, bits, xtrans)
         } else if short {
-            Err("Fujifilm RAF data is compressed in a way fcs-raw does not read".into())
+            Err(Error::Unsupported(
+                "Fujifilm RAF data is compressed in a way fcs-raw does not read".into(),
+            ))
         } else if samples.len() < w * h * 2 && matches!(bits, 12 | 14) {
             let candidates = [camera::Packing::Msb32, camera::Packing::Lsb]
                 .map(|p| (p, crate::geometry::row_bytes(w, bits as usize).unwrap_or(0)));
@@ -217,7 +219,9 @@ fn compressed_layout(table: &[(u16, &[u8])], xtrans: bool) -> Result<()> {
     if fits {
         Ok(())
     } else {
-        Err("Fujifilm compressed RAF has a colour layout fcs-raw does not read".into())
+        Err(Error::Unsupported(
+            "Fujifilm compressed RAF has a colour layout fcs-raw does not read".into(),
+        ))
     }
 }
 
@@ -268,7 +272,7 @@ fn bare(
     let (h, w) = pair(table, RAW_SIZE).ok_or("Fujifilm RAF gives no raw size")?;
     let (w, h) = (w as usize, h as usize);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Fujifilm RAW has unsupported size {w}x{h}").into());
+        return Err(Error::size("Fujifilm RAW", w, h, max_pixels));
     }
     let data = untile(
         camera::unpack_choose(raw, w, h, 16, "Fujifilm", false)?,
@@ -326,7 +330,7 @@ fn bare(
     if 4 * level(1) < level(0) {
         let (main, second) =
             photodiodes(rest, w, h).ok_or("Fujifilm SuperCCD SR RAF data ends early")?;
-        let wide = turn(&merged(&main, &second, w, black)).ok_or_else(fit)?;
+        let wide = turn(&merged(&main, &second, w, black, 2)).ok_or_else(fit)?;
         return Ok((turn(&main).ok_or_else(fit)?, Some(wide)));
     }
     Ok((turn(&data).ok_or_else(fit)?, None))
@@ -370,15 +374,15 @@ fn photodiodes(rest: &[u8], w: usize, h: usize) -> Option<(Vec<u16>, Vec<u16>)> 
 /// The main photodiodes, with highlights from the second, `k` times less sensitive.
 ///
 /// Measured on the F700: the second sits at the same site and is linear, but `k` depends on
-/// the site's colour (12.9, 15.3 and 17.2), which repeats every four rows and two columns, so
-/// it is measured per class from the main photodiode's mid-tones. The main one compresses
+/// the site's colour (12.9, 15.3 and 17.2), which repeats every four rows and `cols` columns
+/// (two as the F700 stores them), so it is measured per class from the main photodiode's mid-tones. The main one compresses
 /// above about 82% of its clip, so the second takes over between 50% and 75%. Fujifilm sold
 /// the sensor as four times the range: values are held to four times the main clip, which
 /// keeps them in 16 bits and the main photodiode's precision whole.
-fn merged(main: &[u16], second: &[u16], w: usize, black: f32) -> Vec<u16> {
+pub(crate) fn merged(main: &[u16], second: &[u16], w: usize, black: f32, cols: usize) -> Vec<u16> {
     let clip = f32::from(main.iter().copied().max().unwrap_or(0)) - black;
-    let class = |i: usize| (i / w % 4) * 2 + i % w % 2;
-    let mut ratios: [Vec<f32>; 8] = Default::default();
+    let class = |i: usize| (i / w % 4) * cols + i % w % cols;
+    let mut ratios = vec![Vec::<f32>::new(); 4 * cols];
     for (i, (&m, &s)) in main.iter().zip(second).enumerate() {
         let (m, s) = (f32::from(m) - black, f32::from(s) - black);
         if (0.1 * clip..0.5 * clip).contains(&m) && s > 0.0 {
@@ -386,12 +390,13 @@ fn merged(main: &[u16], second: &[u16], w: usize, black: f32) -> Vec<u16> {
         }
     }
     // A class with too few mid-tones to measure keeps its main photodiode alone.
-    let k = ratios.map(|mut r| {
+    let middle = |r: &mut Vec<f32>| {
         (r.len() >= 256).then(|| {
             let mid = r.len() / 2;
             *r.select_nth_unstable_by(mid, f32::total_cmp).1
         })
-    });
+    };
+    let k: Vec<Option<f32>> = ratios.iter_mut().map(middle).collect();
     let (from, to, top) = (0.5 * clip, 0.75 * clip, 4.0 * clip + black);
     main.iter()
         .zip(second)
@@ -435,7 +440,14 @@ fn site(lines: Lines, fw: usize, hh: usize, row: isize, col: isize) -> Option<(u
 /// to one, row `r` of the stored pair and column `c`: row `fw - 1 - c + r / 2` and column
 /// `c + (r + 1) / 2`). Both measured from LibRaw's unrotated output. Each upright pixel is
 /// sampled between cells, demosaiced from its 3x3 neighbours, one cell apart.
-fn upright(data: &[u16], w: usize, h: usize, fw: usize, hh: usize, black: f32) -> Option<Image> {
+pub(crate) fn upright(
+    data: &[u16],
+    w: usize,
+    h: usize,
+    fw: usize,
+    hh: usize,
+    black: f32,
+) -> Option<Image> {
     let lines = if w >= 2 * fw && h >= hh {
         Lines::Rows
     } else if w >= fw && h >= 2 * hh {
@@ -761,10 +773,16 @@ pub(crate) mod tests {
 
     #[gtest]
     fn superccd_sr_highlights_come_from_the_second_photodiode() {
-        // 16 x 4096 sites over black 100 (enough mid-tones in every class to measure): the second photodiode at 1/12 on even columns and
-        // 1/16 on odd, the main one clipping at 4100 (4000 above black).
+        // 16 x 4096 sites over black 100 (enough mid-tones in every class to measure): the second photodiode at 1/12 and 1/16
+        // in a checkerboard, the main one clipping at 4100 (4000 above black).
         let (w, h, black) = (16usize, 4096usize, 100.0);
-        let k = |i: usize| if i.is_multiple_of(2) { 12.0 } else { 16.0 };
+        let k = |i: usize| {
+            if (i / w + i).is_multiple_of(2) {
+                12.0
+            } else {
+                16.0
+            }
+        };
         // Multiples of 48, so both second photodiodes read them exactly.
         let light: Vec<f32> = (0..w * h).map(|i| (i * 37 % 400) as f32 * 48.0).collect();
         let main: Vec<u16> = light
@@ -776,7 +794,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, &l)| (l / k(i) + black).round() as u16)
             .collect();
-        let out = merged(&main, &second, w, black);
+        let out = merged(&main, &second, w, black, 2);
         for (i, &l) in light.iter().enumerate() {
             let want = l.min(16000.0) + black;
             if l < 2000.0 {

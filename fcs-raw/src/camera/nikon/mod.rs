@@ -17,7 +17,7 @@ use crate::bits::huffman::Huffman;
 use crate::camera::{Image, NIKON, four, maker_note_ifd, strips, unpack_guess};
 use crate::tiff::tags::*;
 use crate::tiff::{Ifd, Tiff};
-use crate::{Raw, Result, rendered};
+use crate::{Error, Raw, Result, rendered};
 use lines::{curve, row_from};
 use rayon::prelude::*;
 
@@ -94,7 +94,11 @@ pub(crate) fn decode(
         (true, 14) => (LOSSLESS_14, LOSSLESS_14),
         (false, 12) => (LOSSY_12, SPLIT_12),
         (false, 14) => (LOSSY_14, SPLIT_14),
-        _ => return Err(format!("Nikon compressed RAW at {bits} bits is not supported").into()),
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "Nikon compressed RAW at {bits} bits is not supported"
+            )));
+        }
     };
     let build = |(counts, symbols): Table| Huffman::new(&counts, symbols);
     let (first, after) = build(first)
@@ -135,7 +139,7 @@ pub(crate) fn decode(
         vpred,
         map.as_deref(),
     )
-    .ok_or("Nikon RAW is too large")?;
+    .ok_or_else(|| Error::TooLarge("Nikon RAW is too large".into()))?;
     if good == 0 {
         return Err("Nikon RAW data is damaged from its first row".into());
     }
@@ -212,7 +216,7 @@ pub(crate) fn scan(tiff: &Tiff, ifds: &[Ifd], max_pixels: usize) -> Result<Image
     let (w, h) = (field(scan, IMAGE_WIDTH, 0), field(scan, IMAGE_LENGTH, 0));
     let n = w.saturating_mul(h).saturating_mul(3);
     if w == 0 || h == 0 || w.saturating_mul(h) > max_pixels {
-        return Err(format!("Nikon scan has unsupported size {w}x{h}").into());
+        return Err(Error::size("Nikon scan", w, h, max_pixels));
     }
     let bytes = strips(tiff, scan)?;
     let short = || "Nikon scan is shorter than its pixels";
@@ -273,7 +277,9 @@ pub(crate) fn high_efficiency(
     });
     Some(match full {
         Some(jpeg) => rendered::jpeg(jpeg, max_pixels),
-        None => Err("Nikon High Efficiency NEF holds no full-size JPEG".into()),
+        None => Err(Error::Unsupported(
+            "Nikon High Efficiency NEF holds no full-size JPEG".into(),
+        )),
     })
 }
 

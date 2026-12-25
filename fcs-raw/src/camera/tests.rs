@@ -476,6 +476,28 @@ fn cr2_slice_widths_that_wrap_around_are_refused() {
         error.err().map(|e| e.to_string()),
         some(contains_substring("too wide"))
     );
+    // The frame's own 16 samples, over a limit of 15.
+    let error = cr2::lossless(&tiff, &ifd0, &stream, &[], 15).err();
+    expect_true!(matches!(error, Some(Error::TooLarge(_))));
+}
+
+#[rstest]
+#[case::within_the_eight_rows_kept_over(8, 32 * 8, Error::TooLarge)]
+#[case::just_over(8, 32 * 16 - 1, Error::TooLarge)]
+#[case::no_rows(0, 32 * 16, Error::Damaged)]
+fn a_size_is_refused_as_too_large_by_the_limit_it_broke(
+    #[case] h: u32,
+    #[case] max_pixels: usize,
+    #[case] kind: fn(String) -> Error,
+) {
+    let file = camera_file("SONY", 32767, (32, h, 12), &[0x55; 256], |_| {
+        (vec![], vec![])
+    });
+    let error = decode_within(&file, max_pixels).unwrap_err();
+    assert_that!(
+        error,
+        eq(&kind(format!("SONY RAW has unsupported size 32x{h}")))
+    );
 }
 
 #[gtest]
@@ -491,15 +513,17 @@ fn a_high_efficiency_nef_opens_as_its_full_size_jpeg() -> crate::Result<()> {
 }
 
 #[rstest]
-#[case::a_thumbnail(jpeg(16, 8, true, 0, 7), 1 << 20, "no full-size JPEG")]
-#[case::too_short(jpeg(64, 16, true, 0, 7), 1 << 20, "no full-size JPEG")]
-#[case::over_the_limit(jpeg(64, 32, true, 0, 7), 100, "unsupported size")]
+#[case::a_thumbnail(jpeg(16, 8, true, 0, 7), 1 << 20, Error::Unsupported, "no full-size JPEG")]
+#[case::too_short(jpeg(64, 16, true, 0, 7), 1 << 20, Error::Unsupported, "no full-size JPEG")]
+#[case::over_the_limit(jpeg(64, 32, true, 0, 7), 100, Error::TooLarge, "unsupported size")]
 fn a_high_efficiency_nef_without_a_usable_jpeg_is_refused(
     #[case] jpeg: Vec<u8>,
     #[case] max_pixels: usize,
+    #[case] kind: fn(String) -> Error,
     #[case] why: &str,
 ) {
     let error = decode_within(&high_efficiency_file(&jpeg), max_pixels).unwrap_err();
+    assert_that!(error, eq(&kind(error.to_string())));
     assert_that!(error.to_string(), contains_substring(why));
 }
 

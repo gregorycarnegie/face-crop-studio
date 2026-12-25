@@ -239,7 +239,7 @@ pub(crate) fn image(
         || w.saturating_mul(h) > max_pixels
         || (w + 128).saturating_mul(h) > usize::MAX / 32
     {
-        return Err(format!("{make} RAW has unsupported size {w}x{h}").into());
+        return Err(Error::size(&format!("{make} RAW"), w, h, max_pixels));
     }
     let format = tiff.uint_or(ifd0, PANA_FORMAT, 0)?;
     let bits = tiff.uint_or(ifd0, PANA_BITS, 12)?;
@@ -304,13 +304,14 @@ pub(crate) fn image(
                 .into_iter()
                 .min_by_key(|&(_, _, score)| score)
                 .ok_or_else(|| {
-                    format!("Panasonic raw format {format} at {bits} bits is not supported yet")
+                    Error::Unsupported(format!(
+                        "Panasonic raw format {format} at {bits} bits is not supported yet"
+                    ))
                 })?;
             if looks_like_noise(&sample, w, rows) {
-                return Err(format!(
+                return Err(Error::Unsupported(format!(
                     "Panasonic raw format {format} is coded in a way fcs-raw does not read yet"
-                )
-                .into());
+                )));
             }
             best(h)
         }
@@ -341,7 +342,11 @@ pub(crate) fn image(
             )?;
             samples
         }
-        (f, _) => return Err(format!("Panasonic raw format {f} is not supported yet").into()),
+        (f, _) => {
+            return Err(Error::Unsupported(format!(
+                "Panasonic raw format {f} is not supported yet"
+            )));
+        }
     };
     // A guess that could not read the data comes back empty, and may still score best.
     if samples.len() < w * h {

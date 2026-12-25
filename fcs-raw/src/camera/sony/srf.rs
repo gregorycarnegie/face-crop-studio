@@ -108,7 +108,7 @@ fn data_key(bytes: &[u8]) -> Option<u32> {
 pub(crate) fn image(bytes: &[u8], w: usize, h: usize, max_pixels: usize) -> Result<Image> {
     if w <= BLACK_COLUMNS.end || !w.is_multiple_of(2) || h == 0 || w.saturating_mul(h) > max_pixels
     {
-        return Err(format!("SONY SRF has unsupported size {w}x{h}").into());
+        return Err(Error::size("SONY SRF", w, h, max_pixels));
     }
     let key = data_key(bytes).ok_or("SONY SRF key lies outside the file")?;
     let mut words = bytes

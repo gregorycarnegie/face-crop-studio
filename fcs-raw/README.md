@@ -8,6 +8,7 @@ every RAW file with it.
 let bytes = std::fs::read("photo.dng")?;    // or .CR3, .NEF, .ARW, .RAF, ...
 let raw = fcs_raw::decode(&bytes)?;  // samples, levels, colour filter, colour matrices
 let image = raw.develop()?;          // 8-bit sRGB; rotate by raw.orientation to display
+let fine = raw.develop16()?;         // the same picture in 16-bit sRGB, for editing
 ```
 
 ## What it decodes
@@ -26,8 +27,9 @@ DNG, colour-filter (Bayer and X-Trans) and linear (demosaiced) images:
   the shot's colour temperature, analog balance and camera calibration, forward matrices,
   the profile's hue/saturation maps, look table and tone curve, the as-shot neutral or
   white point, and the baseline exposure (highlights rolled off, not clipped, when it
-  lifts; set `raw.exposure` before developing to cap or ignore it).
-
+  lifts; set `raw.exposure` before developing to cap or ignore it);
+- Fujifilm's older sensors as Adobe's converter writes them: SuperCCD's staggered filter,
+  turned upright, and the two photodiodes a site of SuperCCD SR and EXR, joined into one;
 - opcodes: gain maps, map tables and polynomials, radial vignetting, bad-pixel fixes
   (list 1) and rectilinear warps (list 3).
 
@@ -62,6 +64,11 @@ damage): the image comes back with
 the file cuts short keeps the rows read before; damage inside the data is found where the
 coding breaks its own rules, which can be some rows after it began. When none of the
 picture survives, decoding fails.
+
+When decoding fails, `fcs_raw::Error` says which way, each with a message for people:
+`Unrecognized` (not a RAW file it knows), `Unsupported` (a known format, written in a way it
+does not read), `TooLarge` (over the limit given to `decode_within`) or `Damaged`.
+`Inconsistent` comes only from `develop`, for a `Raw` whose fields were changed to disagree.
 
 ## How it is laid out
 

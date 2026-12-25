@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// Decode one lossless (SOF3) Huffman JPEG into its samples in stream order: rows of
 /// interleaved components. Any precision from 2 to 16 bits; sampling must be 1x1 and the
@@ -220,14 +220,16 @@ impl<'a> Scan<'a> {
                         _ => (0, 0),
                     };
                     if sh == 0 || w % sh != 0 || h % sv != 0 {
-                        return Err(
-                            "lossless JPEG with subsampled components is not supported".into()
-                        );
+                        return Err(Error::Unsupported(
+                            "lossless JPEG with subsampled components is not supported".into(),
+                        ));
                     }
                     frame = Some((precision, h / sv, w / sh, n, sh * sv));
                 }
                 0xC0..=0xCF if marker != 0xC8 && marker != 0xCC => {
-                    return Err(format!("JPEG frame type {marker:#X} is not lossless").into());
+                    return Err(Error::Unsupported(format!(
+                        "JPEG frame type {marker:#X} is not lossless"
+                    )));
                 }
                 0xDD => {
                     let b = seg.get(..2).ok_or_else(short)?;
@@ -237,7 +239,9 @@ impl<'a> Scan<'a> {
                     let (precision, height, width, n, luma) =
                         frame.ok_or("lossless JPEG scan before its frame header")?;
                     if seg.first() != Some(&(n as u8)) || seg.len() < 1 + 2 * n + 3 {
-                        return Err("lossless JPEG must be a single interleaved scan".into());
+                        return Err(Error::Unsupported(
+                            "lossless JPEG must be a single interleaved scan".into(),
+                        ));
                     }
                     let ids = (0..n)
                         .map(|c| {
@@ -260,7 +264,8 @@ impl<'a> Scan<'a> {
                     if !(1..=7).contains(&predictor) || point_transform >= u32::from(precision) {
                         return Err("lossless JPEG scan header is invalid".into());
                     }
-                    let total = width * height * n;
+                    // Four 65535 x 65535 components pass 32 bits.
+                    let total = width.saturating_mul(height).saturating_mul(n);
                     if !expected.contains(&total) {
                         return Err(format!(
                             "lossless JPEG holds {total} samples where {expected:?} were expected"
@@ -281,15 +286,14 @@ impl<'a> Scan<'a> {
                         i if i % width.max(1) == 0 => i / width.max(1),
                         _ => {
                             return Err(
-                            "lossless JPEG restart intervals that split a row are not supported"
-                                .into(),
+                            Error::Unsupported("lossless JPEG restart intervals that split a row are not supported".into()),
                         );
                         }
                     };
                     if luma > 1 && (predictor != 1 || interval != 0) {
-                        return Err(
+                        return Err(Error::Unsupported(
                             "subsampled lossless JPEG must use predictor 1 and no restarts".into(),
-                        );
+                        ));
                     }
                     return Ok(Self {
                         tables,
@@ -612,7 +616,7 @@ fn decode_in_turn(
 }
 
 /// What a difference fault means in a lossless JPEG.
-fn fault(f: Fault) -> crate::Error {
+fn fault(f: Fault) -> Error {
     match f {
         Fault::Code => "lossless JPEG holds an invalid Huffman code".into(),
         Fault::Category(s) => format!("lossless JPEG difference category {s} is invalid").into(),

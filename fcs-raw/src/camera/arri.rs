@@ -3,7 +3,7 @@
 //! balance gains stand for the camera's white.
 
 use crate::camera::{self, Image, Packing};
-use crate::{Cfa, Raw, Result};
+use crate::{Cfa, Error, Raw, Result};
 
 const MAGIC: &[u8] = b"ARRI\x12\x34\x56\x78";
 const WIDTH: usize = 20;
@@ -29,11 +29,13 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
     let field = |at| le32(bytes, at).map(|v| v as usize).ok_or_else(bad);
     let (w, h) = (field(WIDTH)?, field(HEIGHT)?);
     if w == 0 || h == 0 || !w.is_multiple_of(2) || w.saturating_mul(h) > max_pixels {
-        return Err(format!("ARRIRAW has unsupported size {w}x{h}").into());
+        return Err(Error::size("ARRIRAW", w, h, max_pixels));
     }
     let (at, len) = (field(DATA_OFFSET)?, field(DATA_LENGTH)?);
     if len != w * h * 3 / 2 {
-        return Err("ARRIRAW sample layout is not supported yet".into());
+        return Err(Error::Unsupported(
+            "ARRIRAW sample layout is not supported yet".into(),
+        ));
     }
     let samples = bytes.get(at..).ok_or_else(bad)?;
     let data = camera::unpack_as(samples, w, h, 12, Packing::Lsb, w * 3 / 2, "ARRI")?;
@@ -49,7 +51,11 @@ pub(crate) fn decode_within(bytes: &[u8], max_pixels: usize) -> Result<Raw> {
             b'R' => 0,
             b'G' => 1,
             b'B' => 2,
-            _ => return Err("ARRIRAW filter pattern is not supported".into()),
+            _ => {
+                return Err(Error::Unsupported(
+                    "ARRIRAW filter pattern is not supported".into(),
+                ));
+            }
         };
     }
     let black = field(BLACK)? as f32;
