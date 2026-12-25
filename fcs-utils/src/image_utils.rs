@@ -589,7 +589,7 @@ mod tests {
     fn a_camera_makers_raw_loads_and_is_turned_upright() {
         use image::GenericImageView;
 
-        let mut bytes = include_bytes!("../../fuzz/seeds/raw/pentax_long.pef").to_vec();
+        let mut bytes = include_bytes!("../testdata/pentax_long.pef").to_vec();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("photo.pef");
         std::fs::write(&path, &bytes).unwrap();
