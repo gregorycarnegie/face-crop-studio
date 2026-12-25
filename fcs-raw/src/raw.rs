@@ -1,5 +1,6 @@
 //! A decoded RAW image, whatever format it came from.
 
+use crate::Result;
 use crate::develop::color::HueSatMap;
 use crate::develop::demosaic::Cfa;
 use crate::dng::opcodes::Warp;
@@ -56,8 +57,52 @@ pub struct Raw {
     pub partial: bool,
 }
 
+impl Raw {
+    /// Refuses parts that disagree, which the decoders never make but a caller can, as every
+    /// field is public: developing them would panic or never end.
+    pub(crate) fn check(&self) -> Result<()> {
+        let holds = |len: usize, sides: &[usize]| {
+            let need = sides
+                .iter()
+                .try_fold(1usize, |n, &side| n.checked_mul(side));
+            need.is_some_and(|n| n <= len)
+        };
+        if !matches!(self.cpp, 1 | 3) {
+            return Err("RAW image has neither one nor three samples per pixel".into());
+        }
+        if !holds(self.data.len(), &[self.width, self.height, self.cpp]) {
+            return Err("RAW image has too few samples for its size".into());
+        }
+        let (rows, cols) = self.black.repeat;
+        if rows == 0 || cols == 0 || !holds(self.black.levels.len(), &[rows, cols, self.cpp]) {
+            return Err("RAW black levels do not fill their pattern".into());
+        }
+        for map in [&self.hue_sat_map, &self.look_table].into_iter().flatten() {
+            let [hue, saturation, value] = map.divisions;
+            if hue < 1 || saturation < 2 || value < 1 || !holds(map.entries.len(), &map.divisions) {
+                return Err("RAW colour map does not fill its divisions".into());
+            }
+        }
+        if self
+            .tone_curve
+            .as_ref()
+            .is_some_and(|curve| curve.len() < 2)
+        {
+            return Err("RAW tone curve has fewer than two points".into());
+        }
+        if self
+            .warp
+            .as_ref()
+            .is_some_and(|warp| warp.planes.is_empty())
+        {
+            return Err("RAW lens correction has no coefficients".into());
+        }
+        Ok(())
+    }
+}
+
 /// Black levels: a repeating pattern plus per-row and per-column deltas.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Black {
     /// The pattern's rows and columns (BlackLevelRepeatDim).
     pub repeat: (usize, usize),
@@ -67,6 +112,18 @@ pub struct Black {
     pub rows: Vec<f32>,
     /// Added per active-area column (BlackLevelDeltaH); empty when absent.
     pub cols: Vec<f32>,
+}
+
+impl Default for Black {
+    /// Black at zero, for one sample a pixel or three.
+    fn default() -> Self {
+        Black {
+            repeat: (1, 1),
+            levels: vec![0.0; 3],
+            rows: Vec::new(),
+            cols: Vec::new(),
+        }
+    }
 }
 
 impl Black {

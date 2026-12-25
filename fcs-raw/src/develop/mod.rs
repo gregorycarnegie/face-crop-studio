@@ -52,10 +52,8 @@ impl Raw {
         let (ax, ay, aw, ah) = self.active_area;
         let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
         let cpp = self.cpp;
-        if self.data.len() < self.width * self.height * cpp
-            || ax + aw > self.width
-            || ay + ah > self.height
-        {
+        self.check()?;
+        if ax + aw > self.width || ay + ah > self.height {
             return Err("RAW image is smaller than its active area".into());
         }
         let lift = self.exposure.exp2();
@@ -629,6 +627,68 @@ mod tests {
         let mut r = raw(1, None, vec![0; 12], 4, 3);
         change(&mut r);
         assert_that!(r.develop().is_ok(), eq(fits));
+    }
+
+    #[rstest]
+    #[case::one_sample(1)]
+    #[case::three_samples(3)]
+    fn default_black_is_zero(#[case] cpp: usize) {
+        let mut r = raw(cpp, None, vec![500; 12 * cpp], 4, 3);
+        let zero = r.develop().unwrap();
+        r.black = Black::default();
+        assert_that!(r.develop().unwrap(), eq(&zero));
+    }
+
+    fn map(divisions: [usize; 3], entries: usize) -> Option<crate::HueSatMap> {
+        Some(crate::HueSatMap {
+            divisions,
+            srgb_value: false,
+            entries: vec![[0.0, 1.0, 1.0]; entries],
+        })
+    }
+
+    fn warp(planes: usize) -> Option<crate::Warp> {
+        Some(crate::Warp {
+            planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; planes],
+            centre: [0.5; 2],
+        })
+    }
+
+    #[rstest]
+    #[case::no_samples_a_pixel(|r: &mut Raw| r.cpp = 0, "samples per pixel")]
+    #[case::two_samples_a_pixel(|r: &mut Raw| r.cpp = 2, "samples per pixel")]
+    #[case::four_samples_a_pixel(|r: &mut Raw| r.cpp = 4, "samples per pixel")]
+    // Its size times three wraps round to 0.
+    #[case::size_past_counting(|r: &mut Raw| (r.width, r.height) = (1 << (usize::BITS - 1), 2), "too few samples")]
+    #[case::no_black_rows(|r: &mut Raw| r.black.repeat = (0, 1), "black levels")]
+    #[case::no_black_columns(|r: &mut Raw| r.black.repeat = (1, 0), "black levels")]
+    #[case::black_levels_short(|r: &mut Raw| { r.black.levels.pop(); }, "black levels")]
+    #[case::black_pattern_past_counting(|r: &mut Raw| r.black.repeat = (1 << (usize::BITS - 1), 2), "black levels")]
+    #[case::map_without_hues(|r: &mut Raw| r.hue_sat_map = map([0, 2, 1], 2), "colour map")]
+    #[case::map_of_one_saturation(|r: &mut Raw| r.hue_sat_map = map([1, 1, 1], 2), "colour map")]
+    #[case::map_without_values(|r: &mut Raw| r.hue_sat_map = map([1, 2, 0], 2), "colour map")]
+    #[case::map_entries_short(|r: &mut Raw| r.hue_sat_map = map([2, 2, 2], 7), "colour map")]
+    #[case::map_past_counting(|r: &mut Raw| r.hue_sat_map = map([1 << (usize::BITS - 1), 2, 1], 2), "colour map")]
+    #[case::look_entries_short(|r: &mut Raw| r.look_table = map([2, 2, 2], 7), "colour map")]
+    #[case::tone_curve_empty(|r: &mut Raw| r.tone_curve = Some(vec![]), "tone curve")]
+    #[case::tone_curve_of_a_point(|r: &mut Raw| r.tone_curve = Some(vec![[0.0; 2]]), "tone curve")]
+    #[case::warp_without_planes(|r: &mut Raw| r.warp = warp(0), "lens correction")]
+    fn parts_that_disagree_are_refused(#[case] change: fn(&mut Raw), #[case] why: &str) {
+        let mut r = raw(3, None, vec![500; 36], 4, 3);
+        change(&mut r);
+        let error = r.develop().unwrap_err();
+        assert_that!(error.to_string(), contains_substring(why));
+    }
+
+    #[rstest]
+    #[case::the_smallest_map(|r: &mut Raw| r.hue_sat_map = map([1, 2, 1], 2))]
+    #[case::the_smallest_look(|r: &mut Raw| r.look_table = map([1, 2, 1], 2))]
+    #[case::the_shortest_tone_curve(|r: &mut Raw| r.tone_curve = Some(vec![[0.0; 2], [1.0; 2]]))]
+    #[case::one_warp_plane(|r: &mut Raw| r.warp = warp(1))]
+    fn the_least_of_each_part_develops(#[case] change: fn(&mut Raw)) {
+        let mut r = raw(3, None, vec![500; 36], 4, 3);
+        change(&mut r);
+        assert_that!(r.develop(), ok(anything()));
     }
 
     #[gtest]
