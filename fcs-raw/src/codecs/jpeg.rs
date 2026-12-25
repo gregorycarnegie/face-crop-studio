@@ -264,7 +264,8 @@ impl<'a> Scan<'a> {
                     if !(1..=7).contains(&predictor) || point_transform >= u32::from(precision) {
                         return Err("lossless JPEG scan header is invalid".into());
                     }
-                    let total = width * height * n;
+                    // Four 65535 x 65535 components pass 32 bits.
+                    let total = width.saturating_mul(height).saturating_mul(n);
                     if !expected.contains(&total) {
                         return Err(format!(
                             "lossless JPEG holds {total} samples where {expected:?} were expected"

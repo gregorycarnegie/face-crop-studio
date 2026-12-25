@@ -53,11 +53,6 @@ impl Raw {
         let (ax, ay, aw, ah) = (ax as usize, ay as usize, aw as usize, ah as usize);
         let cpp = self.cpp;
         self.check()?;
-        if ax + aw > self.width || ay + ah > self.height {
-            return Err(Error::Inconsistent(
-                "RAW image is smaller than its active area".into(),
-            ));
-        }
         let lift = self.exposure.exp2();
         let mul = balance(self.neutral);
         // Sample `s` of each pixel at columns `xs` of the active area's row `y`, linear, balanced
@@ -169,11 +164,6 @@ impl Raw {
         let top = (color::CURVE_SIZE - 1) as f32;
         let (cx, cy, cw, ch) = self.crop;
         let (cx, cy, cw, ch) = (cx as usize, cy as usize, cw as usize, ch as usize);
-        if cx + cw > aw || cy + ch > ah {
-            return Err(Error::Inconsistent(
-                "RAW default crop leaves the active area".into(),
-            ));
-        }
         let mut pixels = vec![0u8; cw * ch * 3];
         // A row's colour: from its red, green and blue to sRGB.
         let encode = |planes: [&[f32]; 3], out: &mut [u8]| {
@@ -627,6 +617,11 @@ mod tests {
     #[case::crop_past_the_right(|r: &mut Raw| r.crop = (1, 0, 4, 1), false)]
     #[case::crop_past_the_bottom(|r: &mut Raw| r.crop = (0, 1, 1, 3), false)]
     #[case::crop_inside(|r: &mut Raw| r.crop = (1, 1, 2, 1), true)]
+    // Where a usize is 32 bits, these ends wrap round to 1.
+    #[case::area_across_past_counting(|r: &mut Raw| r.active_area = (u32::MAX, 0, 2, 3), false)]
+    #[case::area_down_past_counting(|r: &mut Raw| r.active_area = (0, u32::MAX, 4, 2), false)]
+    #[case::crop_across_past_counting(|r: &mut Raw| r.crop = (u32::MAX, 0, 2, 3), false)]
+    #[case::crop_down_past_counting(|r: &mut Raw| r.crop = (0, u32::MAX, 4, 2), false)]
     fn areas_and_crops_must_fit(#[case] change: fn(&mut Raw), #[case] fits: bool) {
         let mut r = raw(1, None, vec![0; 12], 4, 3);
         change(&mut r);

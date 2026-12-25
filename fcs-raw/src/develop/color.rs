@@ -217,7 +217,8 @@ pub struct HueSatMap {
 impl HueSatMap {
     /// Linear ProPhoto RGB through the map, interpolating between divisions: hue wraps around
     /// the circle, saturation and value are held to their last division.
-    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+    /// Not public: it trusts the divisions to be filled, which `Raw::check` sees to.
+    pub(crate) fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         let [hd, sd, vd] = self.divisions;
         let (h, s, v) = hsv(rgb.map(|c| c.max(0.0)));
         let hs = h * hd as f32 / 6.0;

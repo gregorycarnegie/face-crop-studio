@@ -77,6 +77,21 @@ impl Raw {
                 "RAW image has too few samples for its size".into(),
             ));
         }
+        // In 64 bits: a corner and a size can pass 32 together.
+        let inside = |(x, y, w, h): Rect, width: u64, height: u64| {
+            u64::from(x) + u64::from(w) <= width && u64::from(y) + u64::from(h) <= height
+        };
+        if !inside(self.active_area, self.width as u64, self.height as u64) {
+            return Err(Error::Inconsistent(
+                "RAW image is smaller than its active area".into(),
+            ));
+        }
+        let (_, _, width, height) = self.active_area;
+        if !inside(self.crop, width.into(), height.into()) {
+            return Err(Error::Inconsistent(
+                "RAW default crop leaves the active area".into(),
+            ));
+        }
         let (rows, cols) = self.black.repeat;
         if rows == 0 || cols == 0 || !holds(self.black.levels.len(), &[rows, cols, self.cpp]) {
             return Err(Error::Inconsistent(
@@ -140,7 +155,8 @@ impl Default for Black {
 
 impl Black {
     /// The black level of sample `s` at active-area row `row`, column `col`.
-    pub fn at(&self, row: usize, col: usize, s: usize, cpp: usize) -> f32 {
+    /// Not public: it trusts the pattern to be filled, which [`Raw::check`] sees to.
+    pub(crate) fn at(&self, row: usize, col: usize, s: usize, cpp: usize) -> f32 {
         self.base(row, col, s, cpp) + self.cols.get(col).copied().unwrap_or(0.0)
     }
 
