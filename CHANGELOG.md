@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Camera RAW files now decode with fcs-raw, Face Crop Studio's own RAW decoder, instead of
   imagepipe and rawloader. It reads far more cameras and applies each camera's default crop,
   so RAW photos come out a few pixels smaller than before, and it renders colour slightly
-  differently. It uses every core: a 36-megapixel NEF opens in about 0.04 s on a 32-thread
+  differently. It uses every core: a 36-megapixel NEF opens in 0.05 to 0.08 s on a 32-thread
   PC. The code that reads the files is machine-checked by Verus and Lean, and fuzzed in CI.
 - A damaged RAW file now opens with the part that could be read, the rest black, and a
   warning in the log. It fails only when nothing could be read.
@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   computed from an exact integer numerator, so it can no longer come out negative from
   rounding. A lossless DNG whose Huffman table is malformed is now refused with an error
   instead of being decoded into garbage.
-- Dependencies: libheif-rs 3.1 and cc 1.15.
+- Dependencies: libheif-rs 3.1, calamine 0.41, parquet 60.3 and cc 1.16.
 
 ### Fixed
 
