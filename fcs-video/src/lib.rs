@@ -295,7 +295,7 @@ impl Video {
     pub fn duration(&self) -> Option<f64> {
         let duration = unsafe { (*self.format).duration };
         // In AV_TIME_BASE units (microseconds).
-        (duration != FCS_NOPTS && duration > 0).then(|| duration as f64 / 1e6)
+        (duration != FCS_NOPTS && duration > 0).then_some(duration as f64 / 1e6)
     }
 
     fn time_base(&self) -> AVRational {
