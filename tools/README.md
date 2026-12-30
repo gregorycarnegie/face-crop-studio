@@ -15,7 +15,12 @@ The first command checks the application CUDA fingerprint, rebuilds the training
 
 `-Cuda` also runs the SCRFD gradient comparisons and checks loss values and two SGD steps against independent calculations. It runs 11 single-batch epochs with the `80k` recipe, resumes from the epoch 10 checkpoint and compares the final weights and momentum with the uninterrupted run. The tests generate their own data. Use an NVIDIA GPU compatible with the embedded PTX and a driver that can load it.
 
-To opt into CUDA checks in GitHub Actions, provision a trusted self-hosted runner with the `fcs-cuda` label, the tools above and an NVIDIA driver. Set the repository variable `FCS_CUDA_CI` to `true` once the runner is ready. The CUDA job runs on pushes to `master` and manual runs on `master`. Pull requests use the hosted CPU checks. Leave the variable unset when there is no runner.
+The [CUDA workflow](../.github/workflows/cuda.yml) runs these and the application's CUDA tests on the maintainer's PC, for pull requests from this repository's own branches and pushes to `master` that change CUDA code, and by hand. Each run waits for approval. To run one:
+
+1. On a Windows PC with an NVIDIA GPU, the tools above and `gh` signed in, run `pwsh -NoProfile -File tools/cuda/runner/start.ps1`.
+2. Read the changes, then approve the run on its page in GitHub Actions. The job runs with your account's access to the PC.
+
+The runner takes one job and exits, so the PC is reachable only while you wait for it. It refuses jobs from forks before any of their code runs. When you approve a fork's pull request for the hosted checks, stop the runner first all the same.
 
 ## First run
 

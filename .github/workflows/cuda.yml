@@ -1,0 +1,64 @@
+name: CUDA
+
+# The GPU tests, on the maintainer's own PC: tools/cuda/runner/start.ps1 takes one job, then exits.
+# Every run waits for approval in the `cuda` environment. A fork could edit this file, so what keeps
+# forks off the PC is job-started.ps1 there and the repository's approval rule for outside pull requests.
+on:
+  push:
+    branches: [master]
+    paths: &paths
+      - .github/workflows/cuda.yml
+      - fcs-base/src/cuda/**
+      - fcs-core/src/cuda/**
+      - fcs-core/src/scrfd/**
+      - fcs-core/tests/cuda_detection.rs
+      - fcs-utils/src/enhance/cuda.rs
+      - tools/check.ps1
+      - tools/cuda/**
+      - tools/dataset/**
+      - "!**.md"
+  pull_request:
+    branches: [master]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuda-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep these in step with ci.yml.
+  RUSTUP_TOOLCHAIN: "1.100.0"
+  SCRFD_SHA256: 2437def9510f2af6431a5b2090ae9f357bc189cb0223be1b6c4d4ff085798e64
+  SCRFD_TAG: models-scrfd-80k-v2.1
+
+jobs:
+  cuda:
+    name: CUDA tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    environment: cuda
+    runs-on: [self-hosted, fcs-cuda]
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Download the detector
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:SCRFD_TAG --repo $env:GITHUB_REPOSITORY --pattern scrfd80k_500m_640.onnx --dir models --clobber
+          if ((Get-FileHash models/scrfd80k_500m_640.onnx).Hash -ne $env:SCRFD_SHA256) { throw 'The detector does not match its checksum' }
+      - name: Detection and enhancement
+        run: cargo test --locked -p fcs-core -p fcs-utils --lib --test cuda_detection cuda -- --include-ignored
+      - name: Training and checkpoint continuation
+        run: ./tools/check.ps1 -Cuda
