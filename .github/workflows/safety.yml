@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [onnx_initializers, metadata, metadata_roundtrip, color, raw]
+        target: [onnx_initializers, metadata, metadata_roundtrip, color]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -69,11 +69,10 @@ jobs:
       # ASan cannot link, so name the runner's gnu target explicitly.
       # RSS includes sanitizer/corpus overhead: use libFuzzer's default 2 GiB cap,
       # while keeping the original 512 MiB limit on an individual allocation.
-      # RAW inputs get 64 KiB: Kodak's RADC codes a whole 768x512 sensor in 49 KB.
       - name: Fuzz with AddressSanitizer
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
-          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} -- -max_total_time=${{ github.event_name == 'schedule' && 3600 || 30 }} -max_len=${{ matrix.target == 'raw' && 65536 || 16384 }} -timeout=5 -rss_limit_mb=2048 -malloc_limit_mb=512
+          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} -- -max_total_time=${{ github.event_name == 'schedule' && 3600 || 30 }} -max_len=16384 -timeout=5 -rss_limit_mb=2048 -malloc_limit_mb=512
       # An hour grows the corpus far more than 30 s does; keep only inputs that add coverage,
       # so the cache the next run restores stays small.
       - name: Minimise corpus

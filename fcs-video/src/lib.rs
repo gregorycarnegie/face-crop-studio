@@ -295,7 +295,7 @@ impl Video {
     pub fn duration(&self) -> Option<f64> {
         let duration = unsafe { (*self.format).duration };
         // In AV_TIME_BASE units (microseconds).
-        (duration != FCS_NOPTS && duration > 0).then(|| duration as f64 / 1e6)
+        (duration != FCS_NOPTS && duration > 0).then_some(duration as f64 / 1e6)
     }
 
     fn time_base(&self) -> AVRational {
@@ -750,6 +750,17 @@ mod tests {
         for (n, &(index, content, time)) in frames.iter().enumerate() {
             assert_eq!((index, content), (n as u64, n as u64));
             assert!((time - n as f64 / 10.0).abs() < 1e-9, "{time}");
+        }
+    }
+
+    #[test]
+    fn duration_is_in_seconds_and_none_when_the_container_does_not_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = numbered(&dir, 25, 10);
+        assert_eq!(video.duration(), Some(2.5));
+        for unknown in [0, FCS_NOPTS] {
+            unsafe { (*video.format).duration = unknown };
+            assert_eq!(video.duration(), None);
         }
     }
 

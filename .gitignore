@@ -57,9 +57,6 @@ coverage.txt
 /benchmarks/
 # Local ONNX Runtime source reference for the Rust port.
 /onnxruntime/
-# Local fcs-raw study tools and third-party decoder notes.
-/fcs-raw/examples/zz_*
-/fcs-raw/DECODER_RESEARCH.md
 nul
 out.json
 /scripts/

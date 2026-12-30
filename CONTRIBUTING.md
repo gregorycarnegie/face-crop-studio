@@ -208,11 +208,9 @@ cargo +nightly-2026-08-24 fuzz run metadata fuzz/corpus/metadata fuzz/seeds/meta
 The 2 GiB process limit includes sanitizer and corpus bookkeeping; any individual
 allocation is still capped at 512 MiB.
 
-Replace `metadata` with `metadata_roundtrip`, `onnx_initializers`, `color` or `raw` to
-exercise the other parsers. `raw` decodes and develops every camera RAW format with a
-1-megapixel image limit, and checks that reading a stream in parallel pieces gives what
-reading it in one pass does; give it `-max_len=65536`. `metadata` only checks the EXIF
-walkers never panic;
+Replace `metadata` with `metadata_roundtrip`, `onnx_initializers` or `color` to
+exercise the other parsers. The RAW decoder is fuzzed in
+[its own repository](https://github.com/gregorycarnegie/fcs-raw). `metadata` only checks the EXIF walkers never panic;
 `metadata_roundtrip` builds valid JPEG and PNG files around a fuzzed EXIF payload
 and checks the walkers return it exactly. Synthetic seeds cover float payloads,
 malformed shapes, EXIF orientation, and color syntax. CI restores each target's

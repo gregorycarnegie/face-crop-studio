@@ -21,8 +21,6 @@ all = "warn"
 # Not workspace-inherited (see above); keep in step with the root [workspace.dependencies].
 anyhow = "1.0.105"
 crc32fast = "1.5.6"
-# The whole RAW decoder, pure Rust, with its own lockfile pins.
-fcs-raw = { path = "../fcs-raw" }
 image = { version = "0.25.10", default-features = false }
 libfuzzer-sys = "0.4.13"
 prost = "0.14.6"
@@ -47,13 +45,6 @@ bench = false
 [[bin]]
 name = "color"
 path = "fuzz_targets/color.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "raw"
-path = "fuzz_targets/raw.rs"
 test = false
 doc = false
 bench = false
