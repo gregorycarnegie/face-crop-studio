@@ -219,10 +219,8 @@ pub fn load_image<P: AsRef<Path>>(path: P) -> Result<DynamicImage> {
     let path_ref = path.as_ref();
 
     // libjpeg-turbo decodes the fixture corpus about 1.23x faster, and decode is the
-    // largest cost in processing a folder. It disagrees with the `image` decoder by up to
-    // 5/255 on a channel -- the JPEG standard leaves IDCT precision open and both are
-    // valid -- which moves detection boxes by about a pixel. That difference was reviewed
-    // against real crops before this became the default.
+    // largest cost in processing a folder. The `image` decoder gives the same pixels since
+    // zune-jpeg 0.5.19; before that they differed by up to 5/255 on a channel.
     if path_ref
         .extension()
         .and_then(|e| e.to_str())
@@ -459,38 +457,28 @@ mod tests {
 
     #[test]
     fn jpegs_decode_through_libjpeg_turbo_in_both_loaders() {
-        // High-frequency content, where libjpeg-turbo's IDCT and the image crate's differ; the
-        // assert_ne at the end proves this fixture can tell the two decoders apart at all.
+        // Both decoders give the same pixels, but libjpeg-turbo turns a greyscale JPEG into RGB
+        // and the image crate does not, which the assert_eq at the end proves.
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("noise.jpg");
-        let noise = RgbImage::from_fn(64, 48, |x, y| {
-            image::Rgb([
-                ((x * 37 + y * 91) % 256) as u8,
-                ((x * 53 + y * 17) % 256) as u8,
-                ((x * 11 + y * 29) % 256) as u8,
-            ])
+        let path = dir.path().join("grey.jpg");
+        let noise = image::GrayImage::from_fn(64, 48, |x, y| {
+            image::Luma([((x * 37 + y * 91) % 256) as u8])
         });
-        DynamicImage::ImageRgb8(noise)
-            .save(&path)
-            .expect("encode jpeg");
+        noise.save(&path).expect("encode jpeg");
 
-        let turbo = decode_jpeg_turbo(&path, false)
-            .expect("libjpeg-turbo decodes a plain JPEG")
-            .to_rgb8();
-        assert_eq!(turbo.dimensions(), (64, 48));
-        assert_eq!(load_image(&path).expect("load_image").to_rgb8(), turbo);
-        assert_eq!(
-            load_image_raw(&path).expect("load_image_raw").to_rgb8(),
-            turbo
-        );
+        let turbo = decode_jpeg_turbo(&path, false).expect("libjpeg-turbo decodes a plain JPEG");
+        assert_eq!((turbo.width(), turbo.height()), (64, 48));
+        assert_eq!(turbo.color(), image::ColorType::Rgb8);
+        assert_eq!(load_image(&path).expect("load_image"), turbo);
+        assert_eq!(load_image_raw(&path).expect("load_image_raw"), turbo);
 
         let image_crate = ImageReader::open(&path)
             .expect("open")
             .decode()
-            .expect("decode")
-            .to_rgb8();
-        assert_ne!(
-            turbo, image_crate,
+            .expect("decode");
+        assert_eq!(
+            image_crate.color(),
+            image::ColorType::L8,
             "the fixture must separate the two decoders"
         );
     }
