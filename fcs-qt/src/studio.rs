@@ -45,6 +45,7 @@ mod publish;
 mod queue;
 mod settings;
 mod video;
+mod zoom;
 
 use camera::frame_faces;
 use develop::Develop;
@@ -56,6 +57,7 @@ use publish::{faces, file_name, photos, thumb_key};
 use queue::{History, clamped_box};
 use settings::merge;
 use video::Videos;
+use zoom::Zoom;
 
 enum Status {
     Queued,
@@ -205,6 +207,7 @@ pub struct Studio {
     image: Option<(u64, Arc<DynamicImage>)>,
     renders: Renders,
     canvases: Canvases,
+    zoom: Zoom,
     history: History,
     develop: Develop,
     started: Instant,
@@ -236,6 +239,8 @@ pub struct Studio {
     tilt: f64,
     /// What the Develop tab shows: see `publish_develop`.
     develop_json: Value,
+    /// The sharp part of a zoomed photo, or null: see `show_zoom`.
+    zoomed: Value,
     previews: Vec<Value>,
     presets: Vec<Value>,
     image_filter: String,
@@ -312,6 +317,7 @@ impl Default for Studio {
             image: None,
             renders: Renders::default(),
             canvases: Canvases::default(),
+            zoom: Zoom::default(),
             history: History::default(),
             develop: Develop::default(),
             started: Instant::now(),
@@ -337,6 +343,7 @@ impl Default for Studio {
             quarter_turns: 0,
             tilt: 0.0,
             develop_json: json!({ "available": false }),
+            zoomed: Value::Null,
             previews: Vec::new(),
             presets,
             image_filter: name_filter(
@@ -463,6 +470,7 @@ impl Studio {
     );
     qproperty!("tilt", Member = tilt, Notify = image_changed);
     qproperty!("develop", Member = develop_json, Notify = develop_changed);
+    qproperty!("zoomed", Member = zoomed, Notify = zoomed_changed);
     qproperty!("previews", Member = previews, Notify = previews_changed);
     qproperty!("presets", Member = presets, Constant);
     qproperty!("imageFilter", Member = image_filter, Constant);
@@ -526,6 +534,8 @@ impl Studio {
     fn image_changed(&mut self);
     #[qsignal(qml_name = "developChanged")]
     fn develop_changed(&mut self);
+    #[qsignal(qml_name = "zoomedChanged")]
+    fn zoomed_changed(&mut self);
     #[qsignal(qml_name = "previewsChanged")]
     fn previews_changed(&mut self);
     #[qsignal(qml_name = "settingsChanged")]
@@ -778,6 +788,13 @@ impl Studio {
     #[qslot(qml_name = "setTilt")]
     fn set_tilt(&mut self, degrees: f64) {
         self.turn_current(|turn| turn.tilt_deg = degrees.clamp(-45.0, 45.0) as f32);
+    }
+
+    /// The canvas shows this part of the photo, in fractions of it, `side` screen pixels long:
+    /// larger than its own copy is sharp at. With a `side` of 0 that copy is enough.
+    #[qslot(qml_name = "zoomTo")]
+    fn zoom_to_part(&mut self, x: f64, y: f64, w: f64, h: f64, side: i32) {
+        self.zoom_to([x, y, w, h], side);
     }
 
     /// Get the current photo ready for the Develop tab, which shows it.

@@ -27,6 +27,7 @@ QtObject {
     property int imageHeight: 0
     property var faces: []
     property var previews: []
+    property var zoomed: null
     property var develop: ({ "available": false })
     property bool canUndo: false
     property bool canRedo: false
@@ -72,6 +73,7 @@ QtObject {
         return calls.filter(c => c.name === name)
     }
 
+    function zoomTo() { record("zoomTo", arguments) }
     function addFace() { record("addFace", arguments) }
     function addFiles() { record("addFiles", arguments) }
     function cancelVideos() { record("cancelVideos", arguments) }

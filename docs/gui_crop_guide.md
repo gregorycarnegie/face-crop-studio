@@ -30,6 +30,7 @@ The window has three parts:
 - **Draw a face** (`D`) adds a face the detector missed: drag over the face, or press `Esc` to cancel. `Esc` also deselects the active box.
 - Undo (`Ctrl+Z`) and redo (`Ctrl+Y` or `Ctrl+Shift+Z`) step through the current photo's box edits and face selection. Setting changes are not part of this history.
 - **Zoom** with the mouse wheel, `Ctrl++` and `Ctrl+-`; `Ctrl+0` fits the photo to the window.
+  A zoomed photo turns sharp a moment after it stops moving.
 - **Rotate left**, **Rotate right** and **Straighten** turn the photo, then find its faces again. Straighten waits until you let go of its slider. A re-run replaces any hand edits on that photo.
 
 ## Crop Tab

@@ -199,12 +199,12 @@ impl Studio {
                 if self.current_uid() != Some(uid) {
                     return;
                 }
-                self.image = Some((uid, Arc::new(image)));
                 if !self.canvases.contains(uid) {
                     let keep = self.current_uid();
                     self.canvases.put(uid, canvas, keep);
                     self.publish_image();
                 }
+                self.hold_image(uid, Arc::new(image));
                 self.request_previews();
             }
             // Read once already, so the file changed or went away since.

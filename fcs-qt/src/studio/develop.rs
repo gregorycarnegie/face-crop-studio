@@ -306,7 +306,7 @@ impl Studio {
                     .is_some_and(|e| (e.uid, e.turn) == (uid, turn) && e.edit == Some(edit));
                 match image {
                     Ok(Some(image)) if same => {
-                        studio.image = Some((uid, Arc::new(image)));
+                        studio.hold_image(uid, Arc::new(image));
                         studio.request_previews();
                     }
                     Ok(_) => {}

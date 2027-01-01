@@ -291,7 +291,8 @@ pub fn thumb(image: &DynamicImage) -> RgbImage {
     scaled(image, THUMB_SIDE)
 }
 
-fn scaled(image: &DynamicImage, side: u32) -> RgbImage {
+/// `image` shrunk to at most `side` on its longest.
+pub fn scaled(image: &DynamicImage, side: u32) -> RgbImage {
     let (w, h) = fit(image.width(), image.height(), side);
     fcs_base::resize_image(image, w, h, image::imageops::FilterType::Triangle)
 }
