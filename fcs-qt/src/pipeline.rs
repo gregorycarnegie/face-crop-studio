@@ -8,18 +8,23 @@ use fcs_base::{
 use fcs_core::{BoundingBox, Detection, EyeRefiner, FaceDetector};
 use fcs_utils::{
     EnhancementRuntime, FinishedCrop, MetadataContext, OutputClaims, OutputOptions, Quality,
-    QualityFilter, append_suffix_to_filename, config::AppSettings, estimate_sharpness, load_image,
-    load_image_raw, save_dynamic_image,
+    QualityFilter, append_suffix_to_filename,
+    config::AppSettings,
+    estimate_sharpness,
+    image_utils::is_raw_path,
+    load_image, load_image_raw,
+    raw_edit::{DevelopParams, RawEditor, read_edit},
+    save_dynamic_image,
 };
 use image::{DynamicImage, RgbImage, RgbaImage};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 /// Longest side of the copy the canvas shows. The face boxes are positioned in fractions of
 /// the image, so the canvas never needs the full resolution.
-const CANVAS_SIDE: u32 = 2048;
+pub const CANVAS_SIDE: u32 = 2048;
 /// Longest side of a queue thumbnail (48 px at up to 4x).
 const THUMB_SIDE: u32 = 192;
 /// Longest side of a result preview card.
@@ -122,7 +127,12 @@ pub struct Turn {
     pub tilt_deg: f32,
 }
 
+/// A camera RAW photo's settings in the Develop tab, or none if it is as it came.
+pub type Edit = Option<DevelopParams>;
+
 pub struct Detected {
+    /// The edit the faces were found on.
+    pub edit: Edit,
     pub image: Arc<DynamicImage>,
     pub faces: Vec<Face>,
     pub canvas: RgbImage,
@@ -163,13 +173,22 @@ impl Source {
             Self::Memory { .. } | Self::Frame { .. } => None,
         }
     }
+
+    /// The file behind the photo if it is a camera RAW one, which the Develop tab can edit.
+    pub fn raw(&self) -> Option<&Path> {
+        self.file().filter(|path| is_raw_path(path))
+    }
 }
 
 /// Decode `source`, a file turned upright by its EXIF orientation when `orient` (the
-/// "Auto-orient via EXIF" setting), then turned by `turn`. Detection, previews and export all
+/// "Auto-orient via EXIF" setting), with `edit`, then turned by `turn`. Detection, previews and export all
 /// load through here, so the boxes found on one decode land on the same pixels in the others.
-pub fn load(source: &Source, orient: bool, turn: Turn) -> Result<DynamicImage> {
+pub fn load(source: &Source, orient: bool, turn: Turn, edit: &Edit) -> Result<DynamicImage> {
     let image = match source {
+        Source::File(path) if let Some(edit) = edit => RawEditor::open(path)
+            .and_then(|editor| editor.render(edit, None, &AtomicBool::new(false)))
+            .and_then(|image| image.context("the render was stopped"))
+            .map(DynamicImage::ImageRgb8),
         Source::File(path) if orient => load_image(path),
         Source::File(path) => load_image_raw(path),
         Source::Memory { image, .. } => Ok((**image).clone()),
@@ -193,16 +212,37 @@ pub fn apply_turn(image: DynamicImage, turn: Turn) -> DynamicImage {
     fcs_core::rotate_photo(&image, turn.tilt_deg).unwrap_or(image)
 }
 
-/// Load `path`, find and refine its faces with `settings` (the confidence floor and the rest),
-/// and make the canvas and queue copies.
+/// Load `source`, find and refine its faces with `settings` (the confidence floor and the rest),
+/// and make the canvas and queue copies. `edit` is `None` until it is known.
 pub fn detect(
     engine: &Engine,
     source: &Source,
     orient: bool,
     turn: Turn,
+    edit: Option<Edit>,
     settings: &DetectionSettings,
 ) -> Result<Detected> {
-    let image = load(source, orient, turn)?;
+    // The first time, the edit is the one saved beside the photo. One that cannot be followed
+    // must not cost the photo.
+    let saved = || {
+        let edit = read_edit(source.raw()?);
+        edit.unwrap_or_else(|err| {
+            log::warn!("{err:#}");
+            None
+        })
+    };
+    let first = edit.is_none();
+    let mut edit = edit.unwrap_or_else(saved);
+    let mut loaded = load(source, orient, turn, &edit);
+    if let Err(err) = &loaded
+        && first
+        && edit.is_some()
+    {
+        log::warn!("{err:#}");
+        edit = None;
+        loaded = load(source, orient, turn, &edit);
+    }
+    let image = loaded?;
     // Cheap: the same loaded model under other thresholds.
     let mut output = engine
         .detector
@@ -224,7 +264,8 @@ pub fn detect(
         .collect();
     Ok(Detected {
         canvas: canvas(&image),
-        thumb: scaled(&image, THUMB_SIDE),
+        thumb: thumb(&image),
+        edit,
         image: Arc::new(image),
         faces,
     })
@@ -243,6 +284,11 @@ fn face_quality(image: &DynamicImage, detection: &Detection) -> Quality {
 /// The copy of a photo the canvas shows.
 pub fn canvas(image: &DynamicImage) -> RgbImage {
     scaled(image, CANVAS_SIDE)
+}
+
+/// The copy of a photo its queue row shows.
+pub fn thumb(image: &DynamicImage) -> RgbImage {
+    scaled(image, THUMB_SIDE)
 }
 
 fn scaled(image: &DynamicImage, side: u32) -> RgbImage {
@@ -518,8 +564,15 @@ mod tests {
         std::fs::create_dir_all(&out).expect("temp dir");
         let source = Source::File(root.join("samples/sample_01.jpg"));
 
-        let detected =
-            detect(&engine, &source, true, Turn::default(), &settings.detection).expect("detect");
+        let detected = detect(
+            &engine,
+            &source,
+            true,
+            Turn::default(),
+            None,
+            &settings.detection,
+        )
+        .expect("detect");
         assert_eq!(detected.faces.len(), 1);
         // sample_01 is 1024 square: under both limits, the canvas keeps it whole.
         assert_eq!(detected.canvas.dimensions(), (1024, 1024));
@@ -629,14 +682,15 @@ mod tests {
     fn quarter_turns_swap_the_sides_and_a_tilt_keeps_them() {
         let file =
             Source::File(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/sample_01.jpg"));
-        let raw = load(&file, true, Turn::default()).unwrap();
+        let raw = load(&file, true, Turn::default(), &None).unwrap();
         // A 1024 square would hide a missed swap, so a portrait crop of it, held in memory as a
         // camera snapshot is.
         let portrait = Source::Memory {
             name: PathBuf::from("Snapshot 1.png"),
             image: Arc::new(raw.crop_imm(0, 0, 600, 1000)),
         };
-        let turn = |quarters, tilt_deg| load(&portrait, true, Turn { quarters, tilt_deg }).unwrap();
+        let turn =
+            |quarters, tilt_deg| load(&portrait, true, Turn { quarters, tilt_deg }, &None).unwrap();
         let (turned, tilted) = (turn(1, 0.0), turn(2, 5.0));
         assert_eq!((turned.width(), turned.height()), (1000, 600));
         assert_eq!((tilted.width(), tilted.height()), (600, 1000));

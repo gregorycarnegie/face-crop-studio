@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 24 more camera RAW extensions open in the CLI and the desktop app: GPR, CRW, NRW, ARQ, SR2,
   SRF, RAW, RWL, ORI, 3FR, FFF, IIQ, MOS, STI, DCR, KDC, MRW, MDC, ERF, MEF, X3F, ARI and LRI,
   and Casio's CAM.
+- The desktop app has a **Develop** tab for camera RAW photos: white balance, exposure, tones,
+  colour, sharpening, noise and lens corrections, with undo, and a button that copies them to
+  the other RAW photos. They are saved in an `.xmp` file beside each photo, and the photo itself
+  is never changed. The CLI does not read these settings yet.
 
 ### Changed
 

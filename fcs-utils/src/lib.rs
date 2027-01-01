@@ -51,6 +51,9 @@ pub mod output;
 pub mod process_env;
 /// Image quality analysis (Laplacian variance blur detection).
 pub mod quality;
+/// Editing camera RAW photos, with the edits in XMP sidecars.
+#[cfg(feature = "raw")]
+pub mod raw_edit;
 /// Shape metadata and masking helpers for custom crop geometry.
 pub mod shape;
 /// Webcam capture utilities for real-time face detection.

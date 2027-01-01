@@ -54,9 +54,14 @@ pub(super) fn run_export_batch(
         {
             return Ok(image.clone());
         }
-        pipeline::load(&job.source, settings.crop.auto_orient_exif, job.turn)
-            .map(Arc::new)
-            .map_err(|err| format!("{err:#}"))
+        pipeline::load(
+            &job.source,
+            settings.crop.auto_orient_exif,
+            job.turn,
+            &job.edit,
+        )
+        .map(Arc::new)
+        .map_err(|err| format!("{err:#}"))
     };
 
     let finish_loaded =
@@ -201,6 +206,7 @@ impl Studio {
                 uid: e.uid,
                 source: e.source.clone(),
                 turn: e.turn,
+                edit: e.edit.clone().flatten(),
                 detected: e.faces.len(),
                 mapped: e.mapped.clone(),
                 faces: e
@@ -391,6 +397,7 @@ mod tests {
                     name: dir.join("clip_f04.y4m"),
                 },
                 turn: Turn::default(),
+                edit: None,
                 detected: 1,
                 faces: vec![(0, manual.clone())],
                 mapped: None,
@@ -403,6 +410,7 @@ mod tests {
                     name: dir.join("missing_f00.y4m"),
                 },
                 turn: Turn::default(),
+                edit: None,
                 detected: 1,
                 faces: vec![(0, manual.clone())],
                 mapped: None,
@@ -415,6 +423,7 @@ mod tests {
                     name: dir.join("clip_f01.y4m"),
                 },
                 turn: Turn::default(),
+                edit: None,
                 detected: 1,
                 faces: vec![(0, manual)],
                 mapped: None,
@@ -441,6 +450,45 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_raw_photo_exports_as_edited() {
+        let (settings, engine) = export_test_engine();
+        let dir = std::env::temp_dir().join(format!("fcs-qt-edit-export-{}", std::process::id()));
+        let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/raw/linear.dng");
+        let brightness = |name: &str, exposure: Option<f32>| {
+            let job = ExportJob {
+                uid: 1,
+                source: Source::File(raw.clone()),
+                turn: Turn::default(),
+                edit: exposure.map(|stops| {
+                    let mut edit = fcs_utils::raw_edit::unedited();
+                    edit.exposure = stops;
+                    edit
+                }),
+                detected: 1,
+                faces: vec![(
+                    0,
+                    Face::manual(BoundingBox {
+                        x: 8.0,
+                        y: 8.0,
+                        width: 24.0,
+                        height: 24.0,
+                    }),
+                )],
+                mapped: None,
+            };
+            let out = dir.join(name);
+            fs::create_dir_all(&out).unwrap();
+            let claims = OutputClaims::new(OverwritePolicy::KeepBoth);
+            let done = run_export_batch(&engine, &[job], &settings, None, &out, &claims, |_| {});
+            assert_eq!(done[0].0.exported, 1, "{:?}", done[0].1);
+            let crop = image::open(out.join("linear_face_01.png")).unwrap();
+            crop.to_rgb8().iter().map(|&v| u64::from(v)).sum::<u64>()
+        };
+        assert!(brightness("lighter", Some(1.0)) > brightness("plain", None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_panicking_worker_disconnects_the_producer_and_reports_unfinished_jobs() {
         let (mut settings, engine) = export_test_engine();
         settings.batch_parallelism = Some(1);
@@ -461,6 +509,7 @@ mod tests {
                     name: PathBuf::from(format!("frame-{uid}.mp4")),
                 },
                 turn: Turn::default(),
+                edit: None,
                 detected: 1,
                 faces: vec![(0, face.clone())],
                 mapped: None,

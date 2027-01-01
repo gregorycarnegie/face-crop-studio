@@ -85,22 +85,11 @@ fn is_raw_extension(ext: &str) -> bool {
 /// read of it, the rest black.
 #[cfg(feature = "raw")]
 fn load_raw_image(path: &Path) -> Result<DynamicImage> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("failed to open image {}", path.display()))?;
-    // A panic on a file nobody has tried yet must cost that file, not the batch.
-    let decoded = std::panic::catch_unwind(|| -> fcs_raw::Result<_> {
-        let raw = fcs_raw::decode(&bytes)?;
-        Ok((raw.develop()?, raw.orientation, raw.partial))
-    });
-    let (developed, orientation, partial) = decoded
-        .map_err(|_| anyhow::anyhow!("RAW decoder panicked on {}", path.display()))?
-        .map_err(|e| anyhow::anyhow!("failed to decode RAW image {}: {e}", path.display()))?;
-    if partial {
-        log::warn!(
-            "{} is damaged: the part that could not be read is black",
-            path.display()
-        );
-    }
+    let raw = decode_raw(path)?;
+    let orientation = raw.orientation;
+    let developed = guarded(|| raw.develop())
+        .and_then(|developed| Ok(developed?))
+        .with_context(|| format!("failed to decode RAW image {}", path.display()))?;
 
     let (width, height) = (developed.width as u32, developed.height as u32);
     let rgb = RgbImage::from_raw(width, height, developed.pixels)
@@ -113,6 +102,40 @@ fn load_raw_image(path: &Path) -> Result<DynamicImage> {
         image.apply_orientation(o);
     }
     Ok(image)
+}
+
+/// The sensor's samples in a camera RAW file, warning of a damaged one.
+#[cfg(feature = "raw")]
+pub(crate) fn decode_raw(path: &Path) -> Result<fcs_raw::Raw> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to open image {}", path.display()))?;
+    let raw = guarded(|| fcs_raw::decode(&bytes))
+        .and_then(|raw| Ok(raw?))
+        .with_context(|| format!("failed to decode RAW image {}", path.display()))?;
+    if raw.partial {
+        log::warn!(
+            "{} is damaged: the part that could not be read is black",
+            path.display()
+        );
+    }
+    Ok(raw)
+}
+
+/// `work`, with a panic made an error: on a file nobody has tried yet it must cost that file,
+/// not the batch.
+#[cfg(feature = "raw")]
+pub(crate) fn guarded<T>(work: impl FnOnce() -> T) -> Result<T> {
+    // Nothing that a panic leaves half done is used again.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .map_err(|_| anyhow::anyhow!("the RAW decoder panicked"))
+}
+
+/// Whether the given path's extension is a camera RAW format's.
+#[cfg(feature = "raw")]
+pub fn is_raw_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_raw_extension)
 }
 
 /// Returns `true` if `ext` (case-insensitive) is a HEIC/HEIF container routed through
@@ -569,6 +592,17 @@ mod tests {
         assert!(!is_raw_extension("png"));
         // The `image` crate opens these, so one listed as RAW too would change decoder.
         assert!(!STANDARD_EXTENSIONS.iter().any(|e| is_raw_extension(e)));
+    }
+
+    #[cfg(feature = "raw")]
+    #[rstest]
+    #[case("photos/shot.NEF", true)]
+    #[case("photos.nef/shot.png", false)]
+    #[case("photos.nef/shot", false)]
+    #[case("shot.jpg", false)]
+    #[case("nef", false)]
+    fn a_raw_path_is_told_by_its_extension(#[case] path: &str, #[case] raw: bool) {
+        assert_eq!(is_raw_path(Path::new(path)), raw);
     }
 
     /// A 64x48 PEF, then the same one saying it was shot upright (EXIF orientation 6).

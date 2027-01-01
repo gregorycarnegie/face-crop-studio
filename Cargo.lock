@@ -1468,6 +1468,8 @@ dependencies = [
  "jxl-oxide",
  "quick-xml 0.43.0",
  "rayon",
+ "serde",
+ "serde_json",
  "vstd",
  "wide",
  "zune-jpeg",

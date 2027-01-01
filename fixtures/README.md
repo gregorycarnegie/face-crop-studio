@@ -15,6 +15,8 @@ or sensitive information; prefer synthetic or cleared data.
   rebuilds them (see below). This folder used to hold local photographs with no
   licence to redistribute, which is why it was git-ignored and CI never ran the tests
   that needed it.
+- `fixtures/raw/` — **committed.** `linear.dng`, a synthetic 60 x 40 linear DNG of coloured
+  bars that its orientation turns upright, for the tests of editing RAW photos.
 - `fixtures/opencv/` — **no longer used by any test.** These were OpenCV YuNet's
   detections, and `cli_detections_match_opencv_parity_samples` compared this
   project against them. That test went with YuNet: the scores are on a different

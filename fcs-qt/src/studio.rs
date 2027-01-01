@@ -7,7 +7,7 @@
 
 use crate::{
     images::{self, Pixels},
-    pipeline::{self, Detected, Engine, Face, PhotoExport, Source, Turn},
+    pipeline::{self, Detected, Edit, Engine, Face, PhotoExport, Source, Turn},
 };
 use fcs_base::settings::{DetectionSettings, GpuSettings};
 use fcs_core::BoundingBox;
@@ -36,6 +36,7 @@ use std::{
 };
 
 mod camera;
+mod develop;
 mod engine;
 mod export;
 mod mapping;
@@ -46,6 +47,7 @@ mod settings;
 mod video;
 
 use camera::frame_faces;
+use develop::Develop;
 use engine::gpu_key;
 use export::{encode_report, run_export_batch, write_report};
 use mapping::is_mapping_file;
@@ -65,7 +67,9 @@ struct Entry {
     uid: u64,
     source: Source,
     turn: Turn,
-    /// Bumped each time the photo is detected again, so its thumbnail gets a new URL and QML's
+    /// Not known until the first detection has read the photo's sidecar.
+    edit: Option<Edit>,
+    /// Bumped each time the photo is detected again or edited, so its thumbnail gets a new URL and QML's
     /// image cache cannot show the old one.
     rev: u32,
     status: Status,
@@ -144,6 +148,7 @@ struct DetectJob {
     source: Source,
     orient: bool,
     turn: Turn,
+    edit: Option<Edit>,
     detection: DetectionSettings,
 }
 
@@ -151,6 +156,7 @@ struct ExportJob {
     uid: u64,
     source: Source,
     turn: Turn,
+    edit: Edit,
     detected: usize,
     faces: Vec<(usize, Face)>,
     mapped: Option<String>,
@@ -166,8 +172,8 @@ struct ReportRow {
     error: Option<String>,
 }
 
-/// The current photo's faces and their export selection, as undo restores them.
-type Snapshot = (Vec<Face>, Vec<bool>);
+/// The current photo's faces, their export selection and its edit, as undo restores them.
+type Snapshot = (Vec<Face>, Vec<bool>, Edit);
 /// Undo steps kept per photo, as in fcs-gui.
 const UNDO_LIMIT: usize = 50;
 /// The smallest box an edit leaves, in photo pixels.
@@ -200,6 +206,7 @@ pub struct Studio {
     renders: Renders,
     canvases: Canvases,
     history: History,
+    develop: Develop,
     started: Instant,
 
     ready: bool,
@@ -227,6 +234,8 @@ pub struct Studio {
     can_redo: bool,
     quarter_turns: i32,
     tilt: f64,
+    /// What the Develop tab shows: see `publish_develop`.
+    develop_json: Value,
     previews: Vec<Value>,
     presets: Vec<Value>,
     image_filter: String,
@@ -304,6 +313,7 @@ impl Default for Studio {
             renders: Renders::default(),
             canvases: Canvases::default(),
             history: History::default(),
+            develop: Develop::default(),
             started: Instant::now(),
             ready: false,
             engine_label: String::new(),
@@ -326,6 +336,7 @@ impl Default for Studio {
             can_redo: false,
             quarter_turns: 0,
             tilt: 0.0,
+            develop_json: json!({ "available": false }),
             previews: Vec::new(),
             presets,
             image_filter: name_filter(
@@ -393,6 +404,7 @@ impl Drop for Studio {
     /// would hang a close mid-export). The OS reclaims the device.
     fn drop(&mut self) {
         self.videos.stop_all();
+        self.develop.finish_saving();
         drop(self.gpu_work.write().unwrap_or_else(|e| e.into_inner()));
         if let Some(engine) = self.engine.take() {
             std::mem::forget(engine);
@@ -450,6 +462,7 @@ impl Studio {
         Notify = image_changed
     );
     qproperty!("tilt", Member = tilt, Notify = image_changed);
+    qproperty!("develop", Member = develop_json, Notify = develop_changed);
     qproperty!("previews", Member = previews, Notify = previews_changed);
     qproperty!("presets", Member = presets, Constant);
     qproperty!("imageFilter", Member = image_filter, Constant);
@@ -511,6 +524,8 @@ impl Studio {
     fn summary_changed(&mut self);
     #[qsignal(qml_name = "imageChanged")]
     fn image_changed(&mut self);
+    #[qsignal(qml_name = "developChanged")]
+    fn develop_changed(&mut self);
     #[qsignal(qml_name = "previewsChanged")]
     fn previews_changed(&mut self);
     #[qsignal(qml_name = "settingsChanged")]
@@ -615,6 +630,7 @@ impl Studio {
             self.current_changed();
         } else {
             self.publish_removed(position);
+            self.publish_develop();
         }
     }
 
@@ -762,6 +778,31 @@ impl Studio {
     #[qslot(qml_name = "setTilt")]
     fn set_tilt(&mut self, degrees: f64) {
         self.turn_current(|turn| turn.tilt_deg = degrees.clamp(-45.0, 45.0) as f32);
+    }
+
+    /// Get the current photo ready for the Develop tab, which shows it.
+    #[qslot(qml_name = "openDevelop")]
+    fn open_develop(&mut self) {
+        self.open_raw();
+    }
+
+    /// Change the current photo's edit: `patch` is merged into its serialized `DevelopParams`, as
+    /// `update`'s is into the settings.
+    #[qslot(qml_name = "updateDevelop")]
+    fn update_develop(&mut self, patch: Value) {
+        self.patch_edit(patch);
+    }
+
+    /// Put the current photo back as it came from the camera.
+    #[qslot(qml_name = "resetDevelop")]
+    fn reset_develop(&mut self) {
+        self.edit_photo(None, "reset");
+    }
+
+    /// Give every other RAW photo the current one's edit.
+    #[qslot(qml_name = "copyDevelop")]
+    fn copy_develop(&mut self) {
+        self.copy_edit();
     }
 
     /// Change any settings: `patch` is merged into the serialized `AppSettings`, so
@@ -1151,6 +1192,7 @@ mod tests {
             uid,
             source: Source::File(PathBuf::from(name)),
             turn: Turn::default(),
+            edit: None,
             rev: 0,
             status,
             size: (100, 100),
