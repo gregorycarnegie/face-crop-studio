@@ -630,6 +630,7 @@ impl Studio {
             self.current_changed();
         } else {
             self.publish_removed(position);
+            self.publish_develop();
         }
     }
 

@@ -486,6 +486,52 @@ mod tests {
         assert!(sum(&lighter) > sum(&plain));
     }
 
+    /// The copy button asks before it replaces an edit, going by these counts.
+    #[test]
+    fn the_copy_counts_follow_other_photos_as_they_load_and_leave() {
+        let entry = |uid, status, edit| Entry {
+            uid,
+            source: Source::File(format!("{uid}.nef").into()),
+            turn: Turn::default(),
+            edit,
+            rev: 0,
+            status,
+            size: (1, 1),
+            faces: Vec::new(),
+            selected: Vec::new(),
+            mapped: None,
+        };
+        let mut studio = Studio::default();
+        studio.entries = vec![
+            entry(1, Status::Done, Some(None)),
+            entry(2, Status::Queued, None),
+        ];
+        studio.pending = 1;
+        studio.current = 0;
+        studio.publish_queue();
+        studio.publish_image();
+        let counts = |studio: &Studio| {
+            let shown = &studio.develop_json;
+            (shown["others"].as_u64(), shown["replaces"].as_u64())
+        };
+        assert_eq!(counts(&studio), (Some(0), Some(0)));
+
+        let mut edit = unedited();
+        edit.exposure = 1.0;
+        let detected = pipeline::Detected {
+            edit: Some(edit),
+            image: Arc::new(DynamicImage::new_rgb8(1, 1)),
+            faces: Vec::new(),
+            canvas: RgbImage::new(1, 1),
+            thumb: RgbImage::new(1, 1),
+        };
+        studio.detected(2, Ok(detected));
+        assert_eq!(counts(&studio), (Some(1), Some(1)));
+
+        studio.remove(1);
+        assert_eq!(counts(&studio), (Some(0), Some(0)));
+    }
+
     #[test]
     fn only_raw_files_can_be_edited() {
         assert!(Source::File("a.NEF".into()).raw().is_some());

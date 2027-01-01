@@ -254,6 +254,8 @@ impl Studio {
                 }
             }
         }
+        // Its saved edit is known now, and copying another's over it must ask first.
+        self.publish_develop();
         self.publish_row(position);
     }
 
