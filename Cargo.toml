@@ -82,8 +82,9 @@ fast_image_resize = { version = "6.2.0", features = ["rayon"] }
 mozjpeg = "0.10.13"
 # Our own camera RAW decoder (https://github.com/gregorycarnegie/fcs-raw). It pins the same vstd as
 # this workspace, so release it first when moving vstd.
-# Only decode and develop are used; `jxl` is for DNGs compressed with JPEG XL.
-fcs-raw = { version = "0.4.0", default-features = false, features = ["jxl"] }
+# `edit` and `metadata` are the Develop tab's: the editor, and its edits in XMP sidecars. `jxl` is
+# for DNGs compressed with JPEG XL.
+fcs-raw = { version = "0.4.0", default-features = false, features = ["edit", "jxl", "metadata"] }
 image = { version = "0.25.10", default-features = false, features = [
     "ico",
     "png",

@@ -25,6 +25,7 @@ fixtures/*
 !/fixtures/golden/
 !/fixtures/oracle/
 !/fixtures/images/
+!/fixtures/raw/
 
 # IDEs / Editors
 .agents/
