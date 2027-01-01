@@ -7,16 +7,10 @@ pub use fcs_raw::edit::{DevelopParams, WhiteBalance};
 use fcs_raw::{
     Error, Raw,
     edit::{Control, Editor, FrameParams, View},
-    metadata::Sidecar,
+    metadata::{Sidecar, xmp::ns},
 };
 use image::RgbImage;
 use std::{path::Path, sync::atomic::AtomicBool};
-
-/// The property of an XMP sidecar that [`fcs_raw`] keeps an edit in; it exports no name for it.
-const RECIPE: (&str, &str) = (
-    "https://github.com/gregorycarnegie/fcs-raw/ns/1.0/",
-    "Develop",
-);
 
 /// Where an edit starts: what [`crate::load_image`] gives, so that the first step of a slider
 /// changes only what it says. That leaves most lens corrections off.
@@ -99,7 +93,7 @@ pub fn read_edit(photo: &Path) -> Result<Option<DevelopParams>> {
 /// alone, and so is everything other programs wrote.
 pub fn save_edit(photo: &Path, edit: Option<&DevelopParams>) -> Result<()> {
     let path = Sidecar::find(photo);
-    let save = || {
+    until_unchanged(|| {
         let mut sidecar = Sidecar::open(&path)?;
         let saved = sidecar.xmp.recipe()?;
         if saved.as_ref() == edit {
@@ -108,20 +102,25 @@ pub fn save_edit(photo: &Path, edit: Option<&DevelopParams>) -> Result<()> {
         match edit {
             Some(edit) => sidecar.xmp.set_recipe(edit),
             None => {
-                sidecar.xmp.remove(RECIPE.0, RECIPE.1);
+                // Where `set_recipe` keeps it.
+                sidecar.xmp.remove(ns::FCS_RAW, "Develop");
             }
         }
         sidecar.save()
-    };
-    let mut saved = save();
-    // Another program saved it in between: make the change to what that wrote.
+    })
+    .with_context(|| format!("couldn't save the edit in {}", path.display()))
+}
+
+/// `save`, up to three times more if another program saved the file in between: each makes the
+/// change to what that wrote.
+fn until_unchanged(mut save: impl FnMut() -> fcs_raw::Result<()>) -> fcs_raw::Result<()> {
     for _ in 0..3 {
-        if !matches!(saved, Err(Error::Changed(_))) {
-            break;
+        match save() {
+            Err(Error::Changed(_)) => {}
+            saved => return saved,
         }
-        saved = save();
     }
-    saved.with_context(|| format!("couldn't save the edit in {}", path.display()))
+    save()
 }
 
 #[cfg(test)]
@@ -168,6 +167,43 @@ mod tests {
         assert_eq!(lighter.dimensions(), plain.dimensions());
         assert!(mean(&lighter) > mean(&plain) + 10.0);
         assert_eq!(render(&edit, Some(30)).dimensions(), (20, 30));
+    }
+
+    #[test]
+    fn lens_corrections_start_off() {
+        let optics = unedited().optics;
+        assert!(!optics.distortion && !optics.vignetting);
+    }
+
+    #[test]
+    fn the_light_the_camera_chose_is_known() {
+        let (_dir, path) = photo();
+        let light = RawEditor::open(&path).expect("opens").as_shot();
+        let (kelvin, tint) = light.expect("the fixture has a colour matrix");
+        assert!((kelvin - 5713.0).abs() < 50.0, "{kelvin} K");
+        assert!((tint - 79.0).abs() < 2.0, "tint {tint}");
+    }
+
+    #[test]
+    fn a_save_is_tried_again_only_if_another_program_came_between() {
+        // `changed` saves that find the file changed, then `last`: how many were made, and the end.
+        let run = |changed: usize, last: fn() -> fcs_raw::Result<()>| {
+            let mut saves = 0;
+            let saved = until_unchanged(|| {
+                saves += 1;
+                if saves <= changed {
+                    Err(Error::Changed("photo.xmp".into()))
+                } else {
+                    last()
+                }
+            });
+            (saves, saved)
+        };
+        let refused = || Err(Error::Inconsistent("no".into()));
+        assert!(matches!(run(0, || Ok(())), (1, Ok(()))));
+        assert!(matches!(run(2, || Ok(())), (3, Ok(()))));
+        assert!(matches!(run(0, refused), (1, Err(Error::Inconsistent(_)))));
+        assert!(matches!(run(9, || Ok(())), (4, Err(Error::Changed(_)))));
     }
 
     #[test]

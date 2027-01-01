@@ -594,6 +594,17 @@ mod tests {
         assert!(!STANDARD_EXTENSIONS.iter().any(|e| is_raw_extension(e)));
     }
 
+    #[cfg(feature = "raw")]
+    #[rstest]
+    #[case("photos/shot.NEF", true)]
+    #[case("photos.nef/shot.png", false)]
+    #[case("photos.nef/shot", false)]
+    #[case("shot.jpg", false)]
+    #[case("nef", false)]
+    fn a_raw_path_is_told_by_its_extension(#[case] path: &str, #[case] raw: bool) {
+        assert_eq!(is_raw_path(Path::new(path)), raw);
+    }
+
     /// A 64x48 PEF, then the same one saying it was shot upright (EXIF orientation 6).
     #[cfg(feature = "raw")]
     #[test]
