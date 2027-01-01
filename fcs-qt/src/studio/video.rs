@@ -194,7 +194,7 @@ impl Studio {
                             name: name.clone(),
                             image,
                         };
-                        pipeline::detect(&engine, &source, false, Turn::default(), &detection)
+                        pipeline::detect(&engine, &source, false, Turn::default(), None, &detection)
                             .map_err(|err| format!("{err:#}"))
                     });
                     let (video, stop) = (path.clone(), stop.clone());
@@ -225,6 +225,7 @@ impl Studio {
             uid: self.next_uid,
             source: Source::Frame { video, time, name },
             turn: Turn::default(),
+            edit: None,
             rev: 0,
             status: Status::Queued,
             size: (0, 0),

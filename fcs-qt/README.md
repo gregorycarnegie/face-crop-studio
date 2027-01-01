@@ -22,7 +22,11 @@ comparisons with fcs-gui below are from that period.
 - The canvas zooms with the mouse wheel or Ctrl +/-/0 and pans by dragging. Photos rotate in
   quarter turns or straighten by up to 45°; either finds the faces again on the turned photo,
   and previews and export use it too.
-- The inspector has four tabs, as fcs-gui's settings do:
+- The inspector has five tabs: fcs-gui's four, and **Develop** before them:
+  - **Develop**: edits the camera RAW photo that is shown: white balance, exposure, tones,
+    texture, clarity, dehaze, colour, sharpening, noise and lens corrections. The canvas, previews
+    and export all follow, undo covers it, and it can be copied to the other RAW photos. The
+    settings are saved in an `.xmp` file beside the photo, which itself is never changed.
   - **Crop**: presets, fcs-gui's aspect-ratio picks (1:1, 4:5, 3:4) or a custom width and height, face size, position (center, thirds, or
     custom X/Y offsets), eye-line align, padding colour, crop overlay, EXIF orientation.
   - **Shape**: all eleven crop shapes, drawn from their real outlines, with their parameters,

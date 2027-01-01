@@ -5,24 +5,35 @@ use super::*;
 /// Photos whose canvas copy is in the image store, oldest first. The list and the store change
 /// together, so a photo is listed exactly while its copy can be shown.
 #[derive(Default)]
-pub(super) struct Canvases(VecDeque<u64>);
+pub(super) struct Canvases {
+    held: VecDeque<(u64, u64)>,
+    /// Numbers each copy, second in `held`: a photo that is drawn again needs a new URL.
+    seq: u64,
+}
 
 impl Canvases {
     pub(super) fn contains(&self, uid: u64) -> bool {
-        self.0.contains(&uid)
+        self.url(uid).is_some()
+    }
+
+    /// Where QML loads photo `uid`'s copy from, if one is held.
+    pub(super) fn url(&self, uid: u64) -> Option<String> {
+        let held = self.held.iter().find(|held| held.0 == uid)?;
+        Some(images::url(&canvas_key(*held)))
     }
 
     /// Hold `canvas` as photo `uid`'s copy, evicting the oldest others past [`CANVAS_CACHE`];
     /// never `keep`'s (the current photo's: it is on screen).
     pub(super) fn put(&mut self, uid: u64, canvas: RgbImage, keep: Option<u64>) {
-        images::put(&canvas_key(uid), Pixels::Rgb(canvas));
-        self.0.retain(|&held| held != uid);
-        self.0.push_back(uid);
-        while self.0.len() > CANVAS_CACHE {
-            let Some(oldest) = self.0.iter().position(|&held| Some(held) != keep) else {
+        self.forget(uid);
+        self.seq += 1;
+        images::put(&canvas_key((uid, self.seq)), Pixels::Rgb(canvas));
+        self.held.push_back((uid, self.seq));
+        while self.held.len() > CANVAS_CACHE {
+            let Some(oldest) = self.held.iter().position(|held| Some(held.0) != keep) else {
                 break;
             };
-            if let Some(evicted) = self.0.remove(oldest) {
+            if let Some(evicted) = self.held.remove(oldest) {
                 images::remove(&canvas_key(evicted));
             }
         }
@@ -30,8 +41,12 @@ impl Canvases {
 
     /// Drop photo `uid`'s copy, if one is held.
     pub(super) fn forget(&mut self, uid: u64) {
-        images::remove(&canvas_key(uid));
-        self.0.retain(|&held| held != uid);
+        self.held.retain(|&held| {
+            if held.0 == uid {
+                images::remove(&canvas_key(held));
+            }
+            held.0 != uid
+        });
     }
 }
 
@@ -85,10 +100,12 @@ impl Studio {
         let turn = self.current_entry().map(|e| e.turn).unwrap_or_default();
         self.quarter_turns = i32::from(turn.quarters);
         self.tilt = f64::from(turn.tilt_deg);
+        self.publish_develop();
         // Shown once its canvas copy is in the store; until then the canvas says it is opening.
-        let Some(entry) = self
+        let Some((entry, image_url)) = self
             .current_entry()
-            .filter(|e| matches!(e.status, Status::Done) && self.canvases.contains(e.uid))
+            .filter(|e| matches!(e.status, Status::Done))
+            .and_then(|e| Some((e, self.canvases.url(e.uid)?)))
         else {
             self.image_url.clear();
             self.faces.clear();
@@ -97,7 +114,6 @@ impl Studio {
         };
         let (w, h) = (entry.size.0.max(1) as f32, entry.size.1.max(1) as f32);
         let core: fcs_core::CropFraming = (&self.settings.crop).into();
-        let image_url = images::url(&canvas_key(entry.uid));
         let size = entry.size;
         let faces = entry
             .faces
@@ -155,20 +171,29 @@ impl Studio {
         };
         let source = entry.source.clone();
         let turn = entry.turn;
+        let edit = entry.edit.clone().flatten();
         let orient = self.settings.crop.auto_orient_exif;
         let handle = self.get_thread_handle();
         thread::spawn(move || {
-            let loaded = pipeline::load(&source, orient, turn)
+            let loaded = pipeline::load(&source, orient, turn, &edit)
                 .map(|image| (pipeline::canvas(&image), image));
-            handle.invoke_mut(move |studio| studio.current_image_loaded(uid, loaded));
+            handle.invoke_mut(move |studio| studio.current_image_loaded(uid, edit, loaded));
         });
     }
 
     pub(super) fn current_image_loaded(
         &mut self,
         uid: u64,
+        edit: Edit,
         loaded: anyhow::Result<(RgbImage, DynamicImage)>,
     ) {
+        // Edited meanwhile: what follows that brings the new pixels.
+        if self
+            .current_entry()
+            .is_some_and(|e| e.uid == uid && e.edit != Some(edit))
+        {
+            return;
+        }
         match loaded {
             Ok((canvas, image)) => {
                 if self.current_uid() != Some(uid) {
@@ -253,8 +278,9 @@ impl Studio {
     }
 }
 
-fn canvas_key(uid: u64) -> String {
-    format!("canvas/{uid}")
+/// Ends in what changes when a photo is drawn again: CanvasView.qml goes by the rest.
+fn canvas_key((uid, seq): (u64, u64)) -> String {
+    format!("canvas/{uid}/{seq}")
 }
 
 /// `shape`'s outline drawn into a `width` x `height` box, as [x, y] fractions of it.
@@ -286,15 +312,26 @@ mod tests {
         assert!(canvases.contains(base), "the current photo's copy stays");
         assert!(!canvases.contains(base + 1), "the oldest other one goes");
         assert!(
-            !images::holds(&canvas_key(base + 1)),
+            !images::holds(&canvas_key((base + 1, 2))),
             "and leaves the store with it"
         );
-        assert!(images::holds(&canvas_key(base + 100)));
-        assert_eq!(canvases.0.len(), CANVAS_CACHE);
+        let first = (base + 100, canvases.seq);
+        assert!(images::holds(&canvas_key(first)));
+        assert_eq!(canvases.held.len(), CANVAS_CACHE);
+
+        let url = canvases.url(base + 100);
+        canvases.put(base + 100, pixel(), Some(base));
+        assert_ne!(
+            canvases.url(base + 100),
+            url,
+            "drawn again, it is loaded again"
+        );
+        assert!(!images::holds(&canvas_key(first)));
+        assert_eq!(canvases.held.len(), CANVAS_CACHE);
 
         canvases.forget(base + 100);
-        assert!(!canvases.contains(base + 100) && !images::holds(&canvas_key(base + 100)));
-        for uid in canvases.0.clone() {
+        assert!(!canvases.contains(base + 100));
+        for (uid, _) in canvases.held.clone() {
             canvases.forget(uid);
         }
     }

@@ -27,6 +27,7 @@ QtObject {
     property int imageHeight: 0
     property var faces: []
     property var previews: []
+    property var develop: ({ "available": false })
     property bool canUndo: false
     property bool canRedo: false
     property real tilt: 0
@@ -89,6 +90,10 @@ QtObject {
     property var existingFiles: []
     function fileExists(url) { record("fileExists", arguments); return existingFiles.indexOf(url) >= 0 }
     function loadMapping() { record("loadMapping", arguments) }
+    function copyDevelop() { record("copyDevelop", arguments) }
+    function openDevelop() { record("openDevelop", arguments) }
+    function resetDevelop() { record("resetDevelop", arguments) }
+    function updateDevelop() { record("updateDevelop", arguments) }
     function openCamera() { record("openCamera", arguments) }
     function paste() { record("paste", arguments) }
     function redo() { record("redo", arguments) }

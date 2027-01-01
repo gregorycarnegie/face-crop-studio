@@ -31,6 +31,7 @@ Rectangle {
             Layout.bottomMargin: 4
             value: UiState.inspectorTab
             options: [
+                { value: "develop", label: qsTr("Develop") },
                 { value: "crop", label: qsTr("Crop") },
                 { value: "shape", label: qsTr("Shape") },
                 { value: "enhance", label: qsTr("Enhance") },
@@ -42,8 +43,9 @@ Rectangle {
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: ["crop", "shape", "enhance", "output"].indexOf(UiState.inspectorTab)
+            currentIndex: ["develop", "crop", "shape", "enhance", "output"].indexOf(UiState.inspectorTab)
 
+            DevelopTab {}
             CropTab {}
             ShapeTab {}
             EnhanceTab {}

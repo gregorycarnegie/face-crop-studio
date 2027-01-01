@@ -158,7 +158,16 @@ Rectangle {
                     anchors.centerIn: parent
                     width: stage.fitWidth * root.zoom
                     height: stage.fitHeight * root.zoom
-                    source: Studio.imageUrl
+                    // A photo drawn again, as the Develop tab does, stays until its new copy is
+                    // in. The URLs of one photo differ in their last part.
+                    readonly property string url: Studio.imageUrl
+                    property string shown: ""
+                    function photoOf(url) { return url.substring(0, url.lastIndexOf("/")) }
+                    onUrlChanged: {
+                        retainWhileLoading = photoOf(url) === photoOf(shown)
+                        source = url
+                    }
+                    onStatusChanged: if (status === Image.Ready) shown = source.toString()
                     sourceSize: Qt.size(2048, 2048)
                     asynchronous: true
                     // Studio keeps the recent canvas copies itself; a second cached copy
@@ -166,7 +175,7 @@ Rectangle {
                     cache: false
                     smooth: true
                     mipmap: root.zoom < 1.5
-                    opacity: status === Image.Ready ? 1 : 0
+                    opacity: status === Image.Ready || (retainWhileLoading && status === Image.Loading) ? 1 : 0
                     Accessible.role: Accessible.Graphic
                     Accessible.name: root.entry?.name ?? ""
 

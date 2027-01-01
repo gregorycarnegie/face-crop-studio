@@ -8,6 +8,8 @@ use super::*;
 pub(super) struct History {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// The setting the last step changed, and when it last did: see [`History::record_run`].
+    run: Option<(String, Instant)>,
 }
 
 impl History {
@@ -18,31 +20,52 @@ impl History {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.run = None;
     }
 
-    /// Undo (`back`) or redo: swap the photo's faces and selection for the step's, keeping
+    /// [`History::record`] for one of the many steps of a dragged slider, `setting`: those that
+    /// follow each other closely are undone together.
+    pub(super) fn record_run(&mut self, before: Snapshot, setting: &str) {
+        let now = Instant::now();
+        let follows = self.run.as_ref().is_some_and(|(last, at)| {
+            last == setting && now.duration_since(*at) < std::time::Duration::from_secs(1)
+        });
+        if !follows {
+            self.record(before);
+        }
+        self.run = Some((setting.to_string(), now));
+    }
+
+    /// Undo (`back`) or redo: swap the photo's faces, selection and edit for the step's, keeping
     /// the swapped-out ones to step back to. False, changing nothing, with no step that way.
     pub(super) fn step(
         &mut self,
         back: bool,
         faces: &mut Vec<Face>,
         selected: &mut Vec<bool>,
+        edit: &mut Edit,
     ) -> bool {
+        self.run = None;
         let (from, to) = if back {
             (&mut self.undo, &mut self.redo)
         } else {
             (&mut self.redo, &mut self.undo)
         };
-        let Some((f, s)) = from.pop() else {
+        let Some((f, s, e)) = from.pop() else {
             return false;
         };
-        to.push((std::mem::replace(faces, f), std::mem::replace(selected, s)));
+        to.push((
+            std::mem::replace(faces, f),
+            std::mem::replace(selected, s),
+            std::mem::replace(edit, e),
+        ));
         true
     }
 
     pub(super) fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.run = None;
     }
 
     pub(super) fn can_undo(&self) -> bool {
@@ -62,6 +85,7 @@ impl Studio {
             uid: self.next_uid,
             source: Source::Memory { name, image },
             turn: Turn::default(),
+            edit: None,
             rev: 0,
             status: Status::Queued,
             size: (0, 0),
@@ -139,6 +163,7 @@ impl Studio {
                 uid: self.next_uid,
                 source: Source::File(path),
                 turn: Turn::default(),
+                edit: None,
                 rev: 0,
                 status: Status::Queued,
                 size: (0, 0),
@@ -169,6 +194,7 @@ impl Studio {
                 source: entry.source.clone(),
                 orient: self.settings.crop.auto_orient_exif,
                 turn: entry.turn,
+                edit: entry.edit.clone(),
                 detection: self.settings.detection.clone(),
             });
         }
@@ -191,6 +217,9 @@ impl Studio {
                 entry.selected = vec![true; found];
                 entry.faces = detected.faces;
                 entry.status = Status::Done;
+                // Edited (copied to, say) while it was being detected: these pixels are old.
+                let edit = entry.edit.get_or_insert_with(|| detected.edit.clone());
+                let stale = *edit != detected.edit;
                 images::put(&thumb_key(uid, entry.rev), Pixels::Rgb(detected.thumb));
                 let keep = self.current_uid();
                 self.canvases.put(uid, detected.canvas, keep);
@@ -208,9 +237,12 @@ impl Studio {
                 if is_current {
                     // New boxes: the old edits no longer apply to anything.
                     self.history.clear();
-                    self.image = Some((uid, detected.image));
+                    self.image = (!stale).then_some((uid, detected.image));
                     self.publish_image();
                     self.request_previews();
+                }
+                if stale {
+                    self.redraw(vec![uid]);
                 }
             }
             Err(err) => {
@@ -244,6 +276,7 @@ impl Studio {
     /// Another photo became current (or none did): start it fitted and fresh.
     pub(super) fn current_changed(&mut self) {
         self.history.clear();
+        self.develop.close();
         self.previews.clear();
         self.previews_changed();
         self.publish_image();
@@ -259,7 +292,11 @@ impl Studio {
         else {
             return;
         };
-        let before = (entry.faces.clone(), entry.selected.clone());
+        let before = (
+            entry.faces.clone(),
+            entry.selected.clone(),
+            entry.edit.clone().flatten(),
+        );
         if edit(entry).is_none() {
             return;
         }
@@ -274,11 +311,18 @@ impl Studio {
         else {
             return;
         };
+        let before = entry.edit.clone().flatten();
+        let mut edit = before.clone();
         if self
             .history
-            .step(back, &mut entry.faces, &mut entry.selected)
+            .step(back, &mut entry.faces, &mut entry.selected, &mut edit)
         {
+            let edited = edit != before;
+            entry.edit = Some(edit);
             self.selection_edited();
+            if edited {
+                self.photo_edited();
+            }
         }
     }
 
@@ -379,7 +423,7 @@ mod tests {
 
     /// Snapshots told apart by their selection alone.
     fn snap(tag: usize) -> Snapshot {
-        (Vec::new(), vec![true; tag])
+        (Vec::new(), vec![true; tag], None)
     }
 
     #[test]
@@ -391,8 +435,8 @@ mod tests {
         assert_eq!(history.undo.len(), UNDO_LIMIT);
         assert_eq!(history.undo[0].1, snap(3).1, "the oldest steps go first");
 
-        let (mut faces, mut selected) = snap(100);
-        assert!(history.step(true, &mut faces, &mut selected));
+        let (mut faces, mut selected, mut edit) = snap(100);
+        assert!(history.step(true, &mut faces, &mut selected, &mut edit));
         assert!(history.can_redo());
         history.record(snap(7));
         assert!(
@@ -402,18 +446,31 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_slider_is_undone_in_one_step_and_another_setting_is_not() {
+        let mut history = History::default();
+        history.record_run(snap(1), "exposure");
+        history.record_run(snap(2), "exposure");
+        assert_eq!(history.undo.len(), 1);
+        assert_eq!(history.undo[0].1, snap(1).1, "back to before the drag");
+        history.record_run(snap(3), "tone.contrast");
+        history.record(snap(4));
+        history.record_run(snap(5), "tone.contrast");
+        assert_eq!(history.undo.len(), 4, "a face edited in between parts them");
+    }
+
+    #[test]
     fn undo_then_redo_restores_the_edit_and_an_empty_side_changes_nothing() {
         let mut history = History::default();
         history.record(snap(1));
-        let (mut faces, mut selected) = snap(2);
+        let (mut faces, mut selected, mut edit) = snap(2);
 
-        assert!(!history.step(false, &mut faces, &mut selected));
+        assert!(!history.step(false, &mut faces, &mut selected, &mut edit));
         assert_eq!(selected, snap(2).1, "nothing to redo yet");
 
-        assert!(history.step(true, &mut faces, &mut selected));
+        assert!(history.step(true, &mut faces, &mut selected, &mut edit));
         assert_eq!(selected, snap(1).1);
         assert!(!history.can_undo());
-        assert!(history.step(false, &mut faces, &mut selected));
+        assert!(history.step(false, &mut faces, &mut selected, &mut edit));
         assert_eq!(selected, snap(2).1);
         assert!(history.can_undo() && !history.can_redo());
 

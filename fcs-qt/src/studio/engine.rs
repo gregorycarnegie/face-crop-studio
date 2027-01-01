@@ -54,6 +54,7 @@ impl Studio {
                             &job.source,
                             job.orient,
                             job.turn,
+                            job.edit,
                             &job.detection,
                         )
                         .map_err(|err| format!("{err:#}")),

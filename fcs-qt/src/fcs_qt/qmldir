@@ -27,6 +27,7 @@ ValueSlider 1.0 ValueSlider.qml
 ColorRow 1.0 ColorRow.qml
 CropOverlay 1.0 CropOverlay.qml
 CropTab 1.0 CropTab.qml
+DevelopTab 1.0 DevelopTab.qml
 EnhanceTab 1.0 EnhanceTab.qml
 InspectorPage 1.0 InspectorPage.qml
 NumberField 1.0 NumberField.qml
