@@ -30,6 +30,7 @@ The window has three parts:
 - **Draw a face** (`D`) adds a face the detector missed: drag over the face, or press `Esc` to cancel. `Esc` also deselects the active box.
 - Undo (`Ctrl+Z`) and redo (`Ctrl+Y` or `Ctrl+Shift+Z`) step through the current photo's box edits and face selection. Setting changes are not part of this history.
 - **Zoom** with the mouse wheel, `Ctrl++` and `Ctrl+-`; `Ctrl+0` fits the photo to the window.
+  A zoomed photo turns sharp a moment after it stops moving.
 - **Rotate left**, **Rotate right** and **Straighten** turn the photo, then find its faces again. Straighten waits until you let go of its slider. A re-run replaces any hand edits on that photo.
 
 ## Crop Tab
@@ -72,6 +73,7 @@ The **Preview** card at the top of the inspector shows the selected faces of the
   - **Custom** writes only the details you choose.
   - **Strip** writes no metadata at all.
   - With Preserve or Custom, you can also write the crop settings and the quality metrics into each crop.
+  - **Include people's names** writes the face's name into the crop, if another program such as Lightroom or digiKam saved one with the photo. It is off at first, and works for JPEG and PNG. The name also shows on the face's box, whether or not this is on.
 - **Quality rules**:
   - **Only the best face per photo** exports only the sharpest selected face of each photo.
   - **Skip photos without a sharp face** leaves out every face of a photo whose best crop is not high quality.
@@ -91,6 +93,7 @@ Changing the confidence floor or the backend finds the faces in every photo agai
 ## Export
 
 - **Export N faces** (`Ctrl+E`) saves every selected face from every photo in the queue to the folder you choose. Its label counts the faces and the line above it counts the photos. While the export runs, the button shows its progress.
+- **Stop** ends an export early, once the photos being saved are finished. **Resume** then saves the remaining photos to the same folder, with their current faces and settings. Photos already saved are not saved again. Clearing the queue or starting a new export removes the choice to resume.
 - Crops are named after their photo and face number, for example `photo_face_01.jpg`.
 - If some crops would replace files already in the folder, the app asks first. **Keep both** saves the new crops with a number added (`photo_face_01(2).jpg`). **Replace** overwrites the old files. **Cancel** stops the export.
 

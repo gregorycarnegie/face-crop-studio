@@ -9,7 +9,7 @@ use log::warn;
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use std::{fs, path::Path};
 
-use super::types::MetadataContext;
+use super::types::{MetadataContext, NamedFace};
 
 pub(super) fn load_png_exif_chunks(source: Option<&Path>) -> Vec<Vec<u8>> {
     let Some(path) = source else {
@@ -87,6 +87,16 @@ pub(super) fn build_png_text_chunk(keyword: &str, value: &str) -> Option<Vec<u8>
         return None;
     }
 
+    png_text(b"tEXt", keyword, value)
+}
+
+/// An XMP `packet` as a PNG holds it: in an uncompressed `iTXt` chunk, which takes any letter.
+fn build_png_xmp_chunk(packet: &str) -> Option<Vec<u8>> {
+    // Not compressed, by method 0, in no language and with no translated keyword.
+    png_text(b"iTXt", "XML:com.adobe.xmp", &format!("\0\0\0\0{packet}"))
+}
+
+fn png_text(kind: &[u8; 4], keyword: &str, value: &str) -> Option<Vec<u8>> {
     let (data_length, capacity) = super::ranges::png_text_layout(keyword.len(), value.len())?;
     let mut data = Vec::with_capacity(data_length);
     data.extend_from_slice(keyword.as_bytes());
@@ -96,14 +106,42 @@ pub(super) fn build_png_text_chunk(keyword: &str, value: &str) -> Option<Vec<u8>
     let length = data_length as u32;
     let mut chunk = Vec::with_capacity(capacity);
     chunk.extend_from_slice(&length.to_be_bytes());
-    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(kind);
     chunk.extend_from_slice(&data);
 
     let mut hasher = Crc32::new();
-    hasher.update(b"tEXt");
+    hasher.update(kind);
     hasher.update(&data);
     chunk.extend_from_slice(&hasher.finalize().to_be_bytes());
     Some(chunk)
+}
+
+/// `face` as the PNG chunk that holds it.
+pub(super) fn png_face_chunk(face: &NamedFace<'_>, size: (u32, u32)) -> Option<Vec<u8>> {
+    build_png_xmp_chunk(&with_face(None, face, size)?)
+}
+
+/// `face`, and `custom_json` if there is any, as the one XMP segment a JPEG may have.
+pub(super) fn jpeg_face_segment(
+    face: &NamedFace<'_>,
+    size: (u32, u32),
+    custom_json: Option<&str>,
+) -> Option<Vec<u8>> {
+    let packet = custom_json.map(custom_xmp_packet);
+    jpeg_xmp_segment(&with_face(packet.as_deref(), face, size)?)
+}
+
+fn with_face(packet: Option<&str>, face: &NamedFace<'_>, size: (u32, u32)) -> Option<String> {
+    #[cfg(feature = "raw")]
+    return crate::face_names::xmp_with_face(packet, face, size)
+        .inspect_err(|err| warn!("couldn't write a face's name: {err:#}"))
+        .ok();
+    // fcs-raw reads the names, so without it there are none to write.
+    #[cfg(not(feature = "raw"))]
+    {
+        let _ = (packet, face, size);
+        None
+    }
 }
 
 pub(super) fn inject_jpeg_metadata(
@@ -137,8 +175,12 @@ pub(super) fn inject_jpeg_metadata(
 }
 
 fn build_jpeg_xmp_segment(json: &str) -> Option<Vec<u8>> {
+    jpeg_xmp_segment(&custom_xmp_packet(json))
+}
+
+fn custom_xmp_packet(json: &str) -> String {
     let encoded = BASE64.encode(json.as_bytes());
-    let packet = format!(
+    format!(
         r#"<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -148,8 +190,10 @@ fn build_jpeg_xmp_segment(json: &str) -> Option<Vec<u8>> {
  </rdf:RDF>
 </x:xmpmeta>
 <?xpacket end="w"?>"#
-    );
+    )
+}
 
+fn jpeg_xmp_segment(packet: &str) -> Option<Vec<u8>> {
     let header = b"http://ns.adobe.com/xap/1.0/\0";
     let payload = [header.as_ref(), packet.as_bytes()].concat();
     let Some(total_len) = super::ranges::jpeg_length(payload.len()) else {

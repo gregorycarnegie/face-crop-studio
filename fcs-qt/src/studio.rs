@@ -45,17 +45,19 @@ mod publish;
 mod queue;
 mod settings;
 mod video;
+mod zoom;
 
 use camera::frame_faces;
 use develop::Develop;
 use engine::gpu_key;
-use export::{encode_report, run_export_batch, write_report};
+use export::{ExportRun, encode_report};
 use mapping::is_mapping_file;
 use preview::{Canvases, Renders, outline};
 use publish::{faces, file_name, photos, thumb_key};
 use queue::{History, clamped_box};
 use settings::merge;
 use video::Videos;
+use zoom::Zoom;
 
 enum Status {
     Queued,
@@ -165,6 +167,8 @@ struct ExportJob {
 /// One photo's line in the export report: fcs-gui's columns, so the reports compare.
 #[derive(Serialize)]
 struct ReportRow {
+    #[serde(skip)]
+    uid: u64,
     image: String,
     outcome: &'static str,
     faces_detected: usize,
@@ -205,6 +209,7 @@ pub struct Studio {
     image: Option<(u64, Arc<DynamicImage>)>,
     renders: Renders,
     canvases: Canvases,
+    zoom: Zoom,
     history: History,
     develop: Develop,
     started: Instant,
@@ -236,6 +241,8 @@ pub struct Studio {
     tilt: f64,
     /// What the Develop tab shows: see `publish_develop`.
     develop_json: Value,
+    /// The sharp part of a zoomed photo, or null: see `show_zoom`.
+    zoomed: Value,
     previews: Vec<Value>,
     presets: Vec<Value>,
     image_filter: String,
@@ -258,8 +265,13 @@ pub struct Studio {
     /// fcs-gui saves it). Empty for Custom.
     preset_name: String,
     exporting: bool,
-    /// The last export's rows, for saving its report afterwards.
-    last_report: Vec<ReportRow>,
+    /// Whether `export_stop` is set, and the photos under way are being finished.
+    export_stopping: bool,
+    export_stop: Arc<AtomicBool>,
+    /// The last export, for resuming it or saving its report afterwards.
+    last_export: ExportRun,
+    /// Whether `last_export` was stopped with faces left.
+    can_resume: bool,
     has_report: bool,
     export_progress: f64,
     log: Vec<Value>,
@@ -312,6 +324,7 @@ impl Default for Studio {
             image: None,
             renders: Renders::default(),
             canvases: Canvases::default(),
+            zoom: Zoom::default(),
             history: History::default(),
             develop: Develop::default(),
             started: Instant::now(),
@@ -337,6 +350,7 @@ impl Default for Studio {
             quarter_turns: 0,
             tilt: 0.0,
             develop_json: json!({ "available": false }),
+            zoomed: Value::Null,
             previews: Vec::new(),
             presets,
             image_filter: name_filter(
@@ -363,7 +377,10 @@ impl Default for Studio {
             shape_outline: Vec::new(),
             preset_name: String::new(),
             exporting: false,
-            last_report: Vec::new(),
+            export_stopping: false,
+            export_stop: Arc::default(),
+            last_export: ExportRun::default(),
+            can_resume: false,
             has_report: false,
             export_progress: 0.0,
             log: Vec::new(),
@@ -463,6 +480,7 @@ impl Studio {
     );
     qproperty!("tilt", Member = tilt, Notify = image_changed);
     qproperty!("develop", Member = develop_json, Notify = develop_changed);
+    qproperty!("zoomed", Member = zoomed, Notify = zoomed_changed);
     qproperty!("previews", Member = previews, Notify = previews_changed);
     qproperty!("presets", Member = presets, Constant);
     qproperty!("imageFilter", Member = image_filter, Constant);
@@ -485,6 +503,12 @@ impl Studio {
         Notify = settings_changed
     );
     qproperty!("exporting", Member = exporting, Notify = export_changed);
+    qproperty!(
+        "exportStopping",
+        Member = export_stopping,
+        Notify = export_changed
+    );
+    qproperty!("canResume", Member = can_resume, Notify = export_changed);
     qproperty!("hasReport", Member = has_report, Notify = export_changed);
     qproperty!(
         "exportProgress",
@@ -526,6 +550,8 @@ impl Studio {
     fn image_changed(&mut self);
     #[qsignal(qml_name = "developChanged")]
     fn develop_changed(&mut self);
+    #[qsignal(qml_name = "zoomedChanged")]
+    fn zoomed_changed(&mut self);
     #[qsignal(qml_name = "previewsChanged")]
     fn previews_changed(&mut self);
     #[qsignal(qml_name = "settingsChanged")]
@@ -684,6 +710,8 @@ impl Studio {
             );
         }
         self.current = -1;
+        self.can_resume = false;
+        self.export_changed();
         self.publish_queue();
         self.current_changed();
     }
@@ -778,6 +806,13 @@ impl Studio {
     #[qslot(qml_name = "setTilt")]
     fn set_tilt(&mut self, degrees: f64) {
         self.turn_current(|turn| turn.tilt_deg = degrees.clamp(-45.0, 45.0) as f32);
+    }
+
+    /// The canvas shows this part of the photo, in fractions of it, `side` screen pixels long:
+    /// larger than its own copy is sharp at. With a `side` of 0 that copy is enough.
+    #[qslot(qml_name = "zoomTo")]
+    fn zoom_to_part(&mut self, x: f64, y: f64, w: f64, h: f64, side: i32) {
+        self.zoom_to([x, y, w, h], side);
     }
 
     /// Get the current photo ready for the Develop tab, which shows it.
@@ -880,75 +915,47 @@ impl Studio {
         let Some(engine) = self.engine.clone().filter(|_| !self.exporting) else {
             return;
         };
-        let jobs = self.export_jobs();
-        let total: usize = jobs.iter().map(|job| job.faces.len()).sum();
-        if total == 0 {
+        if self.export_jobs().is_empty() {
             self.toast("Select at least one face to export".into(), String::new());
             return;
         }
-        self.exporting = true;
-        self.export_progress = 0.0;
-        self.export_changed();
-        self.note(
-            "info",
-            format!("Exporting {} from {}", faces(total), photos(jobs.len())),
-        );
-
-        let out_dir = pipeline::url_to_path(&folder_url);
         let overwrite = if policy == "replace" {
             OverwritePolicy::Overwrite
         } else {
             OverwritePolicy::KeepBoth
         };
-        let settings = self.settings.clone();
-        let current = self.image.clone();
-        let handle = self.get_thread_handle();
-        thread::spawn(move || {
-            let claims = OutputClaims::new(overwrite);
-            let outcomes = run_export_batch(
-                &engine,
-                &jobs,
-                &settings,
-                current.as_ref(),
-                &out_dir,
-                &claims,
-                |finished| {
-                    let progress = finished as f64 / total as f64;
-                    handle.invoke_mut(move |studio| {
-                        if progress > studio.export_progress {
-                            studio.export_progress = progress;
-                            studio.export_changed();
-                        }
-                    });
-                },
-            );
-            let mut totals = PhotoExport::default();
-            let mut rows = Vec::with_capacity(jobs.len());
-            for (job, (result, error)) in jobs.iter().zip(outcomes) {
-                rows.push(ReportRow {
-                    image: job.source.name().display().to_string(),
-                    outcome: if result.failed > 0 {
-                        "failed"
-                    } else {
-                        "succeeded"
-                    },
-                    faces_detected: job.detected,
-                    faces_exported: result.exported,
-                    error: error.or_else(|| {
-                        (result.failed > 0)
-                            .then(|| format!("{} faces failed to save", result.failed))
-                    }),
-                });
-                totals.exported += result.exported;
-                totals.skipped += result.skipped;
-                totals.failed += result.failed;
-            }
-            let report = write_report(&rows, &report, &out_dir, &claims);
-            handle.invoke_mut(move |studio| {
-                studio.last_report = rows;
-                studio.export_finished(totals, report, folder_url)
-            });
-        });
+        let run = ExportRun {
+            folder_url,
+            report,
+            claims: OutputClaims::new(overwrite),
+            ..ExportRun::default()
+        };
+        self.run_export(engine, run);
+    }
+
+    /// Stop the running export once the photos under way are saved.
+    #[qslot(qml_name = "stopExport")]
+    fn stop_export(&mut self) {
+        if self.exporting {
+            self.export_stop.store(true, Ordering::Relaxed);
+            self.export_stopping = true;
+            self.export_changed();
+        }
+    }
+
+    /// Go on with a stopped export: save the photos it has not reached, as they are now, into
+    /// the same folder.
+    #[qslot(qml_name = "resumeExport")]
+    fn resume_export(&mut self) {
+        let Some(engine) = self
+            .engine
+            .clone()
+            .filter(|_| self.can_resume && !self.exporting)
+        else {
+            return;
+        };
+        let run = std::mem::take(&mut self.last_export);
+        self.run_export(engine, run);
     }
 
     /// `url` with `.suffix` added when its file name has no extension, as a save dialog's
@@ -976,7 +983,7 @@ impl Studio {
         let json = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        let written = encode_report(&self.last_report, if json { "json" } else { "csv" })
+        let written = encode_report(&self.last_export.rows, if json { "json" } else { "csv" })
             .expect("csv and json always encode")
             .and_then(|bytes| fcs_utils::write_atomically(&path, &bytes));
         self.saved(written, "Report", &path);

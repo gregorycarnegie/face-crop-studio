@@ -7,10 +7,11 @@ use fcs_base::{
 };
 use fcs_core::{BoundingBox, Detection, EyeRefiner, FaceDetector};
 use fcs_utils::{
-    EnhancementRuntime, FinishedCrop, MetadataContext, OutputClaims, OutputOptions, Quality,
-    QualityFilter, append_suffix_to_filename,
+    EnhancementRuntime, FinishedCrop, MetadataContext, NamedFace, OutputClaims, OutputOptions,
+    Quality, QualityFilter, append_suffix_to_filename,
     config::AppSettings,
     estimate_sharpness,
+    face_names::{Turned, face_names},
     image_utils::is_raw_path,
     load_image, load_image_raw,
     raw_edit::{DevelopParams, RawEditor, read_edit},
@@ -100,6 +101,8 @@ pub struct Face {
     pub original: BoundingBox,
     /// Drawn by hand rather than detected.
     pub manual: bool,
+    /// Who it is, where another program saved that with the photo.
+    pub name: Option<String>,
 }
 
 impl Face {
@@ -115,6 +118,7 @@ impl Face {
             quality: Quality::High,
             original: bbox,
             manual: true,
+            name: None,
         }
     }
 }
@@ -252,13 +256,25 @@ pub fn detect(
     if let Some(refiner) = &engine.refiner {
         refiner.refine(&image, &mut output.detections);
     }
+    let boxes: Vec<_> = output.detections.iter().map(|d| d.bbox).collect();
+    let names = source.file().map_or_else(Vec::new, |path| {
+        let turned = Turned {
+            // RAW photos always come upright.
+            upright: orient || source.raw().is_some(),
+            quarters: turn.quarters,
+            tilt_deg: turn.tilt_deg,
+        };
+        face_names(path, (image.width(), image.height()), turned, &boxes)
+    });
     let faces = output
         .detections
         .into_iter()
-        .map(|detection| Face {
+        .zip(names.into_iter().chain(std::iter::repeat(None)))
+        .map(|(detection, name)| Face {
             quality: face_quality(&image, &detection),
             original: detection.bbox,
             manual: false,
+            name,
             detection,
         })
         .collect();
@@ -291,7 +307,8 @@ pub fn thumb(image: &DynamicImage) -> RgbImage {
     scaled(image, THUMB_SIDE)
 }
 
-fn scaled(image: &DynamicImage, side: u32) -> RgbImage {
+/// `image` shrunk to at most `side` on its longest.
+pub fn scaled(image: &DynamicImage, side: u32) -> RgbImage {
     let (w, h) = fit(image.width(), image.height(), side);
     fcs_base::resize_image(image, w, h, image::imageops::FilterType::Triangle)
 }
@@ -392,8 +409,12 @@ pub fn export_photo(
             multi_face: faces.len() > 1,
             suffix: filter.suffix_for(crop.quality).unwrap_or(""),
         };
+        let named = face.name.as_deref().map(|name| NamedFace {
+            name,
+            place: place_in_crop(&face.detection, image, settings),
+        });
         match save_face(
-            &crop, source, face, *index, &naming, settings, out_dir, claims,
+            &crop, source, face, named, *index, &naming, settings, out_dir, claims,
         ) {
             Ok(_) => result.exported += 1,
             Err(err) => {
@@ -446,12 +467,24 @@ pub fn face_path(
     out_dir.join(append_suffix_to_filename(&name, naming.suffix))
 }
 
+/// Where the face is in its crop: the left, top, right and bottom edges, in fractions of it.
+fn place_in_crop(detection: &Detection, image: &DynamicImage, settings: &AppSettings) -> [f32; 4] {
+    let core: fcs_core::CropFraming = (&settings.crop).into();
+    let (width, height) = (image.width(), image.height());
+    let (x, y) = fcs_core::crop_face_center(detection, width, height, &core);
+    let crop = fcs_core::calculate_crop_region(width, height, detection.bbox, &core);
+    let w = detection.bbox.width / crop.width.max(1) as f32 / 2.0;
+    let h = detection.bbox.height / crop.height.max(1) as f32 / 2.0;
+    [x - w, y - h, x + w, y + h]
+}
+
 /// Save one finished crop; `claims` decides whether an existing file is replaced or kept.
 #[allow(clippy::too_many_arguments)] // each is a separate input; a struct for one caller adds nothing
 fn save_face(
     crop: &FinishedCrop,
     source: &Source,
     face: &Face,
+    named: Option<NamedFace>,
     index: usize,
     naming: &Naming,
     settings: &AppSettings,
@@ -475,6 +508,7 @@ fn save_face(
             detection_score: Some(face.detection.score),
             quality: Some(crop.quality),
             quality_score: Some(crop.quality_score),
+            face: named,
         },
     )?;
     Ok(path)

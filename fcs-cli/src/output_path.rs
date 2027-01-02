@@ -109,6 +109,7 @@ pub(crate) fn save_processed_crop(
         detection_score: Some(crop.score),
         quality: Some(crop.quality),
         quality_score: Some(crop.quality_score),
+        face: None,
     };
 
     save_dynamic_image(&crop.image, out_path, output_options, &metadata_ctx)

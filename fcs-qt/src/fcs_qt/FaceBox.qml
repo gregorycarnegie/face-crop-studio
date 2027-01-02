@@ -7,7 +7,7 @@ import QtQuick.Controls
 Item {
     id: root
 
-    // { index, x, y, w, h, score, quality, selected, manual, modified } in photo fractions
+    // { index, name, x, y, w, h, score, quality, selected, manual, modified } in photo fractions
     required property var modelData
     required property real frameWidth
     required property real frameHeight
@@ -49,7 +49,10 @@ Item {
     z: active ? 2 : 1
     activeFocusOnTab: true
     Accessible.role: Accessible.CheckBox
-    Accessible.name: qsTr("Face %1, %2 quality").arg(modelData.index + 1).arg(modelData.quality)
+    // `name` is empty for a face nobody named.
+    readonly property string title: modelData.name ? qsTr("Face %1 · %2").arg(modelData.index + 1).arg(modelData.name)
+                                                   : qsTr("Face %1").arg(modelData.index + 1)
+    Accessible.name: qsTr("%1, %2 quality").arg(title).arg(modelData.quality)
     Accessible.checked: selected
     Accessible.onToggleAction: Studio.toggleFace(modelData.index)
     Keys.onSpacePressed: Studio.toggleFace(modelData.index)
@@ -84,8 +87,8 @@ Item {
     ToolTip.visible: hover.hovered && !move.active && !root.active
     ToolTip.delay: 600
     ToolTip.text: root.modelData.manual
-        ? qsTr("Face %1 · drawn by hand").arg(root.modelData.index + 1)
-        : qsTr("Face %1 · sharpness %2 · %3% confident").arg(root.modelData.index + 1)
+        ? qsTr("%1 · drawn by hand").arg(root.title)
+        : qsTr("%1 · sharpness %2 · %3% confident").arg(root.title)
             .arg(root.modelData.quality.toLowerCase()).arg(Math.round(root.modelData.score * 100))
 
     Rectangle {
@@ -138,6 +141,17 @@ Item {
                 color: root.selected ? Theme.textOnAccent : Theme.ink2
                 font.pixelSize: Theme.caption
                 font.weight: Font.DemiBold
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                // The active face's action bar needs the room on a narrow box.
+                visible: text !== "" && !(root.active && root.width < 280)
+                width: Math.min(implicitWidth, 140)
+                text: root.modelData.name ?? ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: root.selected ? Theme.textOnAccent : Theme.ink2
+                font.pixelSize: Theme.caption
             }
         }
         HoverHandler { cursorShape: Qt.PointingHandCursor }

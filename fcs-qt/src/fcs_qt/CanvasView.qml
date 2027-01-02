@@ -37,6 +37,28 @@ Rectangle {
         flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, photo.y + ry * photo.height - vy))
     }
 
+    // Ask for the part on screen in full detail, or for none when the canvas copy is as sharp.
+    function askSharp() {
+        const copy = Math.min(1, 2048 / Math.max(Studio.imageWidth, Studio.imageHeight, 1))
+        const scale = photo.width * Screen.devicePixelRatio / Math.max(1, Studio.imageWidth)
+        if (!hasImage || copy === 1 || scale <= copy) {
+            if (Studio.zoomed)
+                Studio.zoomTo(0, 0, 0, 0, 0)
+            return
+        }
+        const left = Math.max(0, flick.contentX - photo.x)
+        const top = Math.max(0, flick.contentY - photo.y)
+        const w = Math.min(photo.width - left, flick.width)
+        const h = Math.min(photo.height - top, flick.height)
+        Studio.zoomTo(left / photo.width, top / photo.height, w / photo.width, h / photo.height,
+                      Math.ceil(Math.max(w, h) * Screen.devicePixelRatio))
+    }
+    // What is on screen, as one value to watch; asked for once it has settled.
+    readonly property string view: [Studio.imageUrl, photo.width, flick.width, flick.height,
+                                    flick.contentX, flick.contentY].join()
+    onViewChanged: settle.restart()
+    Timer { id: settle; interval: 120; onTriggered: root.askSharp() }
+
     color: Theme.bg
     // A crop larger than the photo draws past it; keep that out of the side panels.
     clip: true
@@ -180,6 +202,32 @@ Rectangle {
                     Accessible.name: root.entry?.name ?? ""
 
                     Behavior on opacity { OpacityAnimator { duration: Theme.medium; easing.type: Easing.OutCubic } }
+
+                    // The part on screen at full detail, once zoomed past what the copy above holds.
+                    Image {
+                        id: sharp
+
+                        readonly property var part: Studio.zoomed
+                        // Where the picture on screen lies: `part` may be of the next one already.
+                        property var place: null
+
+                        objectName: "sharp"
+                        visible: place !== null && part !== null && part.over === Studio.imageUrl
+                        x: (place?.x ?? 0) * photo.width
+                        y: (place?.y ?? 0) * photo.height
+                        width: (place?.w ?? 0) * photo.width
+                        height: (place?.h ?? 0) * photo.height
+                        source: part?.url ?? ""
+                        asynchronous: true
+                        cache: false
+                        retainWhileLoading: true
+                        onStatusChanged: {
+                            if (status === Image.Ready)
+                                place = part
+                            else if (status === Image.Null)
+                                place = null
+                        }
+                    }
 
                     Rectangle {
                         anchors.fill: parent

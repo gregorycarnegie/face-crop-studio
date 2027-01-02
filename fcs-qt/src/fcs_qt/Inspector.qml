@@ -111,20 +111,33 @@ Rectangle {
             font.pixelSize: Theme.caption
         }
 
-        AppButton {
+        RowLayout {
             Layout.fillWidth: true
             Layout.margins: Theme.pad
             Layout.topMargin: 8
-            implicitHeight: 44
-            variant: "primary"
-            iconPath: Studio.exporting ? "" : Icons.upload
-            text: Studio.exporting ? qsTr("Exporting… %1%").arg(Math.round(Studio.exportProgress * 100))
-                : Studio.selectedTotal === 1 ? qsTr("Export 1 face")
-                : qsTr("Export %1 faces").arg(Studio.selectedTotal)
-            progress: Studio.exporting ? Studio.exportProgress : -1
-            // Stays enabled while exporting so the progress fill is readable; clicks are ignored.
-            enabled: Studio.exporting || (Studio.ready && Studio.selectedTotal > 0)
-            onClicked: if (!Studio.exporting) root.exportRequested()
+            spacing: 8
+
+            AppButton {
+                Layout.fillWidth: true
+                implicitHeight: 44
+                variant: "primary"
+                iconPath: Studio.exporting ? "" : Icons.upload
+                text: Studio.exportStopping ? qsTr("Stopping…")
+                    : Studio.exporting ? qsTr("Exporting… %1%").arg(Math.round(Studio.exportProgress * 100))
+                    : Studio.selectedTotal === 1 ? qsTr("Export 1 face")
+                    : qsTr("Export %1 faces").arg(Studio.selectedTotal)
+                progress: Studio.exporting ? Studio.exportProgress : -1
+                // Stays enabled while exporting so the progress fill is readable; clicks are ignored.
+                enabled: Studio.exporting || (Studio.ready && Studio.selectedTotal > 0)
+                onClicked: if (!Studio.exporting) root.exportRequested()
+            }
+            AppButton {
+                implicitHeight: 44
+                visible: Studio.exporting || Studio.canResume
+                text: Studio.exporting ? qsTr("Stop") : qsTr("Resume")
+                enabled: Studio.exporting ? !Studio.exportStopping : Studio.ready
+                onClicked: Studio.exporting ? Studio.stopExport() : Studio.resumeExport()
+            }
         }
     }
 }

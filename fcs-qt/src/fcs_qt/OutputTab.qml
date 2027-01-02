@@ -79,6 +79,14 @@ InspectorPage {
             on: root.metadata.include_quality_metrics
             onToggledTo: on => root.set({ metadata: { include_quality_metrics: on } })
         }
+        ToggleRow {
+            Layout.fillWidth: true
+            visible: root.metadata.mode !== "strip"
+            text: qsTr("Include people's names")
+            hint: qsTr("Names that other programs saved for the faces. JPEG and PNG only")
+            on: root.metadata.include_face_names
+            onToggledTo: on => root.set({ metadata: { include_face_names: on } })
+        }
     }
 
     Section {

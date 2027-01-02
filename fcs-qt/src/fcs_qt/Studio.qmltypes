@@ -37,6 +37,7 @@ Module {
         Property { name: "quarterTurns"; type: "int"; read: "quarterTurns"; notify: "imageChanged"; isReadonly: true }
         Property { name: "tilt"; type: "double"; read: "tilt"; notify: "imageChanged"; isReadonly: true }
         Property { name: "develop"; type: "QVariant"; read: "develop"; notify: "developChanged"; isReadonly: true }
+        Property { name: "zoomed"; type: "QVariant"; read: "zoomed"; notify: "zoomedChanged"; isReadonly: true }
         Property { name: "previews"; type: "QVariantList"; read: "previews"; notify: "previewsChanged"; isReadonly: true }
         Property { name: "presets"; type: "QVariantList"; read: "presets"; isReadonly: true; isPropertyConstant: true }
         Property { name: "imageFilter"; type: "QString"; read: "imageFilter"; isReadonly: true; isPropertyConstant: true }
@@ -48,6 +49,8 @@ Module {
         Property { name: "presetName"; type: "QString"; read: "presetName"; notify: "settingsChanged"; isReadonly: true }
         Property { name: "shapeOutline"; type: "QVariantList"; read: "shapeOutline"; notify: "settingsChanged"; isReadonly: true }
         Property { name: "exporting"; type: "bool"; read: "exporting"; notify: "exportChanged"; isReadonly: true }
+        Property { name: "exportStopping"; type: "bool"; read: "exportStopping"; notify: "exportChanged"; isReadonly: true }
+        Property { name: "canResume"; type: "bool"; read: "canResume"; notify: "exportChanged"; isReadonly: true }
         Property { name: "hasReport"; type: "bool"; read: "hasReport"; notify: "exportChanged"; isReadonly: true }
         Property { name: "exportProgress"; type: "double"; read: "exportProgress"; notify: "exportChanged"; isReadonly: true }
         Property { name: "log"; type: "QVariantList"; read: "log"; notify: "logChanged"; isReadonly: true }
@@ -73,6 +76,7 @@ Module {
         Signal { name: "summaryChanged" }
         Signal { name: "imageChanged" }
         Signal { name: "developChanged" }
+        Signal { name: "zoomedChanged" }
         Signal { name: "previewsChanged" }
         Signal { name: "settingsChanged" }
         Signal { name: "exportChanged" }
@@ -172,6 +176,14 @@ Module {
             name: "setTilt"
             Parameter { name: "degrees"; type: "double" }
         }
+        Method {
+            name: "zoomTo"
+            Parameter { name: "x"; type: "double" }
+            Parameter { name: "y"; type: "double" }
+            Parameter { name: "w"; type: "double" }
+            Parameter { name: "h"; type: "double" }
+            Parameter { name: "side"; type: "int" }
+        }
         Method { name: "openDevelop" }
         Method {
             name: "updateDevelop"
@@ -196,6 +208,8 @@ Module {
             Parameter { name: "policy"; type: "QString" }
             Parameter { name: "report"; type: "QString" }
         }
+        Method { name: "stopExport" }
+        Method { name: "resumeExport" }
         Method {
             name: "withSuffix"
             type: "QString"

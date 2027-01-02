@@ -153,6 +153,15 @@ impl OutputOptions {
     }
 }
 
+/// A person's face in an exported crop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NamedFace<'a> {
+    /// Who it is.
+    pub name: &'a str,
+    /// Its left, top, right and bottom edges, in fractions of the crop.
+    pub place: [f32; 4],
+}
+
 /// Runtime metadata passed in from the caller when exporting a single crop.
 #[derive(Debug, Clone, Default)]
 pub struct MetadataContext<'a> {
@@ -166,4 +175,6 @@ pub struct MetadataContext<'a> {
     pub quality: Option<Quality>,
     /// Raw Laplacian variance to embed when `include_quality_metrics` is enabled.
     pub quality_score: Option<f64>,
+    /// The face, to embed when `include_face_names` is enabled.
+    pub face: Option<NamedFace<'a>>,
 }

@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   colour, sharpening, noise and lens corrections, with undo, and a button that copies them to
   the other RAW photos. They are saved in an `.xmp` file beside each photo, and the photo itself
   is never changed. The CLI does not read these settings yet.
+- Zooming in the desktop app shows the photo in full detail. It used to enlarge a copy of 2048
+  pixels, so large photos turned soft.
+- An export in the desktop app can be stopped and resumed. **Resume** saves the photos that were
+  not reached into the same folder.
+- The desktop app shows the names that Lightroom, digiKam and other programs saved for the faces
+  in a photo. **Include people's names** in the Output tab writes each name into its JPEG or PNG
+  crop. It is off unless you turn it on.
 
 ### Changed
 

@@ -1,7 +1,71 @@
 //! Exporting crops and writing the report.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+/// An export and what it has saved so far, so that one stopped early can go on with the rest.
+#[derive(Default)]
+pub(super) struct ExportRun {
+    pub(super) folder_url: String,
+    /// The report to write into the folder: "none", "csv" or "json".
+    pub(super) report: String,
+    /// Kept for the whole run: with new claims, a resumed photo could replace the crop of an
+    /// earlier one with the same name.
+    pub(super) claims: OutputClaims,
+    /// One row for each finished photo, in queue order.
+    pub(super) rows: Vec<ReportRow>,
+    pub(super) totals: PhotoExport,
+}
+
+impl ExportRun {
+    /// How many faces are finished, whether or not they were saved.
+    pub(super) fn done(&self) -> usize {
+        self.totals.exported + self.totals.skipped + self.totals.failed
+    }
+
+    /// The `jobs` whose photos are not finished yet.
+    pub(super) fn left(&self, jobs: Vec<ExportJob>) -> Vec<ExportJob> {
+        let done: HashSet<u64> = self.rows.iter().map(|row| row.uid).collect();
+        jobs.into_iter()
+            .filter(|job| !done.contains(&job.uid))
+            .collect()
+    }
+
+    /// Add what became of `jobs`; returns how many faces a stop left unfinished.
+    pub(super) fn add(
+        &mut self,
+        jobs: &[ExportJob],
+        outcomes: Vec<Option<ExportOutcome>>,
+    ) -> usize {
+        let mut left = 0;
+        for (job, outcome) in jobs.iter().zip(outcomes) {
+            let Some((result, error)) = outcome else {
+                left += job.faces.len();
+                continue;
+            };
+            self.rows.push(ReportRow {
+                uid: job.uid,
+                image: job.source.name().display().to_string(),
+                outcome: if result.failed > 0 {
+                    "failed"
+                } else {
+                    "succeeded"
+                },
+                faces_detected: job.detected,
+                faces_exported: result.exported,
+                error: error.or_else(|| {
+                    (result.failed > 0).then(|| format!("{} faces failed to save", result.failed))
+                }),
+            });
+            self.totals.exported += result.exported;
+            self.totals.skipped += result.skipped;
+            self.totals.failed += result.failed;
+        }
+        // Photos get their uids in queue order.
+        self.rows.sort_by_key(|row| row.uid);
+        left
+    }
+}
 
 /// What one photo's export did, and why it failed if it could not be read.
 pub(super) type ExportOutcome = (PhotoExport, Option<String>);
@@ -9,11 +73,15 @@ pub(super) type ExportOutcome = (PhotoExport, Option<String>);
 /// Execute `jobs` across up to `workers` worker threads, returning one [`ExportOutcome`] per job
 /// in the exact order of `jobs`.
 ///
+/// Once `stop` is set no further photo is started, and those not started get `None`. Photos
+/// under way are finished, so no crop is left out of a photo that counts as done.
+///
 /// Ordinary files and in-memory images are claimed directly via `fcs_utils::claim::claim`.
 /// Video frames (`Source::Frame`) are grouped by video file, sorted in timestamp order, and
 /// decoded sequentially through a single open [`fcs_video::Video`] at a time into a bounded
 /// channel — avoiding `O(N * GOP)` redundant seeks/decodes and `workers * cores` FFmpeg decoder
 /// thread contention.
+#[allow(clippy::too_many_arguments)] // each is a separate input; a struct for one caller adds nothing
 pub(super) fn run_export_batch(
     engine: &Engine,
     jobs: &[ExportJob],
@@ -21,8 +89,9 @@ pub(super) fn run_export_batch(
     current: Option<&(u64, Arc<DynamicImage>)>,
     out_dir: &Path,
     claims: &OutputClaims,
+    stop: &AtomicBool,
     on_progress: impl Fn(usize) + Send + Sync,
-) -> Vec<ExportOutcome> {
+) -> Vec<Option<ExportOutcome>> {
     if jobs.is_empty() {
         return Vec::new();
     }
@@ -110,7 +179,7 @@ pub(super) fn run_export_batch(
 
     let worker = |rx: Arc<Mutex<mpsc::Receiver<DecodedFrameJob>>>| {
         // First, drain every non-video job via the lock-free claim counter.
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             let ticket = next_direct.fetch_add(1, Ordering::Relaxed);
             let Some(slot) = fcs_utils::claim::claim(ticket, direct_indices.len()) else {
                 break;
@@ -120,11 +189,14 @@ pub(super) fn run_export_batch(
             record_outcome(idx, finish_loaded(job, load_direct(job)));
         }
         // Next, finish video frames streamed by the single-pass decoder below.
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             let next_frame = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
             let Ok((idx, loaded)) = next_frame else {
                 break;
             };
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             record_outcome(idx, finish_loaded(&jobs[idx], loaded));
         }
     };
@@ -140,10 +212,16 @@ pub(super) fn run_export_batch(
         drop(rx);
 
         'videos: for (video_path, mut frame_jobs) in video_groups {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             frame_jobs.sort_by(|a, b| a.0.total_cmp(&b.0));
             match fcs_video::Video::open(&video_path) {
                 Ok(mut video) => {
                     for (time, idx) in frame_jobs {
+                        if stop.load(Ordering::Relaxed) {
+                            break 'videos;
+                        }
                         let job = &jobs[idx];
                         let loaded = video
                             .frame_at_timestamp(time)
@@ -180,17 +258,20 @@ pub(super) fn run_export_batch(
         }
     });
 
+    let stopped = stop.load(Ordering::Relaxed);
     results
         .into_iter()
         .zip(jobs)
         .map(|(slot, job)| {
             slot.into_inner()
                 .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or_else(|| {
-                    finish_loaded(
-                        job,
-                        Err("Export worker stopped before finishing this photo".into()),
-                    )
+                .or_else(|| {
+                    (!stopped).then(|| {
+                        finish_loaded(
+                            job,
+                            Err("Export worker stopped before finishing this photo".into()),
+                        )
+                    })
                 })
         })
         .collect()
@@ -237,16 +318,65 @@ impl Studio {
         }
     }
 
-    pub(super) fn export_finished(
-        &mut self,
-        totals: PhotoExport,
-        report: Option<String>,
-        folder_url: String,
-    ) {
-        self.exporting = false;
-        self.has_report = !self.last_report.is_empty();
+    /// Export what is left of `run`, which is everything for a new one.
+    pub(super) fn run_export(&mut self, engine: Arc<Engine>, mut run: ExportRun) {
+        let jobs = run.left(self.export_jobs());
+        let left: usize = jobs.iter().map(|job| job.faces.len()).sum();
+        let done = run.done();
+        let total = done + left;
+        self.exporting = true;
+        self.export_stopping = false;
+        self.can_resume = false;
+        self.export_progress = done as f64 / total.max(1) as f64;
         self.export_changed();
+        self.note(
+            "info",
+            format!("Exporting {} from {}", faces(left), photos(jobs.len())),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        self.export_stop = stop.clone();
+        let settings = self.settings.clone();
+        let current = self.image.clone();
+        let handle = self.get_thread_handle();
+        thread::spawn(move || {
+            let out_dir = pipeline::url_to_path(&run.folder_url);
+            let outcomes = run_export_batch(
+                &engine,
+                &jobs,
+                &settings,
+                current.as_ref(),
+                &out_dir,
+                &run.claims,
+                &stop,
+                |finished| {
+                    let progress = (done + finished) as f64 / total as f64;
+                    handle.invoke_mut(move |studio| {
+                        if progress > studio.export_progress {
+                            studio.export_progress = progress;
+                            studio.export_changed();
+                        }
+                    });
+                },
+            );
+            let left = run.add(&jobs, outcomes);
+            // Written after a stop as well; the same claim lets the rest of the run replace it.
+            let report = write_report(&run.rows, &run.report, &out_dir, &run.claims);
+            handle.invoke_mut(move |studio| studio.export_finished(run, left, report));
+        });
+    }
+
+    fn export_finished(&mut self, run: ExportRun, left: usize, report: Option<String>) {
+        self.exporting = false;
+        self.export_stopping = false;
+        self.can_resume = left > 0 && !self.entries.is_empty();
+        self.has_report = !run.rows.is_empty();
+        self.export_changed();
+        let totals = &run.totals;
         let mut message = format!("Exported {}", faces(totals.exported));
+        if left > 0 {
+            message = format!("Export stopped. {message}, {left} left");
+        }
         if totals.skipped > 0 {
             message += &format!(", {} left out by the quality rules", totals.skipped);
         }
@@ -258,7 +388,8 @@ impl Studio {
         if let Some(report) = report {
             self.note("info", report);
         }
-        self.toast(message, folder_url);
+        self.toast(message, run.folder_url.clone());
+        self.last_export = run;
     }
 }
 
@@ -312,6 +443,7 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
         let rows = [
             ReportRow {
+                uid: 1,
                 image: "a.jpg".into(),
                 outcome: "succeeded",
                 faces_detected: 2,
@@ -319,6 +451,7 @@ mod tests {
                 error: None,
             },
             ReportRow {
+                uid: 2,
                 image: "b.jpg".into(),
                 outcome: "failed",
                 faces_detected: 1,
@@ -365,6 +498,115 @@ mod tests {
         (settings, engine)
     }
 
+    /// Six grey frames of 32x32 at 10 a second, each lighter than the last.
+    fn write_clip(path: &Path) {
+        let mut y4m = b"YUV4MPEG2 W32 H32 F10:1 Ip A1:1 C444\n".to_vec();
+        for n in 0..6u8 {
+            y4m.extend_from_slice(b"FRAME\n");
+            y4m.extend(vec![20 + n * 30; 32 * 32]);
+            y4m.extend(vec![128; 32 * 32 * 2]);
+        }
+        fs::write(path, y4m).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_export_resumes_to_the_same_files_as_one_go() {
+        let (mut settings, engine) = export_test_engine();
+        // One worker, so that which of two photos with one name gets the plain one is fixed.
+        settings.batch_parallelism = Some(1);
+        let dir = std::env::temp_dir().join(format!("fcs-qt-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["a", "b"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let grey = |level| image::GrayImage::from_pixel(32, 32, image::Luma([level]));
+        grey(60).save(dir.join("a/same.png")).unwrap();
+        grey(200).save(dir.join("b/same.png")).unwrap();
+        fs::write(dir.join("damaged.png"), b"not a picture").unwrap();
+        write_clip(&dir.join("clip.y4m"));
+        let frame = |time, name: &str| Source::Frame {
+            video: dir.join("clip.y4m"),
+            time,
+            name: dir.join(name),
+        };
+        let sources = [
+            Source::File(dir.join("a/same.png")),
+            frame(0.4, "clip_f04.y4m"),
+            Source::File(dir.join("damaged.png")),
+            frame(0.1, "clip_f01.y4m"),
+            Source::File(dir.join("b/same.png")),
+        ];
+        let face = Face::manual(BoundingBox {
+            x: 4.0,
+            y: 4.0,
+            width: 24.0,
+            height: 24.0,
+        });
+        let jobs = || -> Vec<ExportJob> {
+            sources
+                .iter()
+                .zip(1..)
+                .map(|(source, uid)| ExportJob {
+                    uid,
+                    source: source.clone(),
+                    turn: Turn::default(),
+                    edit: None,
+                    detected: 1,
+                    faces: vec![(0, face.clone())],
+                    mapped: None,
+                })
+                .collect()
+        };
+        // Runs until nothing is left, stopping after each photo if asked. Returns how many goes
+        // that took and every file written.
+        let export = |name: &str, stopping: bool| {
+            let out = dir.join(name);
+            fs::create_dir_all(&out).unwrap();
+            // Left by an earlier export, and to be replaced.
+            fs::write(out.join("same_face_01.png"), b"old").unwrap();
+            let mut run = ExportRun {
+                claims: OutputClaims::new(OverwritePolicy::Overwrite),
+                ..ExportRun::default()
+            };
+            let mut goes = 0;
+            loop {
+                goes += 1;
+                assert!(goes < 10, "no progress");
+                let jobs = run.left(jobs());
+                let stop = AtomicBool::new(false);
+                let outcomes = run_export_batch(
+                    &engine,
+                    &jobs,
+                    &settings,
+                    None,
+                    &out,
+                    &run.claims,
+                    &stop,
+                    |_| stop.store(stopping, Ordering::Relaxed),
+                );
+                let left = run.add(&jobs, outcomes);
+                write_report(&run.rows, "csv", &out, &run.claims).unwrap();
+                assert_eq!(run.done() + left, 5);
+                if left == 0 {
+                    break;
+                }
+            }
+            assert_eq!((run.totals.exported, run.totals.failed), (4, 1));
+            let files: BTreeMap<_, _> = fs::read_dir(&out)
+                .unwrap()
+                .map(|file| file.unwrap())
+                .map(|file| (file.file_name(), fs::read(file.path()).unwrap()))
+                .collect();
+            (goes, files)
+        };
+        let (goes, whole) = export("whole", false);
+        assert_eq!((goes, whole.len()), (1, 5), "{:?}", whole.keys());
+        let (goes, resumed) = export("resumed", true);
+        assert_eq!(goes, 5);
+        assert!(whole == resumed, "{:?}", resumed.keys());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn batch_export_streams_multiple_video_frames_in_report_order() {
         let (mut settings, engine) = export_test_engine();
@@ -373,13 +615,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let clip_path = dir.join("clip.y4m");
-        let mut y4m = b"YUV4MPEG2 W32 H32 F10:1 Ip A1:1 C444\n".to_vec();
-        for n in 0..6u8 {
-            y4m.extend_from_slice(b"FRAME\n");
-            y4m.extend(vec![20 + n * 30; 32 * 32]);
-            y4m.extend(vec![128; 32 * 32 * 2]);
-        }
-        fs::write(&clip_path, y4m).unwrap();
+        write_clip(&clip_path);
 
         let manual = Face::manual(BoundingBox {
             x: 4.0,
@@ -435,10 +671,22 @@ mod tests {
         let claims = OutputClaims::new(OverwritePolicy::KeepBoth);
         let progress = AtomicUsize::new(0);
         settings.batch_parallelism = Some(2);
-        let outcomes =
-            run_export_batch(&engine, &jobs, &settings, None, &out_dir, &claims, |done| {
+        let go = AtomicBool::new(false);
+        let outcomes: Vec<_> = run_export_batch(
+            &engine,
+            &jobs,
+            &settings,
+            None,
+            &out_dir,
+            &claims,
+            &go,
+            |done| {
                 progress.fetch_max(done, Ordering::Relaxed);
-            });
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
         assert_eq!(progress.load(Ordering::Relaxed), 3);
         assert_eq!(outcomes.len(), 3);
         assert_eq!((outcomes[0].0.exported, outcomes[0].1.is_none()), (1, true));
@@ -479,12 +727,65 @@ mod tests {
             let out = dir.join(name);
             fs::create_dir_all(&out).unwrap();
             let claims = OutputClaims::new(OverwritePolicy::KeepBoth);
-            let done = run_export_batch(&engine, &[job], &settings, None, &out, &claims, |_| {});
-            assert_eq!(done[0].0.exported, 1, "{:?}", done[0].1);
+            let go = AtomicBool::new(false);
+            let done =
+                run_export_batch(&engine, &[job], &settings, None, &out, &claims, &go, |_| {});
+            let (result, error) = done[0].as_ref().unwrap();
+            assert_eq!(result.exported, 1, "{error:?}");
             let crop = image::open(out.join("linear_face_01.png")).unwrap();
             crop.to_rgb8().iter().map(|&v| u64::from(v)).sum::<u64>()
         };
         assert!(brightness("lighter", Some(1.0)) > brightness("plain", None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The name lands on the face in the crop, and only with the setting on.
+    #[test]
+    fn a_named_face_is_named_in_its_crop_when_asked() {
+        use fcs_utils::face_names::{Turned, face_names};
+        let (mut settings, engine) = export_test_engine();
+        settings.crop.positioning_mode = fcs_base::PositioningMode::RuleOfThirds;
+        settings.crop.face_height_pct = 50.0;
+        let dir = std::env::temp_dir().join(format!("fcs-qt-named-{}", std::process::id()));
+        let image = Arc::new(DynamicImage::new_rgb8(400, 300));
+        let mut face = Face::manual(BoundingBox {
+            x: 150.0,
+            y: 100.0,
+            width: 60.0,
+            height: 80.0,
+        });
+        face.name = Some("Ann".into());
+        let mut name_at = |asked: bool, y: f32| {
+            settings.crop.metadata.include_face_names = asked;
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let claims = OutputClaims::new(OverwritePolicy::Overwrite);
+            let source = Source::Memory {
+                name: "shot.png".into(),
+                image: image.clone(),
+            };
+            let faces = [(0, face.clone())];
+            let done = pipeline::export_photo(
+                &engine, &image, &source, &faces, None, &settings, &dir, &claims,
+            );
+            assert_eq!(done.exported, 1);
+            // Half the crop's 400 pixels high, in the middle and two thirds of the way down.
+            let there = BoundingBox {
+                x: 125.0,
+                y: y - 100.0,
+                width: 150.0,
+                height: 200.0,
+            };
+            let turned = Turned {
+                upright: true,
+                ..Turned::default()
+            };
+            let crop = dir.join("shot_face_01.png");
+            face_names(&crop, (400, 400), turned, &[there]).remove(0)
+        };
+        assert_eq!(name_at(true, 800.0 / 3.0).as_deref(), Some("Ann"));
+        assert_eq!(name_at(true, 100.0), None, "no face there");
+        assert_eq!(name_at(false, 800.0 / 3.0), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -518,11 +819,20 @@ mod tests {
         let (finished, outcome) = mpsc::channel();
         let export = thread::spawn(move || {
             let claims = OutputClaims::new(OverwritePolicy::KeepBoth);
-            let results =
-                run_export_batch(&engine, &jobs, &settings, None, &out_dir, &claims, |_| {
-                    panic!("interrupt the only export worker")
-                });
-            finished.send(results).unwrap();
+            let go = AtomicBool::new(false);
+            let results = run_export_batch(
+                &engine,
+                &jobs,
+                &settings,
+                None,
+                &out_dir,
+                &claims,
+                &go,
+                |_| panic!("interrupt the only export worker"),
+            );
+            finished
+                .send(results.into_iter().flatten().collect::<Vec<_>>())
+                .unwrap();
         });
         let results = outcome
             .recv_timeout(std::time::Duration::from_secs(5))
