@@ -138,12 +138,9 @@ fn saved_regions(photo: &Path) -> Option<Regions> {
 
 fn named(xmp: &Xmp) -> Regions {
     let mut regions = Regions::from_xmp(xmp);
-    regions.list.retain(|r| {
-        r.name.is_some()
-            && r.kind.is_none_or(|kind| kind == RegionKind::Face)
-            && r.width > 0.0
-            && r.height > 0.0
-    });
+    regions
+        .list
+        .retain(|r| r.name.is_some() && r.kind.is_none_or(|kind| kind == RegionKind::Face));
     regions
 }
 
@@ -254,6 +251,38 @@ mod tests {
         };
         let names = face_names(&path, size, turned, &[other, face]);
         assert_eq!(names, [None, Some("Ann".to_owned())]);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1.5, "{a} is not {b}");
+        let (place, _) = placed_regions(&path, size, turned).remove(0);
+        near(place.center().x, face.center().x);
+        near(place.center().y, face.center().y);
+        // The box about a tilted face is larger than the face.
+        if tilt_deg == 0.0 {
+            near(place.width, face.width);
+            near(place.height, face.height);
+        }
+    }
+
+    /// The saved rectangle is from 60 to 84 across and from 44 to 68 down.
+    #[rstest]
+    #[case::tighter([66.0, 50.0, 12.0, 12.0], true)]
+    #[case::beside_it([90.0, 44.0, 24.0, 24.0], false)]
+    #[case::below_it([60.0, 74.0, 24.0, 24.0], false)]
+    #[case::reaching_far_across([66.0, 50.0, 100.0, 14.0], false)]
+    #[case::reaching_far_down([66.0, 50.0, 14.0, 100.0], false)]
+    #[case::in_a_corner_of_it([61.0, 45.0, 8.0, 8.0], false)]
+    fn a_name_is_for_a_face_about_the_same_middle(#[case] face: [f32; 4], #[case] named: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        sidecar(dir.path().join("photo.xmp"), (240, 160), FACE, Some("Ann"));
+        let [x, y, width, height] = face;
+        let face = BoundingBox {
+            x,
+            y,
+            width,
+            height,
+        };
+        let photo = dir.path().join("photo.jpg");
+        let names = face_names(&photo, (240, 160), Turned::default(), &[face]);
+        assert_eq!(names[0].is_some(), named);
     }
 
     #[test]

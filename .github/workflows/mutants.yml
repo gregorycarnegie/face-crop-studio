@@ -34,7 +34,11 @@ jobs:
   mutants:
     name: Mutants in the diff
     runs-on: ubuntu-22.04
-    # 120 cut off PR #22 after 84 of its 137 mutants (-j2 manages under one a minute here).
+    # In parts because one job was cut off at 180 minutes after 97 of PR #32's 127 mutants.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
@@ -117,6 +121,7 @@ jobs:
         run: |
           status=0
           cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --test-tool nextest -j2 \
+            --shard ${{ matrix.shard }}/3 \
             --output "$RUNNER_TEMP" || status=$?
           out="$RUNNER_TEMP/mutants.out"
           {
@@ -143,7 +148,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: mutants-out
+          name: mutants-out-${{ matrix.shard }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
           retention-days: 7
