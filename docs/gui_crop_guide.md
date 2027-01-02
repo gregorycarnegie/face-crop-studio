@@ -92,6 +92,7 @@ Changing the confidence floor or the backend finds the faces in every photo agai
 ## Export
 
 - **Export N faces** (`Ctrl+E`) saves every selected face from every photo in the queue to the folder you choose. Its label counts the faces and the line above it counts the photos. While the export runs, the button shows its progress.
+- **Stop** ends an export early, once the photos being saved are finished. **Resume** then saves the remaining photos to the same folder, with their current faces and settings. Photos already saved are not saved again. Clearing the queue or starting a new export removes the choice to resume.
 - Crops are named after their photo and face number, for example `photo_face_01.jpg`.
 - If some crops would replace files already in the folder, the app asks first. **Keep both** saves the new crops with a number added (`photo_face_01(2).jpg`). **Replace** overwrites the old files. **Cancel** stops the export.
 

@@ -49,6 +49,8 @@ Module {
         Property { name: "presetName"; type: "QString"; read: "presetName"; notify: "settingsChanged"; isReadonly: true }
         Property { name: "shapeOutline"; type: "QVariantList"; read: "shapeOutline"; notify: "settingsChanged"; isReadonly: true }
         Property { name: "exporting"; type: "bool"; read: "exporting"; notify: "exportChanged"; isReadonly: true }
+        Property { name: "exportStopping"; type: "bool"; read: "exportStopping"; notify: "exportChanged"; isReadonly: true }
+        Property { name: "canResume"; type: "bool"; read: "canResume"; notify: "exportChanged"; isReadonly: true }
         Property { name: "hasReport"; type: "bool"; read: "hasReport"; notify: "exportChanged"; isReadonly: true }
         Property { name: "exportProgress"; type: "double"; read: "exportProgress"; notify: "exportChanged"; isReadonly: true }
         Property { name: "log"; type: "QVariantList"; read: "log"; notify: "logChanged"; isReadonly: true }
@@ -206,6 +208,8 @@ Module {
             Parameter { name: "policy"; type: "QString" }
             Parameter { name: "report"; type: "QString" }
         }
+        Method { name: "stopExport" }
+        Method { name: "resumeExport" }
         Method {
             name: "withSuffix"
             type: "QString"

@@ -45,6 +45,8 @@ QtObject {
     property string presetName: ""
 
     property bool exporting: false
+    property bool exportStopping: false
+    property bool canResume: false
     property real exportProgress: 0
     property bool hasReport: false
     property var log: []
@@ -88,6 +90,8 @@ QtObject {
     function conflicts() { record("conflicts", arguments); return 0 }
     function deleteFace() { record("deleteFace", arguments) }
     function exportTo() { record("exportTo", arguments) }
+    function stopExport() { record("stopExport", arguments) }
+    function resumeExport() { record("resumeExport", arguments) }
     // Files a test treats as already on disk, by URL.
     property var existingFiles: []
     function fileExists(url) { record("fileExists", arguments); return existingFiles.indexOf(url) >= 0 }

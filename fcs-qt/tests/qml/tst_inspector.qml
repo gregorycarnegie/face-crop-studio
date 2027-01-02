@@ -29,6 +29,8 @@ Item {
         function init() {
             Studio.ready = true
             Studio.exporting = false
+            Studio.exportStopping = false
+            Studio.canResume = false
             Studio.exportProgress = 0
             Studio.selectedTotal = 0
             Studio.selectedPhotos = 0
@@ -53,6 +55,30 @@ Item {
             const going = clickable(t => t === "Exporting… 50%")
             verify(going)
             mouseClick(going)
+            compare(exportSpy.count, 0)
+        }
+
+        function test_an_export_can_be_stopped_and_resumed() {
+            const second = t => t === "Stop" || t === "Resume"
+            Studio.selectedTotal = 3
+            verify(!clickable(second).visible)
+            Studio.exporting = true
+            const button = clickable(t => t === "Stop")
+            verify(button.visible)
+            // The inspector lays its new button out on the next frame.
+            tryVerify(() => button.width > 0)
+            mouseClick(button)
+            compare(Studio.called("stopExport").length, 1)
+            Studio.exportStopping = true
+            verify(!button.enabled)
+            verify(clickable(t => t === "Stopping…"))
+
+            Studio.exporting = false
+            Studio.exportStopping = false
+            Studio.canResume = true
+            compare(button.text, "Resume")
+            mouseClick(button)
+            compare(Studio.called("resumeExport").length, 1)
             compare(exportSpy.count, 0)
         }
 

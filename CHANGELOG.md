@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is never changed. The CLI does not read these settings yet.
 - Zooming in the desktop app shows the photo in full detail. It used to enlarge a copy of 2048
   pixels, so large photos turned soft.
+- An export in the desktop app can be stopped and resumed. **Resume** saves the photos that were
+  not reached into the same folder.
 
 ### Changed
 
