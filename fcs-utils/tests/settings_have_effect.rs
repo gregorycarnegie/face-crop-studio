@@ -119,6 +119,7 @@ fn encode(settings: &AppSettings) -> Vec<u8> {
         detection_score: Some(0.87),
         quality_score: Some(42.0),
         quality: Some(Quality::High),
+        face: None,
     };
     save_dynamic_image(&image, &path, &options, &context).expect("save");
     std::fs::read(&path).expect("read back")
@@ -297,6 +298,7 @@ fn auto_detect_format_lets_the_extension_win(#[case] auto_detect: bool, #[case] 
         detection_score: None,
         quality_score: None,
         quality: None,
+        face: None,
     };
 
     // Format says PNG, extension says JPEG.

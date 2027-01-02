@@ -187,6 +187,10 @@ pub struct MetadataSettings {
     pub include_crop_settings: bool,
     /// Include detection quality metrics as custom metadata.
     pub include_quality_metrics: bool,
+    /// Write the name that another program saved for the face into the crop. Off unless asked
+    /// for, as names are personal; [`MetadataMode::Strip`] leaves them out regardless. Used by
+    /// the desktop app, for PNG and JPEG.
+    pub include_face_names: bool,
     /// Arbitrary user-defined metadata key/value pairs.
     pub custom_tags: BTreeMap<String, String>,
 }
@@ -197,6 +201,7 @@ impl Default for MetadataSettings {
             mode: MetadataMode::Preserve,
             include_crop_settings: true,
             include_quality_metrics: true,
+            include_face_names: false,
             custom_tags: BTreeMap::new(),
         }
     }

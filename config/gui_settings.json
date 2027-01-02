@@ -27,6 +27,7 @@
       "mode": "preserve",
       "include_crop_settings": true,
       "include_quality_metrics": true,
+      "include_face_names": false,
       "custom_tags": {}
     },
     "quality_rules": {

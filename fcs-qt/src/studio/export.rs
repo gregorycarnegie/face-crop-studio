@@ -739,6 +739,56 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The name lands on the face in the crop, and only with the setting on.
+    #[test]
+    fn a_named_face_is_named_in_its_crop_when_asked() {
+        use fcs_utils::face_names::{Turned, face_names};
+        let (mut settings, engine) = export_test_engine();
+        settings.crop.positioning_mode = fcs_base::PositioningMode::RuleOfThirds;
+        settings.crop.face_height_pct = 50.0;
+        let dir = std::env::temp_dir().join(format!("fcs-qt-named-{}", std::process::id()));
+        let image = Arc::new(DynamicImage::new_rgb8(400, 300));
+        let mut face = Face::manual(BoundingBox {
+            x: 150.0,
+            y: 100.0,
+            width: 60.0,
+            height: 80.0,
+        });
+        face.name = Some("Ann".into());
+        let mut name_at = |asked: bool, y: f32| {
+            settings.crop.metadata.include_face_names = asked;
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let claims = OutputClaims::new(OverwritePolicy::Overwrite);
+            let source = Source::Memory {
+                name: "shot.png".into(),
+                image: image.clone(),
+            };
+            let faces = [(0, face.clone())];
+            let done = pipeline::export_photo(
+                &engine, &image, &source, &faces, None, &settings, &dir, &claims,
+            );
+            assert_eq!(done.exported, 1);
+            // Half the crop's 400 pixels high, in the middle and two thirds of the way down.
+            let there = BoundingBox {
+                x: 125.0,
+                y: y - 100.0,
+                width: 150.0,
+                height: 200.0,
+            };
+            let turned = Turned {
+                upright: true,
+                ..Turned::default()
+            };
+            let crop = dir.join("shot_face_01.png");
+            face_names(&crop, (400, 400), turned, &[there]).remove(0)
+        };
+        assert_eq!(name_at(true, 800.0 / 3.0).as_deref(), Some("Ann"));
+        assert_eq!(name_at(true, 100.0), None, "no face there");
+        assert_eq!(name_at(false, 800.0 / 3.0), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_panicking_worker_disconnects_the_producer_and_reports_unfinished_jobs() {
         let (mut settings, engine) = export_test_engine();

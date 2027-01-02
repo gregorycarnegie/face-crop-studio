@@ -73,6 +73,7 @@ The **Preview** card at the top of the inspector shows the selected faces of the
   - **Custom** writes only the details you choose.
   - **Strip** writes no metadata at all.
   - With Preserve or Custom, you can also write the crop settings and the quality metrics into each crop.
+  - **Include people's names** writes the face's name into the crop, if another program such as Lightroom or digiKam saved one with the photo. It is off at first, and works for JPEG and PNG. The name also shows on the face's box, whether or not this is on.
 - **Quality rules**:
   - **Only the best face per photo** exports only the sharpest selected face of each photo.
   - **Skip photos without a sharp face** leaves out every face of a photo whose best crop is not high quality.

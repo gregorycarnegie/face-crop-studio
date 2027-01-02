@@ -3,8 +3,8 @@
 use super::{
     encoders::{encode_avif, encode_bmp, encode_jpeg, encode_png, encode_tiff, encode_webp},
     metadata::{
-        build_custom_metadata_payload, inject_jpeg_metadata, inject_png_metadata, load_jpeg_exif,
-        load_png_exif_chunks,
+        build_custom_metadata_payload, inject_jpeg_metadata, inject_png_metadata,
+        jpeg_face_segment, load_jpeg_exif, load_png_exif_chunks, png_face_chunk,
     },
     types::{ImageFormatHint, MetadataContext, OutputOptions},
 };
@@ -69,20 +69,34 @@ pub fn save_dynamic_image(
     // Strip mode needs no guard here: the payload is None and no EXIF is loaded, so the
     // injectors hand the encoded bytes straight back.
     let preserve = matches!(options.metadata.mode, MetadataMode::Preserve);
+    let size = (image.width(), image.height());
+    let face = metadata.face.filter(|_| {
+        options.metadata.include_face_names && !matches!(options.metadata.mode, MetadataMode::Strip)
+    });
     match format {
         ImageFormatHint::Png => {
-            let exif_chunks = if preserve {
+            let mut exif_chunks = if preserve {
                 load_png_exif_chunks(metadata.source_path)
             } else {
                 Vec::new()
             };
+            exif_chunks.extend(face.and_then(|face| png_face_chunk(&face, size)));
             encoded = inject_png_metadata(encoded, &exif_chunks, custom_payload.as_deref());
         }
         ImageFormatHint::Jpeg => {
             let exif = preserve
                 .then(|| load_jpeg_exif(metadata.source_path))
                 .flatten();
-            encoded = inject_jpeg_metadata(encoded, exif, custom_payload.as_deref());
+            let custom = custom_payload.as_deref();
+            let named = face.and_then(|face| jpeg_face_segment(&face, size, custom));
+            encoded = match named {
+                // The name's segment holds the custom data as well.
+                Some(named) => {
+                    let segments = [exif.unwrap_or_default(), named].concat();
+                    inject_jpeg_metadata(encoded, Some(segments), None)
+                }
+                None => inject_jpeg_metadata(encoded, exif, custom),
+            };
         }
         ImageFormatHint::Webp
         | ImageFormatHint::Tiff

@@ -55,6 +55,7 @@ var data = {
       "metadata": {
         "custom_tags": {},
         "include_crop_settings": true,
+        "include_face_names": false,
         "include_quality_metrics": true,
         "mode": "preserve"
       },

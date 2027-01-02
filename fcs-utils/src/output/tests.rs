@@ -447,6 +447,7 @@ fn build_custom_metadata_payload_includes_crop_quality_and_custom_tags() {
         mode: MetadataMode::Custom,
         include_crop_settings: true,
         include_quality_metrics: true,
+        include_face_names: false,
         custom_tags,
     };
 
@@ -471,6 +472,7 @@ fn build_custom_metadata_payload_includes_crop_quality_and_custom_tags() {
             detection_score: Some(0.91),
             quality: Some(Quality::High),
             quality_score: Some(1234.5),
+            face: None,
         },
     )
     .unwrap()
@@ -1119,4 +1121,52 @@ fn each_format_writes_an_extension_it_reads_back() {
         );
     }
     assert_eq!(Jpeg.extension(), "jpg");
+}
+
+/// A name is personal: it is written when asked for, beside what else the crop says, and never
+/// otherwise.
+#[cfg(feature = "raw")]
+#[rstest]
+fn a_face_is_named_in_the_crop_only_when_asked(
+    #[values(ImageFormatHint::Png, ImageFormatHint::Jpeg)] format: ImageFormatHint,
+    #[values(MetadataMode::Preserve, MetadataMode::Custom, MetadataMode::Strip)] mode: MetadataMode,
+    #[values(true, false)] asked: bool,
+) {
+    use fcs_raw::metadata::{RegionKind, Regions, read};
+    let written = asked && mode != MetadataMode::Strip;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("crop").with_extension(format.extension());
+    let mut options = OutputOptions::from_crop_settings(&CropSettings::default());
+    options.metadata.mode = mode.clone();
+    options.metadata.include_face_names = asked;
+    let ctx = MetadataContext {
+        quality: Some(Quality::High),
+        face: Some(NamedFace {
+            name: "Zoë <O'Neil> 美咲",
+            place: [0.25, 0.5, 0.75, 1.25],
+        }),
+        ..MetadataContext::default()
+    };
+    let image = DynamicImage::ImageRgba8(RgbaImage::new(40, 20));
+    save_dynamic_image(&image, &out, &options, &ctx).unwrap();
+    let bytes = fs::read(&out).unwrap();
+    assert!(image::load_from_memory(&bytes).is_ok());
+    let found = read(&bytes).unwrap().xmp.unwrap_or_default();
+    let regions = Regions::from_xmp(&found);
+    assert_eq!(regions.list.len(), usize::from(written));
+    if let [face] = &regions.list[..] {
+        assert_eq!(regions.size, Some((40, 20)));
+        assert_eq!(face.kind, Some(RegionKind::Face));
+        assert_eq!(face.name.as_deref(), Some("Zoë <O'Neil> 美咲"));
+        // What of it is out of the crop is cut off.
+        let place = [face.x, face.y, face.width, face.height];
+        assert_eq!(place, [0.5, 0.75, 0.5, 0.5]);
+    }
+    assert_eq!(bytes.windows(4).any(|w| w == b"Neil"), written);
+    let custom = match format {
+        ImageFormatHint::Png => "IronCropper",
+        _ => "https://face-crop-studio.app/ns/1.0/",
+    };
+    let kept = bytes.windows(custom.len()).any(|w| w == custom.as_bytes());
+    assert_eq!(kept, mode != MetadataMode::Strip);
 }

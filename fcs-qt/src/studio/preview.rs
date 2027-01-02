@@ -135,6 +135,7 @@ impl Studio {
                     "quality": format!("{:?}", face.quality),
                     "selected": on,
                     "manual": face.manual,
+                    "name": face.name.clone().unwrap_or_default(),
                     "modified": face.detection.bbox != face.original,
                     // Where this face's crop falls, in fractions of the photo: the overlay.
                     "crop": {

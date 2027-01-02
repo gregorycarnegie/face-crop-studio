@@ -208,6 +208,7 @@ pub fn run_webcam_mode(
                     detection_score: Some(det.score),
                     quality: Some(quality),
                     quality_score: Some(quality_score),
+                    face: None,
                 };
 
                 match save_dynamic_image(&crop_img, &out_path, &output_options, &metadata_ctx) {
